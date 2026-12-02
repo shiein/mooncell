@@ -80,8 +80,9 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	drainMu  sync.Mutex
-	draining bool
+	drainMu         sync.Mutex
+	draining        bool
+	pendingTriggers int
 }
 
 // Migrate 建表；由 Console 启动时无条件调用（功能开关只控制路由与后台任务）。
@@ -100,9 +101,6 @@ func New(db *sql.DB, dbPath string, cfg Config) (*Service, error) {
 	// 文件根：csv_input/csv_output 的相对路径根，限定文件步骤只能访问该目录内（R1-B1）。
 	if err := os.MkdirAll(cfg.FileRoot, 0o750); err != nil {
 		return nil, fmt.Errorf("ETL 文件根目录创建失败（%s）：%w", cfg.FileRoot, err)
-	}
-	if err := os.Chmod(cfg.FileRoot, 0o750); err != nil {
-		return nil, fmt.Errorf("ETL 文件根目录权限设置失败（%s）：%w", cfg.FileRoot, err)
 	}
 	root, err := filepath.EvalSymlinks(cfg.FileRoot)
 	if err != nil {
@@ -166,13 +164,14 @@ var ErrBusy = errors.New("数据集成有任务正在运行")
 func (s *Service) BeginDrain() error {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	s.sched.Pause()
-	s.draining = true
 	if names := s.runs.activeNames(); len(names) > 0 {
-		s.sched.Resume()
-		s.draining = false
 		return fmt.Errorf("%w：%s。请等待完成或取消后再升级", ErrBusy, strings.Join(names, "、"))
 	}
+	if s.pendingTriggers > 0 {
+		return fmt.Errorf("%w：有运行请求正在登记，请稍后再升级", ErrBusy)
+	}
+	s.draining = true
+	s.sched.Pause()
 	return nil
 }
 

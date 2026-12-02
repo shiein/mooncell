@@ -107,6 +107,7 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
   const set = (patch) => setF((x) => ({ ...x, ...patch }));
   React.useEffect(() => { loadCatalog().then((c) => setDialects(c.dialects || [])).catch(() => {}); }, []);
   const isDM = f.dbType === 'dm';
+  const unsupportedSSL = isDM && f.sslMode === 'require';
   const payload = () => ({ ...f, port: Number(f.port), password: f.password ? f.password : undefined,
     options: { ...f.options, maxOpenConns: Number(f.options.maxOpenConns) || 0, connectTimeoutSec: Number(f.options.connectTimeoutSec) || 0 } });
   const test = async () => {
@@ -117,6 +118,7 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
     } catch (e) { toast(e.message, { tone: 'error' }); } finally { setBusy(''); }
   };
   const save = async () => {
+    if (unsupportedSSL) return;
     if (!isEdit && !f.password) {
       const ok = await confirmDialog({ title: '未填写密码', message: '没有密码的连接只能用于免密认证的数据库。确定继续？', confirmText: '继续保存' });
       if (!ok) return;
@@ -128,8 +130,8 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
     <Dialog open onClose={onClose} width={560} title={isEdit ? `编辑连接 · ${initial.name}` : '新建连接'} desc="密码加密保存，供定时任务无人值守使用；界面永不回显"
       foot={<React.Fragment>
         <Btn variant="ghost" onClick={onClose}>取消</Btn>
-        <Btn variant="outline" icon="activity" disabled={!!busy} onClick={test}>{busy === 'test' ? <Spinner size={12} /> : null}测试连接</Btn>
-        <Btn variant="primary" icon="check" disabled={!!busy} onClick={save}>{busy === 'save' ? <Spinner size={12} /> : null}保存</Btn>
+        <Btn variant="outline" icon="activity" disabled={!!busy || unsupportedSSL} onClick={test}>{busy === 'test' ? <Spinner size={12} /> : null}测试连接</Btn>
+        <Btn variant="primary" icon="check" disabled={!!busy || unsupportedSSL} onClick={save}>{busy === 'save' ? <Spinner size={12} /> : null}保存</Btn>
       </React.Fragment>}>
       <form autoComplete="off" onSubmit={(e) => { e.preventDefault(); save(); }} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="etl-row2">
@@ -158,8 +160,11 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
           </Field>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-          <Field label="SSL">
-            <Select value={f.sslMode || 'disable'} onChange={(sslMode) => set({ sslMode })} options={[{ value: 'disable', label: '不加密' }, { value: 'require', label: '要求加密' }]} />
+          <Field label="SSL" hint={unsupportedSSL ? '达梦连接不支持强制 SSL 加密，请确认服务器的加密策略。' : undefined}>
+            <Select value={f.sslMode || 'disable'} onChange={(sslMode) => set({ sslMode })} options={[
+              { value: 'disable', label: isDM ? '由服务器决定' : '不加密' },
+              ...(!isDM || unsupportedSSL ? [{ value: 'require', label: isDM ? '要求加密（不支持）' : '要求加密' }] : []),
+            ]} />
           </Field>
           <Field label="时区" hint="解释无时区的时间">
             <Select value={f.options.timeZone || ''} onChange={(timeZone) => set({ options: { ...f.options, timeZone } })}

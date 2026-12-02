@@ -44,7 +44,6 @@ type keyPlan struct {
 // keyRow 是已转换的待写行。
 type keyRow struct {
 	src     core.Row
-	key     string
 	keyVals []any
 	setVals []any
 }
@@ -98,7 +97,6 @@ func (w *keyWriter) add(ctx context.Context, r core.Row) error {
 		}
 		return err
 	}
-	row.key = dbKey(row.keyVals, w.plan.keys)
 	w.pending = append(w.pending, row)
 	return nil
 }
@@ -111,16 +109,6 @@ func (w *keyWriter) flush(ctx context.Context, out *core.OutPort) error {
 	rows := w.pending
 	w.pending = nil
 
-	last := map[string]int{}
-	for i, r := range rows {
-		last[r.key] = i
-	}
-	var uniq []keyRow
-	for i, r := range rows {
-		if last[r.key] == i {
-			uniq = append(uniq, r)
-		}
-	}
 	if w.rc.Preview {
 		return out.Send(ctx, core.Batch{Schema: out.Schema, Rows: keySrcRows(rows)})
 	}
@@ -135,23 +123,17 @@ func (w *keyWriter) flush(ctx context.Context, out *core.OutPort) error {
 		}
 	}()
 
-	found, err := w.lookup(ctx, tx, uniq)
+	found, matched, err := w.lookup(ctx, tx, rows)
 	if err != nil {
 		return err
-	}
-	var matched []keyRow
-	for _, r := range uniq {
-		if found[r.key] {
-			matched = append(matched, r)
-		}
 	}
 	// 每个输入行只进一个端口：命中键的行（含同键重复行）→ 主输出「已处理」；
 	// 未命中键的行全部 → 错误输出（未连接时跳过），不能再出现在「已处理」里。
 	var processed []core.Row
 	canErr := w.rc.HasOutput(core.PortError)
 	var skipped int
-	for _, r := range rows {
-		if found[r.key] {
+	for i, r := range rows {
+		if found[i] {
 			processed = append(processed, r.src)
 			continue
 		}
@@ -192,66 +174,78 @@ func keySrcRows(rows []keyRow) []core.Row {
 	return out
 }
 
-// lookup 分块查询已存在的键，返回命中键集合。
-func (w *keyWriter) lookup(ctx context.Context, tx conn.Querier, rows []keyRow) (map[string]bool, error) {
+// lookup 返回命中的输入键及实际要写的行。同一目标键保留最后一次命中的输入。
+func (w *keyWriter) lookup(ctx context.Context, tx conn.Querier, rows []keyRow) ([]bool, []keyRow, error) {
+	found := make([]bool, len(rows))
+	last := make(map[string]int, len(rows))
+	// 限制 UNION ALL 分支数（SQLite 最多 500），同时遵守驱动的绑定参数上限。
+	per := min(256, max(1, w.h.Dialect.MaxParams()/len(w.plan.keys)))
+	for start := 0; start < len(rows); start += per {
+		end := min(start+per, len(rows))
+		if err := w.lookupBatch(ctx, tx, rows[start:end], start, found, last); err != nil {
+			return nil, nil, err
+		}
+	}
+	write := make([]bool, len(rows))
+	for _, index := range last {
+		write[index] = true
+	}
+	var matched []keyRow
+	for i, row := range rows {
+		if write[i] {
+			matched = append(matched, row)
+		}
+	}
+	return found, matched, nil
+}
+
+func (w *keyWriter) lookupBatch(ctx context.Context, tx conn.Querier, batch []keyRow, start int, found []bool, last map[string]int) error {
 	d := w.h.Dialect
 	nk := len(w.plan.keys)
-	per := min(lookupKeysCap(d), max(1, d.MaxParams()/nk))
 	keyNames := columnNames(w.plan.keys)
-	found := map[string]bool{}
-	var batch []keyRow
-	run := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		q := conn.LookupSQL(d, w.table, keyNames, nil, len(batch))
-		args := make([]any, 0, len(batch)*nk)
-		for _, r := range batch {
-			for i, v := range r.keyVals {
-				b, err := d.Bind(v, w.plan.keys[i].target)
-				if err != nil {
-					return err
-				}
-				args = append(args, b)
-			}
-		}
-		res, err := tx.QueryContext(ctx, q, args...)
-		if err != nil {
-			return fmt.Errorf("查找已存在记录失败：%w", err)
-		}
-		defer res.Close()
-		vals := make([]any, nk)
-		ptrs := make([]any, nk)
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		loc := w.h.Location()
-		for res.Next() {
-			if err := res.Scan(ptrs...); err != nil {
+	q := conn.IndexedKeyLookupSQL(d, w.table, keyNames, len(batch))
+	args := make([]any, 0, len(batch)*nk)
+	for _, r := range batch {
+		for i, v := range r.keyVals {
+			b, err := d.Bind(v, w.plan.keys[i].target)
+			if err != nil {
 				return err
 			}
-			keyVals := make([]any, nk)
-			for i := 0; i < nk; i++ {
-				v, err := d.Normalize(vals[i], w.plan.keys[i].target, loc)
-				if err != nil {
-					return err
-				}
-				keyVals[i] = v
-			}
-			found[dbKey(keyVals, w.plan.keys)] = true
-		}
-		batch = batch[:0]
-		return res.Err()
-	}
-	for _, r := range rows {
-		batch = append(batch, r)
-		if len(batch) >= per {
-			if err := run(); err != nil {
-				return nil, err
-			}
+			args = append(args, b)
 		}
 	}
-	return found, run()
+	res, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("查找已存在记录失败：%w", err)
+	}
+	defer res.Close()
+	var index int
+	vals := make([]any, nk)
+	ptrs := make([]any, nk+1)
+	ptrs[0] = &index
+	for i := range vals {
+		ptrs[i+1] = &vals[i]
+	}
+	keyVals := make([]any, nk)
+	loc := w.h.Location()
+	for res.Next() {
+		if err := res.Scan(ptrs...); err != nil {
+			return err
+		}
+		found[start+index] = true
+		for i := range vals {
+			v, err := d.Normalize(vals[i], w.plan.keys[i].target, loc)
+			if err != nil {
+				return err
+			}
+			keyVals[i] = v
+		}
+		target := dbKey(keyVals, w.plan.keys)
+		if previous, ok := last[target]; !ok || start+index > previous {
+			last[target] = start + index
+		}
+	}
+	return res.Err()
 }
 
 // updateBatch 与 insert_update 同形态：派生行集 + 连接更新，按键命中行更新 set 列。

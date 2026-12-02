@@ -18,14 +18,37 @@ type EditableInfo struct {
 
 // EditableTarget 是从 SELECT 解析出的单表目标。
 type EditableTarget struct {
-	Schema string
-	Table  string
+	Schema       string
+	Table        string
+	schemaQuoted bool
+	tableQuoted  bool
+}
+
+func (t EditableTarget) namesFor(adapter DataSourceAdapter) (schema, table string) {
+	schema, table = t.Schema, t.Table
+	var fold func(string) string
+	switch adapter.(type) {
+	case *pgAdapter:
+		fold = strings.ToLower
+	case *dmAdapter:
+		fold = strings.ToUpper
+	default:
+		return schema, table
+	}
+	if !t.schemaQuoted {
+		schema = fold(schema)
+	}
+	if !t.tableQuoted {
+		table = fold(table)
+	}
+	return schema, table
 }
 
 // DetectEditableSelect 判断 SQL 是否为可安全就地编辑的单表 SELECT。
 // 最小可靠策略（避免投影映射错误）：
 //   - 必须是 SELECT * / table.* 从单表（允许 WHERE/ORDER/LIMIT）
 //   - 禁止 JOIN/UNION/CTE/子查询 FROM/显式列清单/聚合
+//
 // 主键是否齐全在 attach 时结合结果列再校验。
 func DetectEditableSelect(sqlText string) (EditableTarget, bool) {
 	if ClassifySQL(sqlText) != StmtSelect {
@@ -80,11 +103,17 @@ func DetectEditableSelect(sqlText string) (EditableTarget, bool) {
 	if tablePart == "" {
 		return EditableTarget{}, false
 	}
-	schema, table := splitQualifiedName(tablePart)
-	if table == "" {
-		return EditableTarget{}, false
+	parts := splitIdentParts(tablePart)
+	switch len(parts) {
+	case 1:
+		return EditableTarget{Table: unquoteIdent(parts[0]), tableQuoted: quotedIdent(parts[0])}, true
+	case 2:
+		return EditableTarget{
+			Schema: unquoteIdent(parts[0]), Table: unquoteIdent(parts[1]),
+			schemaQuoted: quotedIdent(parts[0]), tableQuoted: quotedIdent(parts[1]),
+		}, true
 	}
-	return EditableTarget{Schema: schema, Table: table}, true
+	return EditableTarget{}, false
 }
 
 // isSelectStarProjection 要求 SELECT 与 FROM 之间仅为 * 或 ident.*（可有 DISTINCT）。
@@ -247,25 +276,12 @@ func firstTableRef(fromClause string) string {
 				return string(r[i:j]), j
 			}
 		}()
-		if part2 == "" {
-			return unquoteIdent(part1)
+		if part2 == "" || strings.HasPrefix(strings.TrimSpace(string(r[nj:])), ".") {
+			return ""
 		}
-		i = nj
 		return part1 + "." + part2
 	}
 	return part1
-}
-
-func splitQualifiedName(ref string) (schema, table string) {
-	// 处理 "a"."b" / a.b / `a`.`b`
-	parts := splitIdentParts(ref)
-	if len(parts) == 1 {
-		return "", unquoteIdent(parts[0])
-	}
-	if len(parts) >= 2 {
-		return unquoteIdent(parts[0]), unquoteIdent(parts[1])
-	}
-	return "", ""
 }
 
 func splitIdentParts(ref string) []string {
@@ -316,6 +332,10 @@ func unquoteIdent(s string) string {
 		}
 	}
 	return s
+}
+
+func quotedIdent(s string) bool {
+	return strings.HasPrefix(s, `"`) || strings.HasPrefix(s, "`")
 }
 
 // primaryKeyColumns 从结构描述中提取主键列名（顺序保持约束定义）。

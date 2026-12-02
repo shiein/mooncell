@@ -107,6 +107,105 @@ func openTestSQLite(t *testing.T) (*sql.DB, *testSQLAdapter) {
 	return db, &testSQLAdapter{db: db}
 }
 
+func TestCancelFirstManualStatementWhileWaitingForConnection(t *testing.T) {
+	db, adapter := openTestSQLite(t)
+	defer db.Close()
+	wm := NewWorkspaceManager(NewPoolManager())
+	ws := wm.CreateWorkspace("res", "user", adapter, false)
+	if _, err := wm.SetAutoCommit(ws, false); err != nil {
+		t.Fatal(err)
+	}
+	defer wm.RollbackWorkspace(ws)
+	holder, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := wm.ExecuteInWorkspace(t.Context(), ws, "SELECT name FROM items", 5, 0)
+		done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for db.Stats().WaitCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if db.Stats().WaitCount == 0 || !wm.CancelWorkspaceStatement(ws) {
+		t.Fatal("语句没有进入等待连接状态")
+	}
+	select {
+	case err := <-done:
+		var dbErr DatabaseError
+		if !errors.As(err, &dbErr) || dbErr.Code != "QUERY_CANCELED" {
+			t.Fatalf("取消返回 %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("连接仍被占用时取消没有返回")
+	}
+	if state := ws.snapshotState().TxState; state != TxNone {
+		t.Fatalf("取消后仍有事务状态 %q", state)
+	}
+}
+
+func TestEditableResultRequiresQualifiedTable(t *testing.T) {
+	meta := testDB(t)
+	resource := DataResource{ID: "res", Name: "fixture", DBType: DriverPostgreSQL, Host: "fixture", Port: 5432,
+		DatabaseName: "app", DefaultSchema: "archive", Username: "op", SSLMode: "disable", CreatedBy: "op"}
+	if err := CreateDataResource(meta, resource); err != nil {
+		t.Fatal(err)
+	}
+	db, sqlAdapter := openTestSQLite(t)
+	defer db.Close()
+	for _, query := range []string{
+		"ATTACH DATABASE ':memory:' AS archive",
+		"CREATE TABLE archive.items (id INTEGER PRIMARY KEY, name TEXT)",
+		"INSERT INTO main.items VALUES (1, 'same')",
+		"INSERT INTO archive.items VALUES (1, 'same')",
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	adapter := &editableTestAdapter{sqlAdapter}
+	pm := NewPoolManager()
+	s := &Service{db: meta, pools: pm, workspaces: NewWorkspaceManager(pm)}
+	ws := s.workspaces.CreateWorkspace(resource.ID, "op", adapter, false)
+	execute := func(query string) *EditableInfo {
+		t.Helper()
+		result, err := s.workspaces.ExecuteInWorkspace(t.Context(), ws, query, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.attachEditableMeta(t.Context(), ws, query, result, true)
+		return result.Editable
+	}
+	if editable := execute("SELECT * FROM items"); editable == nil || editable.Reason == "" || len(editable.PrimaryKeys) != 0 {
+		t.Fatalf("未限定的 SELECT 不应允许就地编辑：%+v", editable)
+	}
+	target := execute("SELECT * FROM main.items")
+	if target == nil || target.Schema != "main" || len(target.PrimaryKeys) != 1 {
+		t.Fatalf("限定模式的 SELECT 应允许就地编辑：%+v", target)
+	}
+	_, err := ApplyRowEdits(t.Context(), adapter, target.Schema, target.Table, target.PrimaryKeys, RowEditRequest{
+		Updates: []RowUpdateOp{{
+			Keys: map[string]any{"id": 1},
+			Old:  map[string]any{"name": "same"},
+			Set:  map[string]any{"name": "edited"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var main, archive string
+	if err := db.QueryRow("SELECT m.name, a.name FROM main.items m JOIN archive.items a ON m.id = a.id").Scan(&main, &archive); err != nil {
+		t.Fatal(err)
+	}
+	if main != "edited" || archive != "same" {
+		t.Fatalf("就地编辑目标错误：main=%q archive=%q", main, archive)
+	}
+}
+
 // blockingAdapter 的 Query/Exec 阻塞直到 ctx 取消，用于测试 CancelWorkspaceStatement。
 type blockingAdapter struct {
 	started chan struct{}

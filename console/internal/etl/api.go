@@ -255,8 +255,8 @@ func (in connInput) validate() error {
 	if strings.TrimSpace(in.Username) == "" {
 		return errors.New("请填写用户名")
 	}
-	if in.SSLMode != "" && in.SSLMode != "disable" && in.SSLMode != "require" {
-		return errors.New("SSL 模式无效")
+	if err := conn.ValidateSSLMode(in.DBType, in.SSLMode); err != nil {
+		return err
 	}
 	if in.Options.TimeZone != "" {
 		if _, err := time.LoadLocation(in.Options.TimeZone); err != nil {
@@ -327,7 +327,6 @@ func (h *handlers) saveConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.s.pool.Invalidate(saved.ID)
-	conn.ForgetProbes()
 	action := "新建连接"
 	if id != "" {
 		action = "修改连接"

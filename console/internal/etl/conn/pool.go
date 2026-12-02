@@ -35,58 +35,87 @@ func (h *Handle) Location() *time.Location { return h.Config.Options.Location() 
 type Pool struct {
 	resolve Resolver
 	mu      sync.Mutex
-	dbs     map[string]*Handle
+	entries map[string]*poolEntry
+	closed  bool
 }
 
+type poolEntry struct{ handle *Handle }
+
 // NewPool 创建连接池。
-func NewPool(resolve Resolver) *Pool { return &Pool{resolve: resolve, dbs: map[string]*Handle{}} }
+func NewPool(resolve Resolver) *Pool {
+	return &Pool{resolve: resolve, entries: map[string]*poolEntry{}}
+}
 
 // Get 返回连接（首次使用时打开并 Ping）。
 func (p *Pool) Get(ctx context.Context, id string) (*Handle, error) {
-	p.mu.Lock()
-	if h, ok := p.dbs[id]; ok {
+	for ctx.Err() == nil {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errors.New("连接池已关闭")
+		}
+		entry := p.entries[id]
+		if entry == nil {
+			entry = &poolEntry{}
+			p.entries[id] = entry
+		}
+		if h := entry.handle; h != nil {
+			p.mu.Unlock()
+			return h, nil
+		}
 		p.mu.Unlock()
-		return h, nil
-	}
-	p.mu.Unlock()
 
-	cfg, password, err := p.resolve(ctx, id)
-	if err != nil {
-		return nil, err
+		cfg, password, err := p.resolve(ctx, id)
+		var h *Handle
+		if err == nil {
+			h, err = Open(ctx, cfg, password)
+		}
+		p.mu.Lock()
+		current := p.entries[id] == entry
+		cached := entry.handle
+		if current && cached == nil {
+			if err != nil {
+				delete(p.entries, id)
+			} else {
+				entry.handle = h
+			}
+			p.mu.Unlock()
+			return h, err
+		}
+		p.mu.Unlock()
+		if h != nil {
+			_ = h.DB.Close()
+		}
+		if current {
+			return cached, nil
+		}
+		// 打开期间配置已失效或被关闭，丢弃旧结果并按当前配置重新获取。
 	}
-	h, err := Open(ctx, cfg, password)
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if old, ok := p.dbs[id]; ok { // 并发首次打开：保留先到者
-		h.DB.Close()
-		return old, nil
-	}
-	p.dbs[id] = h
-	return h, nil
+	return nil, ctx.Err()
 }
 
 // Invalidate 关闭并移除某连接（配置修改/删除后调用）。在途查询由 database/sql 自行收尾。
 func (p *Pool) Invalidate(id string) {
 	p.mu.Lock()
-	h := p.dbs[id]
-	delete(p.dbs, id)
+	entry := p.entries[id]
+	delete(p.entries, id)
 	p.mu.Unlock()
-	if h != nil {
-		h.DB.Close()
+	if entry != nil && entry.handle != nil {
+		_ = entry.handle.DB.Close()
 	}
 }
 
 // Close 关闭全部连接。
 func (p *Pool) Close() {
 	p.mu.Lock()
-	dbs := p.dbs
-	p.dbs = map[string]*Handle{}
+	p.closed = true
+	entries := p.entries
+	p.entries = nil
 	p.mu.Unlock()
-	for _, h := range dbs {
-		h.DB.Close()
+	for _, entry := range entries {
+		if entry.handle != nil {
+			_ = entry.handle.DB.Close()
+		}
 	}
 }
 
@@ -186,41 +215,39 @@ type probeEntry struct {
 	at     time.Time
 }
 
+type probeKey struct {
+	handle      *Handle
+	query, args string
+}
+
 const probeTTL = 30 * time.Second
 
 var (
 	probeMu    sync.Mutex
-	probeCache = map[string]probeEntry{}
+	probeCache = map[probeKey]probeEntry{}
 )
 
 // Probe 推导查询结果字段，带 30s 缓存：设计器每次编辑都会触发校验，避免反复打数据库。
 func (p *Pool) Probe(ctx context.Context, id, query string, args []any) (*core.Schema, error) {
-	key := id + "\x00" + query + "\x00" + fmt.Sprint(args...)
+	h, err := p.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	key := probeKey{handle: h, query: query, args: fmt.Sprintf("%#v", args)}
 	probeMu.Lock()
 	if e, ok := probeCache[key]; ok && time.Since(e.at) < probeTTL {
 		probeMu.Unlock()
 		return e.schema, e.err
 	}
 	probeMu.Unlock()
-	h, err := p.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	s, err := QuerySchema(pctx, h, query, args)
 	probeMu.Lock()
 	if len(probeCache) > 512 { // 简单上限，防止无界增长
-		probeCache = map[string]probeEntry{}
+		probeCache = map[probeKey]probeEntry{}
 	}
 	probeCache[key] = probeEntry{schema: s, err: err, at: time.Now()}
 	probeMu.Unlock()
 	return s, err
-}
-
-// ForgetProbes 清空探测缓存（连接配置变更后调用）。
-func ForgetProbes() {
-	probeMu.Lock()
-	probeCache = map[string]probeEntry{}
-	probeMu.Unlock()
 }

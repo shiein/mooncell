@@ -3,6 +3,7 @@
 package serverops
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 // dialSSH 使用密码认证连接目标，并强制 host key 指纹校验。
 // password 在返回后由调用方负责不再引用；本函数不保存副本。
-func dialSSH(host string, port int, username, password string, hostKeyAlgo, hostKeySHA256 string, timeout time.Duration) (*ssh.Client, error) {
+func dialSSH(ctx context.Context, host string, port int, username, password string, hostKeyAlgo, hostKeySHA256 string, timeout time.Duration) (*ssh.Client, error) {
 	if hostKeySHA256 == "" {
 		return nil, apiErr(CodeHostKeyUnconfirmed, "主机指纹未确认，无法连接", false)
 	}
@@ -24,15 +25,37 @@ func dialSSH(host string, port int, username, password string, hostKeyAlgo, host
 			ssh.Password(password),
 		},
 		HostKeyCallback:   fixedHostKeyCallback(hostKeyAlgo, hostKeySHA256),
-		Timeout:           timeout,
 		HostKeyAlgorithms: nil, // 安全默认，不静默启用弱算法
 	}
 
-	client, err := ssh.Dial("tcp", addr, cfg)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var dialer net.Dialer
+	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, classifySSHDialError(err)
 	}
-	return client, nil
+	deadline, _ := ctx.Deadline()
+	if err := raw.SetDeadline(deadline); err != nil {
+		_ = raw.Close()
+		return nil, classifySSHDialError(err)
+	}
+	// ssh.NewClientConn 不接受 context；关闭底层连接以中断等待中的握手。
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	conn, chans, reqs, err := ssh.NewClientConn(raw, addr, cfg)
+	stop()
+	if ctx.Err() != nil {
+		_ = raw.Close()
+		return nil, classifySSHDialError(ctx.Err())
+	}
+	if err != nil {
+		return nil, classifySSHDialError(err)
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		_ = raw.Close()
+		return nil, classifySSHDialError(err)
+	}
+	return ssh.NewClient(conn, chans, reqs), nil
 }
 
 func classifySSHDialError(err error) error {

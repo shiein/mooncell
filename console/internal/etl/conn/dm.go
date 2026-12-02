@@ -27,17 +27,19 @@ type dm struct{}
 
 func init() { register(dm{}) }
 
-func (dm) ID() string             { return "dm" }
-func (dm) Label() string          { return "达梦 DM8" }
-func (dm) DefaultPort() int       { return 5236 }
-func (dm) DriverName() string     { return "dm" }
-func (dm) HasCatalog() bool       { return false }
-func (dm) Internal() bool         { return false }
+func (dm) ID() string         { return "dm" }
+func (dm) Label() string      { return "达梦 DM8" }
+func (dm) DefaultPort() int   { return 5236 }
+func (dm) DriverName() string { return "dm" }
+func (dm) HasCatalog() bool   { return false }
+func (dm) Internal() bool     { return false }
+
 // 真机实测（DM8，dmdms/chunanyong 驱动）：单语句绑定参数上限 65535。
 func (dm) MaxParams() int         { return 65535 }
 func (dm) VersionSQL() string     { return "SELECT banner FROM v$version WHERE rownum = 1" }
 func (dm) Placeholder(int) string { return "?" }
 func (dm) Quote(s string) string  { return quoteDouble(s) }
+
 // DM8 CASE_SENSITIVE=Y（与既有业务库一致）下未加引号标识符一律存为大写。
 // 全小写输入按未加引号 SQL 语义折叠为大写；含大写的输入视为用户刻意给出确切大小写
 // （可能是引号创建的混合大小写对象），原样引用。
@@ -47,7 +49,7 @@ func (dm) FoldIdent(s string) string {
 	}
 	return s
 }
-func (dm) Lexer() sqltext.Options    { return sqltext.Options{} }
+func (dm) Lexer() sqltext.Options { return sqltext.Options{} }
 
 func (d dm) Qualified(t TableRef) string {
 	if t.Schema == "" {
@@ -58,6 +60,9 @@ func (d dm) Qualified(t TableRef) string {
 
 // DSN：官方驱动不对 userinfo/query 做 URL 解码，凭据须原样拼接（见 dataresource/dsn.go 的真机结论）。
 func (d dm) DSN(c Config, password string) (string, error) {
+	if err := ValidateSSLMode(d.ID(), c.SSLMode); err != nil {
+		return "", err
+	}
 	if strings.Contains(c.Username, ":") {
 		return "", fmt.Errorf("达梦用户名不能包含冒号")
 	}

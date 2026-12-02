@@ -56,6 +56,123 @@ func problemCodes(p core.Problems, sev core.Severity) map[string]bool {
 	return m
 }
 
+func TestKeyWritersUseDatabaseComparison(t *testing.T) {
+	for _, op := range []string{"update", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			e, db := env(t)
+			mustExec(t, db, `CREATE TABLE target (grp INTEGER, code TEXT COLLATE NOCASE, v INTEGER, PRIMARY KEY (grp,code))`)
+			mustExec(t, db, `INSERT INTO target VALUES (1,'ABC',0), (2,'ABC',0)`)
+			cfg := map[string]any{"connection": "db", "table": "target",
+				"keys": []map[string]string{{"stream": "grp", "column": "grp"}, {"stream": "code", "column": "code"}}}
+			if op == "update" {
+				cfg["fields"] = []map[string]string{{"stream": "v", "column": "v"}}
+			}
+			def := &pipeline.Definition{
+				Nodes: []pipeline.Node{
+					node("src", "generate_rows", map[string]any{"limit": 3, "sequenceField": "v"}),
+					node("keys", "calculator", map[string]any{"fields": []map[string]string{
+						{"name": "grp", "kind": "integer", "expr": "1"},
+						{"name": "code", "kind": "string", "expr": `decode(v, 1, "abc", 2, "AbC", "missing")`},
+					}}),
+					node("write", op, cfg),
+				},
+				Hops: []pipeline.Hop{hop("src", "main", "keys"), hop("keys", "main", "write")},
+			}
+			result := run(t, e, def, nil)
+			if result.Err != nil || result.Metrics["write"].Updated != 1 {
+				t.Fatalf("%s 应命中一个目标键：%v %+v", op, result.Err, result.Metrics["write"])
+			}
+			if op == "update" && count(t, db, "SELECT v FROM target WHERE grp=1") != 2 {
+				t.Fatal("数据库判定等价的输入键应采用最后一行")
+			}
+			if op == "delete" && count(t, db, "SELECT count(*) FROM target WHERE grp=1") != 0 {
+				t.Fatal("数据库命中的目标行仍存在")
+			}
+			if count(t, db, "SELECT count(*) FROM target WHERE grp=2 AND v=0") != 1 {
+				t.Fatal("另一个复合键被修改")
+			}
+		})
+	}
+}
+
+func TestTableInputReleasesSingleConnectionBeforeSending(t *testing.T) {
+	e, db := env(t)
+	mustExec(t, db, "CREATE TABLE src (id INTEGER)")
+	mustExec(t, db, "CREATE TABLE dst (id INTEGER)")
+	mustExec(t, db, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<40) INSERT INTO src SELECT i FROM n")
+	def := &pipeline.Definition{
+		Settings: pipeline.Settings{BatchSize: 2, ChannelBatches: 1},
+		Nodes: []pipeline.Node{
+			node("read", "table_input", map[string]any{"connection": "db", "sql": "SELECT id FROM src ORDER BY id", "maxRows": 36}),
+			node("write", "table_output", map[string]any{"connection": "db", "table": "dst", "commitSize": 1}),
+		},
+		Hops: []pipeline.Hop{hop("read", "main", "write")},
+	}
+	plan := pipeline.Compile(t.Context(), def, pipeline.CompileOptions{Env: e})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if result := pipeline.Run(ctx, plan, pipeline.RunOptions{Env: e}); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	rows, err := db.Query("SELECT id FROM dst ORDER BY rowid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+		var id int
+		if err := rows.Scan(&id); err != nil || id != n {
+			t.Fatalf("第 %d 行，得到 id=%d (%v)", n, id, err)
+		}
+	}
+	if err := rows.Err(); err != nil || n != 36 {
+		t.Fatalf("应按 maxRows 写入 36 行，实际 %d (%v)", n, err)
+	}
+}
+
+func TestCSVOutputPreservesTypedValuesAndHeader(t *testing.T) {
+	dir := t.TempDir()
+	e := withFileRoot(core.MapEnv{}, dir)
+	const data = "id,ts,qty\n1,2026-01-01T12:00:00.1+08:00,\n2,2026-01-01T12:00:00.9+08:00,\n"
+	if err := os.WriteFile(filepath.Join(dir, "in.csv"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fields := []map[string]string{{"name": "id", "kind": "integer"}, {"name": "ts", "kind": "timestamp"}, {"name": "qty", "kind": "integer"}}
+	export := func(input, output string) {
+		t.Helper()
+		def := &pipeline.Definition{
+			Nodes: []pipeline.Node{
+				node("in", "csv_input", map[string]any{"path": input, "fields": fields, "hasHeader": true}),
+				node("out", "csv_output", map[string]any{"path": output, "header": true}),
+			},
+			Hops: []pipeline.Hop{hop("in", "main", "out")},
+		}
+		if result := run(t, e, def, nil); result.Err != nil {
+			t.Fatal(result.Err)
+		}
+		if contents, err := os.ReadFile(filepath.Join(dir, output)); err != nil || string(contents) != data {
+			t.Fatalf("保存 %s 后内容失真：%q (%v)", output, contents, err)
+		}
+	}
+	export("in.csv", "out.csv")
+	export("out.csv", "reimport.csv")
+	empty := &pipeline.Definition{
+		Nodes: []pipeline.Node{
+			node("in", "generate_rows", map[string]any{"sequenceField": "id", "limit": 0}),
+			node("out", "csv_output", map[string]any{"path": "empty.csv", "header": true}),
+		},
+		Hops: []pipeline.Hop{hop("in", "main", "out")},
+	}
+	if result := run(t, e, empty, nil); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+	if contents, err := os.ReadFile(filepath.Join(dir, "empty.csv")); err != nil || string(contents) != "id\n" {
+		t.Fatalf("零数据行只应写表头：%q (%v)", contents, err)
+	}
+}
+
 // merge_rows 满批发送后复用底层数组，下游未读的批被下一批覆盖。
 func TestRegressMergeRowsBatchNotReused(t *testing.T) {
 	e, db := env(t)

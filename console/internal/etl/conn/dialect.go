@@ -35,6 +35,17 @@ type Config struct {
 	Options       Options `json:"options"`
 }
 
+// ValidateSSLMode 校验连接可兑现的 SSL 策略。
+func ValidateSSLMode(dbType, mode string) error {
+	if mode != "" && mode != "disable" && mode != "require" {
+		return fmt.Errorf("SSL 模式无效")
+	}
+	if dbType == "dm" && mode == "require" {
+		return fmt.Errorf("达梦连接不支持强制 SSL 加密")
+	}
+	return nil
+}
+
 // Options 是连接级可调参数。
 type Options struct {
 	ConnectTimeoutSec int    `json:"connectTimeoutSec"` // 默认 10

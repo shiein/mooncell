@@ -155,9 +155,19 @@ func (m *runManager) cancelAll(reason string) {
 
 // Trigger 创建运行并异步执行。
 func (s *Service) Trigger(defID string, opts TriggerOptions) (store.Run, error) {
-	if s.isDraining() {
+	s.drainMu.Lock()
+	if s.draining {
+		s.drainMu.Unlock()
 		return store.Run{}, errors.New("Console 正在升级，暂不接受新的运行")
 	}
+	// 从接受请求到进入 active 都算在途，让升级拒绝尚未登记的运行。
+	s.pendingTriggers++
+	s.drainMu.Unlock()
+	defer func() {
+		s.drainMu.Lock()
+		s.pendingTriggers--
+		s.drainMu.Unlock()
+	}()
 	var (
 		def      store.Definition
 		snapshot json.RawMessage

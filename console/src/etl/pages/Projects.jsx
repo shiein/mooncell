@@ -95,11 +95,8 @@ export function ProjectsPage({ go, isAdmin }) {
     const f = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!f) return;
-    let document;
     try {
-      document = JSON.parse(await f.text());
-    } catch (x) { toast('文件不是合法 JSON', { tone: 'error' }); return; }
-    try {
+      const document = await f.text();
       const preview = await etlApi.importPreview(document);
       setImporting({ document, preview });
     } catch (x) { toast(x.message, { tone: 'error' }); }
@@ -236,7 +233,7 @@ function RowMenu({ d, onChanged }) {
           try {
             const pkg = await etlApi.exportDefinition(d.id);
             const a = document.createElement('a');
-            a.href = URL.createObjectURL(new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' }));
+            a.href = URL.createObjectURL(new Blob([pkg], { type: 'application/json' }));
             a.download = `${d.name}.etl.json`;
             a.click();
             setTimeout(() => URL.revokeObjectURL(a.href), 1000);

@@ -54,8 +54,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 	// WebSocket 已 hijack，不继续依赖 request context；用专用 context 统一中断读写。
 	ctx, cancelWS := context.WithCancel(context.Background())
 	defer cancelWS()
-	// WS 结束后必须释放 PTY；若客户端已走，关闭整会话避免占限额（SFTP 同会话一并结束）。
-	// 浏览器正常卸载会再调 DELETE session；此处保证异常断线也能回收。
+	// WS 结束后释放 PTY；当前终端退出时一并回收 SSH 会话。
 	defer func() {
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
@@ -72,35 +71,32 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess.mu.Lock()
-	// 同一 session 只允许一个 PTY；替换旧的。
-	if sess.sshSession != nil {
-		_ = sess.sshSession.Close()
+	if sess.closed.Load() {
+		sess.mu.Unlock()
+		_ = sshSess.Close()
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSessionClosed, "message": "会话已结束"})
+		return
 	}
+	// 同一 session 只允许一个 PTY；替换旧的。
+	previous := sess.sshSession
 	sess.sshSession = sshSess
 	sess.mu.Unlock()
+	if previous != nil {
+		_ = previous.Close()
+	}
 
 	// 远端 shell 退出或 WS 结束时的统一清理。
 	ptyDone := make(chan struct{})
 	var closeOnce sync.Once
-	finish := func(closeFullSession bool) {
+	finish := func() {
 		closeOnce.Do(func() {
-			sess.mu.Lock()
-			if sess.sshSession == sshSess {
-				sess.sshSession = nil
-			}
-			sess.mu.Unlock()
-			_ = sshSess.Close()
 			close(ptyDone)
-			if closeFullSession && !sess.closed.Load() {
-				// 终端是工作台主通道：WS 异常结束后回收整个 SSH，防止僵尸占限额。
-				// 用户若仍需 SFTP，须保持终端 WS 或重新创建 session。
-				sess.Close()
-			}
 			// 远端 exit、撤权、idle/绝对超时都必须立即打断 conn.Read。
 			cancelWS()
+			sess.closeIfTerminal(sshSess)
 		})
 	}
-	defer finish(true)
+	defer finish()
 
 	// 完整一点的 termios，减少 bash/readline 在半残模式下的回显错位。
 	modes := ssh.TerminalModes{
@@ -154,7 +150,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 	// 监听远端 shell 退出，及时通知浏览器并回收。
 	go func() {
 		_ = sshSess.Wait()
-		finish(true)
+		finish()
 	}()
 
 	_ = writeWSJSON(ctx, conn, map[string]any{"type": "ready"})
@@ -221,13 +217,13 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 			case <-t.C:
 				if s.valid != nil && !s.valid(loginSessionID) {
 					_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeMooncellSessionExp, "message": "登录已过期"})
-					finish(true)
+					finish()
 					return
 				}
 				if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
 					missed++
 					if missed >= defaultKeepaliveMissed {
-						finish(true)
+						finish()
 						return
 					}
 				} else {
@@ -350,7 +346,7 @@ readLoop:
 			_ = writeTxt(map[string]any{"type": "pong"})
 		case "close":
 			_ = writeTxt(map[string]any{"type": "exit", "code": 0})
-			finish(true)
+			finish()
 			return
 		}
 	}
@@ -362,7 +358,6 @@ readLoop:
 	}
 	_ = writeTxt(map[string]any{"type": "exit", "code": 0})
 	log.Printf("[serverops] terminal closed user=%s resource=%s", user, resourceID)
-	// defer finish(true) 回收 SSH
 }
 
 func writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) error {

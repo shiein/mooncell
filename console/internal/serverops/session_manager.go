@@ -403,31 +403,33 @@ func (m *SessionManager) CloseAll() {
 
 // Close 关闭 SSH/SFTP 并注销。可重复调用。
 func (s *Session) Close() {
-	if !s.closed.CompareAndSwap(false, true) {
+	s.closeIfTerminal(nil)
+}
+
+// closeIfTerminal 只允许当前 PTY 的退出关闭整个会话；nil 表示显式关闭会话。
+func (s *Session) closeIfTerminal(terminal *ssh.Session) {
+	s.mu.Lock()
+	if terminal != nil && s.sshSession != terminal || !s.closed.CompareAndSwap(false, true) {
+		s.mu.Unlock()
 		return
 	}
+	pty, files, client := s.sshSession, s.sftp, s.client
+	s.sshSession, s.sftp, s.client = nil, nil, nil
+	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.mu.Lock()
-	if s.sshSession != nil {
-		_ = s.sshSession.Close()
-		s.sshSession = nil
-	}
-	if s.sftp != nil {
-		_ = s.sftp.Close()
-		s.sftp = nil
-	}
-	client := s.client
-	s.client = nil
-	mgr := s.mgr
-	id := s.ID
-	s.mu.Unlock()
 	if client != nil {
 		_ = client.Close()
 	}
-	if mgr != nil {
-		mgr.Unregister(id)
+	if pty != nil {
+		_ = pty.Close()
+	}
+	if files != nil {
+		_ = files.Close()
+	}
+	if s.mgr != nil {
+		s.mgr.Unregister(s.ID)
 	}
 }
 
@@ -450,8 +452,14 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 			return
 		}
 		s.mu.Lock()
-		s.sftp = c
+		closed := s.closed.Load()
+		if !closed {
+			s.sftp = c
+		}
 		s.mu.Unlock()
+		if closed {
+			_ = c.Close()
+		}
 	})
 	if s.sftpErr != nil {
 		return nil, s.sftpErr

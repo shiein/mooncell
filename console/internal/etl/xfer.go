@@ -4,6 +4,7 @@ package etl
 // 缺失项由用户在导入预览中选择目标或保留原引用（草稿态，校验会提示）。
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,8 +86,8 @@ func docRefs(doc json.RawMessage) (connIDs, defIDs []string) {
 // 导出后无论到哪里都无法解密，带着只会造成「静默失效」的错觉。
 // 返回处理后的文档与是否有改动。
 func stripExportSecrets(doc json.RawMessage) (json.RawMessage, bool) {
-	var d map[string]any
-	if err := json.Unmarshal(doc, &d); err != nil {
+	d, err := decodeTransferDoc(doc)
+	if err != nil {
 		return doc, false
 	}
 	nodes, _ := d["nodes"].([]any)
@@ -134,8 +135,8 @@ func parseExport(raw json.RawMessage) (exportDoc, error) {
 
 // remapDoc 按映射表替换 doc.nodes[].config 中的引用值；未映射项保留原值（草稿态）。
 func remapDoc(doc json.RawMessage, connMap, defMap map[string]string) (json.RawMessage, error) {
-	var d map[string]any
-	if err := json.Unmarshal(doc, &d); err != nil {
+	d, err := decodeTransferDoc(doc)
+	if err != nil {
 		return nil, err
 	}
 	nodes, _ := d["nodes"].([]any)
@@ -159,6 +160,17 @@ func remapDoc(doc json.RawMessage, connMap, defMap map[string]string) (json.RawM
 		}
 	}
 	return json.Marshal(d)
+}
+
+func decodeTransferDoc(doc json.RawMessage) (map[string]any, error) {
+	if !json.Valid(doc) {
+		return nil, errors.New("文档不是合法 JSON")
+	}
+	var d map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(doc))
+	decoder.UseNumber()
+	err := decoder.Decode(&d)
+	return d, err
 }
 
 // exportDefinition 导出单个定义为 JSON 包（GET /api/etl/definitions/{id}/export）。

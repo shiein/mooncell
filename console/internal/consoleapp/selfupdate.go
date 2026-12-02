@@ -47,7 +47,22 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有自更新进行中,请稍后重试"})
 		return
 	}
-	defer a.selfUpdateMu.Unlock()
+	var deployDraining, restartScheduled bool
+	var endETLDrain func()
+	release := func() {
+		if endETLDrain != nil {
+			endETLDrain()
+		}
+		if deployDraining {
+			a.endDrain()
+		}
+		a.selfUpdateMu.Unlock()
+	}
+	defer func() {
+		if !restartScheduled {
+			release()
+		}
+	}()
 
 	// 空闲门禁 + draining:self-exec 重启会丢内存状态——在飞部署/还原/启停/下线(busy)与活跃分块
 	// 上传会话(uploads)都会因重启留下半完成操作/孤儿临时文件/续传 404。
@@ -57,7 +72,7 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有自更新进行中,请稍后重试"})
 		return
 	}
-	defer a.endDrain() // 失败/未重启时恢复;成功 self-exec 不返回,draining 随进程消失
+	deployDraining = true
 	if !a.waitDrained(selfUpdateDrainTimeout) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "有部署/还原/启停/下线在进行中,请稍后再自更新"})
 		return
@@ -72,7 +87,7 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
 		}
-		defer a.etl.EndDrain()
+		endETLDrain = a.etl.EndDrain
 	}
 
 	// 自更新是 Linux 部署特性(nohup 无监管场景):darwin 上跑的 Console(开发机)拒绝任何上传,
@@ -175,7 +190,10 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 延迟 self-exec:先让 200 回到浏览器,再用新二进制就地重启(同 PID,端口在新映像启动时重新 bind)。
+	// 这段时间仍持有自更新锁和两道准入门禁，exec 失败并尝试回滚后才恢复。
+	restartScheduled = true
 	go func() {
+		defer release()
 		time.Sleep(500 * time.Millisecond)
 		argv := append([]string{exe}, os.Args[1:]...)
 		log.Printf("[self-update] Console %s → %s,exec 新二进制就地重启", consoleVersion, version)

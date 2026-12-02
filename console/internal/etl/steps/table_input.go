@@ -1,9 +1,12 @@
 package steps
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"mooncell/console/internal/etl/conn"
@@ -103,28 +106,84 @@ func init() {
 				}
 				reader := conn.NewRowReader(h, rows, runtime)
 				em := rc.Emitter(core.PortMain)
-				var n int64
-				for {
-					row, ok, err := reader.Next()
-					if err != nil {
-						return err
-					}
-					if !ok {
-						break
-					}
-					rc.Metrics.Input.Add(1)
-					if err := em.Emit(ctx, row); err != nil {
-						return err
-					}
-					n++
-					if c.MaxRows > 0 && n >= c.MaxRows {
-						break
-					}
+				emit := func(row core.Row) error { return em.Emit(ctx, row) }
+				if h.DB.Stats().MaxOpenConnections == 1 && rc.HasOutput(core.PortMain) {
+					// 输出会阻塞在有界通道上。先保存查询结果、释放唯一连接，下游才能查询或写库。
+					err = spoolTableInput(ctx, rc, runtime, reader, c.MaxRows, emit)
+				} else {
+					err = readTableInput(ctx, reader, c.MaxRows, rc.Metrics, emit)
+				}
+				if err != nil {
+					return err
 				}
 				return em.Flush(ctx)
 			}), nil
 		},
 	}))
+}
+
+func readTableInput(ctx context.Context, rows *conn.RowReader, maxRows int64, metrics *core.Metrics, consume func(core.Row) error) error {
+	for n := int64(0); maxRows <= 0 || n < maxRows; n++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row, ok, err := rows.Next()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		metrics.Input.Add(1)
+		if err := consume(row); err != nil {
+			return err
+		}
+	}
+	return rows.Close()
+}
+
+func spoolTableInput(ctx context.Context, rc *core.RunContext, schema *core.Schema, rows *conn.RowReader, maxRows int64, emit func(core.Row) error) error {
+	dir, err := rc.TempDir()
+	if err != nil {
+		return fmt.Errorf("创建表输入暂存目录失败：%w", err)
+	}
+	file, err := os.CreateTemp(dir, "table-input-*.bin")
+	if err != nil {
+		return fmt.Errorf("创建表输入暂存文件失败：%w", err)
+	}
+	defer file.Close()
+	rc.Log.Debug("连接池仅允许一个连接，表输入在释放连接后输出暂存行")
+	bw := bufio.NewWriter(file)
+	var spooled int64
+	if err := readTableInput(ctx, rows, maxRows, rc.Metrics, func(row core.Row) error {
+		if err := encodeRow(bw, schema, row); err != nil {
+			return fmt.Errorf("暂存表输入失败：%w", err)
+		}
+		spooled++
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("暂存表输入失败：%w", err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("读取表输入暂存文件失败：%w", err)
+	}
+	br := bufio.NewReader(file)
+	for range spooled {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row, err := decodeRow(br, schema)
+		if err != nil {
+			return fmt.Errorf("读取表输入暂存文件失败：%w", err)
+		}
+		if err := emit(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func oneLine(s string) string {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
@@ -208,6 +209,19 @@ type CSVOutputConfig struct {
 	Append    bool   `json:"append"` // 追加而非覆盖
 }
 
+func csvFieldValue(value any, field core.Field) string {
+	if value == nil {
+		return "" // csvRow 以空字段表示 NULL。
+	}
+	if t, ok := value.(time.Time); ok {
+		if field.Kind == core.KindDate {
+			return t.Format(time.DateOnly)
+		}
+		return t.Format(time.RFC3339Nano)
+	}
+	return core.FormatFieldValue(value, field)
+}
+
 func init() {
 	core.Steps.Register(core.Define(core.Definition[CSVOutputConfig]{
 		Meta: core.Meta{
@@ -243,7 +257,7 @@ func init() {
 			if rc.Copies > 1 {
 				return nil, fmt.Errorf("「CSV 输出」不支持并行副本（%d）", rc.Copies)
 			}
-			return core.RunnerFunc(func(ctx context.Context) error {
+			return core.RunnerFunc(func(ctx context.Context) (err error) {
 				p, err := resolveFilePath(rc.Env, c.Path, true)
 				if err != nil {
 					return err
@@ -261,13 +275,23 @@ func init() {
 				if err != nil {
 					return fmt.Errorf("打开文件失败：%w", err)
 				}
+				defer func() {
+					if closeErr := f.Close(); err == nil && closeErr != nil {
+						err = fmt.Errorf("关闭文件失败：%w", closeErr)
+					}
+				}()
 				wr, err := encodeWriter(f, c.Encoding)
 				if err != nil {
-					f.Close()
 					return err
 				}
-				// wr 均为 io.Closer（*os.File 或 transform.Writer，后者关闭时会冲刷并关闭底层文件）。
-				closer := wr.(io.Closer)
+				// 编码器关闭时会冲刷待写字符；文件由上面的 defer 关闭。
+				if encoder, ok := wr.(*transform.Writer); ok {
+					defer func() {
+						if closeErr := encoder.Close(); err == nil && closeErr != nil {
+							err = fmt.Errorf("写文件失败：%w", closeErr)
+						}
+					}()
+				}
 				w := csv.NewWriter(wr)
 				w.Comma = delim
 				in := rc.In(core.PortMain)
@@ -277,7 +301,6 @@ func init() {
 						names[i] = f.Name
 					}
 					if err := w.Write(names); err != nil {
-						f.Close()
 						return err
 					}
 				}
@@ -286,7 +309,7 @@ func init() {
 				err = in.Each(ctx, func(b core.Batch) error {
 					for _, row := range b.Rows {
 						for i := 0; i < in.Schema.Len(); i++ {
-							rec[i] = core.FormatFieldValue(row[i], in.Schema.Field(i))
+							rec[i] = csvFieldValue(row[i], in.Schema.Field(i))
 						}
 						if err := w.Write(rec); err != nil {
 							return err
@@ -298,8 +321,9 @@ func init() {
 					}
 					return out.Send(ctx, b)
 				})
-				if cerr := closer.Close(); err == nil {
-					err = cerr
+				if err == nil {
+					w.Flush()
+					err = w.Error()
 				}
 				if err != nil {
 					return fmt.Errorf("写文件失败：%w", err)

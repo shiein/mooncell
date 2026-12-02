@@ -342,17 +342,12 @@ func (s *Service) attachEditableMeta(ctx context.Context, ws *Workspace, sqlText
 	if !ok {
 		return
 	}
-	schema := target.Schema
+	schema, table := target.namesFor(ws.Adapter)
 	if schema == "" {
-		res, found, err := GetDataResource(s.db, ws.ResourceID)
-		if err != nil {
-			return
-		}
-		if found {
-			schema = BoundSchema(res)
-		}
+		result.Editable = &EditableInfo{Reason: "请在 SELECT 中用模式名限定目标表后再就地编辑"}
+		return
 	}
-	obj := MetadataNode{Kind: NodeTable, Schema: schema, Name: target.Table}
+	obj := MetadataNode{Kind: NodeTable, Schema: schema, Name: table}
 	mctx, cancel := context.WithTimeout(ctx, MetadataTimeout)
 	defer cancel()
 	structure, err := ws.Adapter.Describe(mctx, obj)
@@ -360,7 +355,7 @@ func (s *Service) attachEditableMeta(ctx context.Context, ws *Workspace, sqlText
 		return
 	}
 	pks := primaryKeyColumns(structure)
-	info := &EditableInfo{Schema: schema, Table: target.Table}
+	info := &EditableInfo{Schema: schema, Table: table}
 	if len(pks) == 0 {
 		info.Reason = "该表没有主键，无法安全地修改或删除行"
 		result.Editable = info
@@ -399,10 +394,8 @@ func (s *Service) ApplyRowEditsHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSONBodyError(w, err)
 		return
 	}
-	body.Table = strings.TrimSpace(body.Table)
-	body.Schema = strings.TrimSpace(body.Schema)
-	if body.Table == "" {
-		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "表名不能为空")
+	if strings.TrimSpace(body.Schema) == "" || strings.TrimSpace(body.Table) == "" {
+		writeErr(w, http.StatusBadRequest, "VALIDATION_ERROR", "就地编辑需要明确的模式名和表名")
 		return
 	}
 

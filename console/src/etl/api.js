@@ -1,12 +1,13 @@
 // 数据集成模块 API 客户端（/api/etl/*）。401 由全局 fetch 包装统一回登录页。
 
-async function req(method, url, body) {
+async function req(method, url, body, { readAsText = false } = {}) {
   const opts = { method, credentials: 'same-origin', headers: {} };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
+    opts.body = typeof body === 'string' ? body : JSON.stringify(body);
   }
   const r = await fetch(url, opts);
+  if (r.ok && readAsText) return r.text();
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
     const err = new Error(d.error || `HTTP ${r.status}`);
@@ -25,6 +26,12 @@ const q = (params) => {
   return str ? `?${str}` : '';
 };
 const enc = encodeURIComponent;
+
+function importBody(document, connectionMap = {}, definitionMap = {}) {
+  // 校验文件语法，但直接提交原始数字文本，避免大整数经过 Number 转换。
+  try { JSON.parse(document); } catch { throw new Error('文件不是合法 JSON'); }
+  return `{"document":${document},"connectionMap":${JSON.stringify(connectionMap)},"definitionMap":${JSON.stringify(definitionMap)}}`;
+}
 
 export const etlApi = {
   overview: () => req('GET', '/api/etl/overview'),
@@ -45,9 +52,9 @@ export const etlApi = {
   updateDefinition: (id, d) => req('PUT', `/api/etl/definitions/${enc(id)}`, d),
   deleteDefinition: (id, force) => req('DELETE', `/api/etl/definitions/${enc(id)}${force ? '?force=1' : ''}`),
   duplicate: (id) => req('POST', `/api/etl/definitions/${enc(id)}/duplicate`),
-  exportDefinition: (id) => req('GET', `/api/etl/definitions/${enc(id)}/export`),
-  importPreview: (document) => req('POST', '/api/etl/definitions/import/preview', { document }),
-  importDefinition: (payload) => req('POST', '/api/etl/definitions/import', payload),
+  exportDefinition: (id) => req('GET', `/api/etl/definitions/${enc(id)}/export`, undefined, { readAsText: true }),
+  importPreview: (document) => req('POST', '/api/etl/definitions/import/preview', importBody(document)),
+  importDefinition: ({ document, connectionMap, definitionMap }) => req('POST', '/api/etl/definitions/import', importBody(document, connectionMap, definitionMap)),
   versions: (id) => req('GET', `/api/etl/definitions/${enc(id)}/versions`).then((d) => d.versions || []),
   version: (id, rev) => req('GET', `/api/etl/definitions/${enc(id)}/versions/${rev}`),
   restoreVersion: (id, rev) => req('POST', `/api/etl/definitions/${enc(id)}/versions/${rev}/restore`),

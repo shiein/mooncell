@@ -106,7 +106,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	uGen := s.sess.UserGeneration(user)
 	lGen := s.sess.LoginSessionGeneration(loginSessionID)
 
-	client, err := dialSSH(res.Host, res.Port, res.Username, string(pw), res.HostKeyAlgorithm, res.HostKeySHA256, s.cfg.connectTimeout())
+	client, err := dialSSH(r.Context(), res.Host, res.Port, res.Username, string(pw), res.HostKeyAlgorithm, res.HostKeySHA256, s.cfg.connectTimeout())
 	if err != nil {
 		if ae, ok := err.(*APIError); ok && ae.Code == CodeSSHAuthFailed {
 			if usingLease {

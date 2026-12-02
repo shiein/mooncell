@@ -159,6 +159,23 @@ func LookupSQL(d Dialect, t TableRef, keys, fetch []string, nkeys int) string {
 	return b.String()
 }
 
+// IndexedKeyLookupSQL 给每组输入参数标上其批内序号，使用目标列自身的比较语义查找命中。
+// 返回序号与目标键列。调用方须限制 UNION ALL 的分支数。
+func IndexedKeyLookupSQL(d Dialect, t TableRef, keys []string, nkeys int) string {
+	var b strings.Builder
+	projection := quoteAll(d, keys)
+	table := d.Qualified(t)
+	p := 1
+	for i := 0; i < nkeys; i++ {
+		if i > 0 {
+			b.WriteString(" UNION ALL ")
+		}
+		fmt.Fprintf(&b, "SELECT %d, %s FROM %s WHERE ", i, projection, table)
+		p = keyCond(d, &b, keys, p)
+	}
+	return b.String()
+}
+
 // keyWhere 生成 nkeys 组键的等值条件：单键 IN (…)，复合键 (k1=? AND k2=?) OR …。
 func keyWhere(d Dialect, keys []string, nkeys int) string {
 	var b strings.Builder

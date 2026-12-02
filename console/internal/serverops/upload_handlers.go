@@ -497,23 +497,34 @@ func (s *Service) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 先检查目标并准备原权限。失败时保持 uploading，原文件仍在。
+	target, targetErr := sc.Lstat(tr.RemotePath)
+	targetExists := targetErr == nil
+	if targetErr != nil && !os.IsNotExist(targetErr) {
+		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "无法检查远端目标文件", true)
+		return
+	}
+	if targetExists {
+		if !tr.Overwrite {
+			writeErr(w, http.StatusConflict, CodeRemoteTargetExists, "目标文件已存在且未允许覆盖", false)
+			return
+		}
+		if !target.Mode().IsRegular() {
+			writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "覆盖仅支持普通文件，已保留原目标", false)
+			return
+		}
+		if err := sc.Chmod(tr.RemoteTempPath, target.Mode().Perm()); err != nil {
+			writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "无法保留目标文件权限，已保留原文件", true)
+			return
+		}
+	}
+
 	now := time.Now().UnixMilli()
 	if err := updateTransferState(s.db, tid, TransferCompleting, now); err != nil {
 		writeErr(w, http.StatusInternalServerError, CodeDBError, "更新传输状态失败", true)
 		return
 	}
 
-	// 完成阶段重新检查目标是否存在，严格遵守初始化时持久化的 overwrite。
-	_, targetErr := sc.Stat(tr.RemotePath)
-	targetExists := targetErr == nil
-	if targetExists && !tr.Overwrite {
-		if err := updateTransferState(s.db, tid, TransferUploading, now); err != nil {
-			writeErr(w, http.StatusInternalServerError, CodeDBError, "恢复传输状态失败", true)
-			return
-		}
-		writeErr(w, http.StatusConflict, CodeRemoteTargetExists, "目标文件已存在且未允许覆盖", false)
-		return
-	}
 	if targetExists {
 		if err := sc.PosixRename(tr.RemoteTempPath, tr.RemotePath); err != nil {
 			if stateErr := updateTransferState(s.db, tid, TransferUploading, now); stateErr != nil {

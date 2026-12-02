@@ -22,6 +22,7 @@ func TestDetectEditableSelect(t *testing.T) {
 		{`SELECT name FROM users`, false, "", ""},
 		{`SELECT * FROM a JOIN b ON a.id=b.id`, false, "", ""},
 		{`SELECT * FROM a, b`, false, "", ""},
+		{`SELECT * FROM db.schema_name.users`, false, "", ""},
 		{`SELECT * FROM (SELECT 1) t`, false, "", ""},
 		{`SELECT * FROM a UNION SELECT * FROM b`, false, "", ""},
 		{`WITH t AS (SELECT 1) SELECT * FROM t`, false, "", ""},
@@ -40,5 +41,18 @@ func TestDetectEditableSelect(t *testing.T) {
 		if got.Schema != c.schema || got.Table != c.table {
 			t.Errorf("DetectEditableSelect(%q) = %+v want schema=%q table=%q", c.sql, got, c.schema, c.table)
 		}
+	}
+}
+
+func TestEditableTargetFoldsOnlyUnquotedNames(t *testing.T) {
+	got, ok := DetectEditableSelect(`SELECT * FROM Public."Orders"`)
+	if !ok {
+		t.Fatal("未识别带引号的限定表名")
+	}
+	if schema, table := got.namesFor(&pgAdapter{}); schema != "public" || table != "Orders" {
+		t.Fatalf("PostgreSQL 表名 %q.%q", schema, table)
+	}
+	if schema, table := got.namesFor(&dmAdapter{}); schema != "PUBLIC" || table != "Orders" {
+		t.Fatalf("DM 表名 %q.%q", schema, table)
 	}
 }

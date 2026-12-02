@@ -21,6 +21,7 @@ import (
 	"mooncell/console/internal/etl/actions"
 	"mooncell/console/internal/etl/conn"
 	"mooncell/console/internal/etl/core"
+	"mooncell/console/internal/etl/pipeline"
 	"mooncell/console/internal/etl/store"
 )
 
@@ -91,6 +92,12 @@ func TestServiceLifecycle(t *testing.T) {
 	var bad map[string]any
 	if code := h.call("POST", "/api/etl/connections", map[string]any{"name": "x", "dbType": "sqlite", "host": "h", "port": 1, "username": "u"}, &bad); code != 400 {
 		t.Fatalf("测试方言不应可经 API 创建：%d %v", code, bad)
+	}
+	for _, endpoint := range []string{"/api/etl/connections", "/api/etl/connections/test"} {
+		dm := conn.Config{Name: "dm", DBType: "dm", Host: "127.0.0.1", Port: 1, Username: "op", SSLMode: "require"}
+		if code := h.call("POST", endpoint, dm, &bad); code != 400 || !strings.Contains(fmt.Sprint(bad["error"]), "达梦连接不支持强制 SSL 加密") {
+			t.Fatalf("应拒绝达梦强制加密配置：%s %d %v", endpoint, code, bad)
+		}
 	}
 	target := filepath.Join(t.TempDir(), "target.db")
 	ct, _ := h.s.box.Seal("secret-pw", "conn_test")
@@ -253,6 +260,93 @@ func TestDrainGate(t *testing.T) {
 		t.Fatal("draining 期间应拒绝新运行")
 	}
 	h.s.EndDrain()
+}
+
+func TestDrainRejectsTriggerWaitingForRegistration(t *testing.T) {
+	h := newHarness(t)
+	def, err := h.s.st.CreateDefinition(store.Definition{Kind: "pipeline", Name: "运行请求",
+		Doc: json.RawMessage(`{"kind":"pipeline","nodes":[{"id":"g","type":"generate_rows","name":"g","config":{"limit":1}}]}`)}, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := h.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	type triggerResult struct {
+		run store.Run
+		err error
+	}
+	done := make(chan triggerResult, 1)
+	go func() {
+		run, err := h.s.Trigger(def.ID, TriggerOptions{Trigger: "manual", User: "admin"})
+		done <- triggerResult{run, err}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.s.drainMu.Lock()
+		pending := h.s.pendingTriggers
+		h.s.drainMu.Unlock()
+		if pending > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("运行请求未进入准入阶段")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := h.s.BeginDrain(); !errors.Is(err, ErrBusy) {
+		t.Fatalf("未登记完的运行应阻止升级，得到 %v", err)
+	}
+	_ = holder.Close()
+	select {
+	case result := <-done:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for h.s.runs.get(result.run.ID) != nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if run, err := h.s.st.GetRun(result.run.ID); err != nil || run.Status != store.RunSucceeded {
+			t.Fatalf("运行没有正常结束：%s (%v)", run.Status, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("释放单连接后运行没有开始")
+	}
+}
+
+func TestNewKeepsExistingFileRootPermissions(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "exchange")
+	if err := os.Mkdir(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "etl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(db, filepath.Join(dir, "etl.db"), Config{FileRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	defer s.Close()
+	st, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := st.Mode().Perm(); mode != 0o770 {
+		t.Fatalf("已有 file_root 权限变为 %04o，期望 0770", mode)
+	}
 }
 
 // 作业引用的转换定义随运行快照固定：触发后修改转换不影响本次执行与续跑。
@@ -531,6 +625,32 @@ func TestErrorSampleBounds(t *testing.T) {
 	}
 	if sampleValue(nil) != nil || sampleValue(int64(7)) != int64(7) {
 		t.Fatal("常规值应原样保留")
+	}
+}
+
+func TestDefinitionTransferPreservesIntegerDefaults(t *testing.T) {
+	doc := json.RawMessage(`{
+		"kind":"pipeline",
+		"params":[{"name":"order_id","kind":"integer","default":{"kind":"integer","value":9007199254740993}}],
+		"nodes":[{"id":"in","type":"table_input","config":{"connection":"old","secretCipher":"fixture"}}]
+	}`)
+	exported, stripped := stripExportSecrets(doc)
+	if !stripped || bytes.Contains(exported, []byte("secretCipher")) {
+		t.Fatalf("导出仍有凭据字段：%s", exported)
+	}
+	imported, err := remapDoc(exported, map[string]string{"old": "new"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definition, err := pipeline.Decode(imported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := definition.Params[0].Default.V; id != int64(9007199254740993) {
+		t.Fatalf("迁移后整数变为 %v", id)
+	}
+	if ids, _ := docRefs(imported); len(ids) != 1 || ids[0] != "new" {
+		t.Fatalf("连接映射异常：%v", ids)
 	}
 }
 

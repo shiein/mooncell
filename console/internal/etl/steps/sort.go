@@ -428,7 +428,7 @@ func (h *mergeHeap) Pop() (v any)  { v = h.rs[len(h.rs)-1]; h.rs = h.rs[:len(h.r
 // ---------------------------------------------------------------- 行编码
 
 // encodeRow 按 Schema 类型把一行写为自描述二进制流（首字节 NULL 位图）。
-// 仅用于排序溢写分段——同 Schema 内逐字段定长/变长写入，无类型标签。
+// 供步骤暂存行使用，同 Schema 内逐字段定长/变长写入，无类型标签。
 func encodeRow(w *bufio.Writer, s *core.Schema, r core.Row) error {
 	var nulls []byte
 	if s.Len()%8 == 0 {

@@ -13,9 +13,12 @@ async function login(page) {
   await expect(usernameInput(page)).toHaveCount(0, { timeout: 10000 });
 }
 
-async function makePipeline(page, name, nodes, hops) {
+async function makePipeline(page, name, nodes, hops, integerDefault) {
   const doc = { format: 1, kind: 'pipeline', params: [], nodes, hops, settings: {}, notes: [] };
-  const resp = await page.request.post('/api/etl/definitions', { data: { kind: 'pipeline', name, doc } });
+  if (integerDefault) doc.params.push({ name: 'order_id', kind: 'integer', default: { kind: 'integer', value: integerDefault } });
+  let data = JSON.stringify({ kind: 'pipeline', name, doc });
+  if (integerDefault) data = data.replace(`"value":"${integerDefault}"`, `"value":${integerDefault}`);
+  const resp = await page.request.post('/api/etl/definitions', { headers: { 'Content-Type': 'application/json' }, data });
   expect(resp.ok()).toBeTruthy();
   return await resp.json();
 }
@@ -23,11 +26,12 @@ async function makePipeline(page, name, nodes, hops) {
 test('导入/导出：包格式校验、缺失连接映射、同名改名', async ({ page }) => {
   await login(page);
   const tag = `X${Date.now() % 100000}`;
+  const integerDefault = '9007199254740993';
   // 一个引用不存在连接的转换（草稿态可保存）+ 一个普通转换
-  const p1 = await makePipeline(page, `${tag}-含悬空连接`, [
+  await makePipeline(page, `${tag}-含悬空连接`, [
     { id: 'in', type: 'table_input', name: '源', version: 1, config: { connection: 'conn_ghost', sql: 'select 1' }, ui: { x: 96, y: 128 } },
     { id: 'd', type: 'dummy', name: '空', version: 1, config: {}, ui: { x: 448, y: 128 } },
-  ], [{ id: 'h', from: 'in', fromPort: 'main', to: 'd', toPort: 'main' }]);
+  ], [{ id: 'h', from: 'in', fromPort: 'main', to: 'd', toPort: 'main' }], integerDefault);
   await makePipeline(page, `${tag}-普通`, [
     { id: 'g', type: 'generate_rows', name: '生成', version: 1, config: { limit: 1 }, ui: { x: 96, y: 128 } },
     { id: 'd', type: 'dummy', name: '空', version: 1, config: {}, ui: { x: 448, y: 128 } },
@@ -40,7 +44,9 @@ test('导入/导出：包格式校验、缺失连接映射、同名改名', asyn
   const dl = page.waitForEvent('download');
   await page.getByText('导出', { exact: true }).click();
   const file = await dl;
-  const pkg = JSON.parse(readFileSync(await file.path(), 'utf-8'));
+  const buffer = readFileSync(await file.path());
+  expect(buffer.toString('utf-8')).toContain(`"value":${integerDefault}`);
+  const pkg = JSON.parse(buffer.toString('utf-8'));
   expect(pkg.format).toBe('mooncell-etl-export');
   expect(pkg.version).toBe(1);
   expect(pkg.definition.kind).toBe('pipeline');
@@ -49,7 +55,6 @@ test('导入/导出：包格式校验、缺失连接映射、同名改名', asyn
   expect(pkg.references.connections[0].id).toBe('conn_ghost');
 
   // ---- 导入：预览显示未匹配连接 → 保持原引用 → 导入后打开设计器
-  const buffer = Buffer.from(JSON.stringify(pkg));
   await page.getByRole('button', { name: '导入', exact: true }).click();
   await page.locator('input[type="file"]').setInputFiles({ name: 'pkg.etl.json', mimeType: 'application/json', buffer });
   const dialog = page.locator('.dialog');
@@ -57,7 +62,9 @@ test('导入/导出：包格式校验、缺失连接映射、同名改名', asyn
   await expect(dialog.getByText(/将保存为「.*\(导入\)」/)).toBeVisible(); // 同名冲突改名
   await expect(dialog.getByText('原引用已失效')).toBeVisible(); // conn_ghost 无名称信息
   // 保持原引用（默认空选）直接导入
+  const importResponse = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/etl/definitions/import');
   await dialog.getByRole('button', { name: '导入', exact: true }).click();
+  expect(await (await importResponse).text()).toContain(`"value":${integerDefault}`);
   await expect(page.locator('.react-flow')).toBeVisible({ timeout: 10000 });
   // 设计器标题输入框应为改名后的名称
   await expect(page.locator('input.etl-dz-name')).toHaveValue(`${tag}-含悬空连接 (导入)`);

@@ -89,19 +89,24 @@ func (ws *Workspace) cancelRunningStmt() bool {
 }
 
 // beginManualTxLocked 开启工作台级手工事务（调用方须已持 ws.mu）。
-// Begin 使用独立于请求的 txCtx（无绝对超时）；空闲回收由 CleanupIdle 按 LastActivity 判断。
-// 单条语句仍用调用方传入的短超时 ctx。
-func (ws *Workspace) beginManualTxLocked(readOnly bool) (Transaction, error) {
-	// WithCancel 而非 WithTimeout：避免「活动事务在 15min 绝对上限被静默回滚，
-	// 但 LastActivity 仍新鲜导致 CleanupIdle 永不回收、资源长期 RESOURCE_BUSY」。
-	// cancel 仅在 Commit/Rollback/DeleteWorkspace/CleanupIdle/CloseAll 调用。
-	ctx, cancel := context.WithCancel(context.Background())
-	tx, err := ws.Adapter.Begin(ctx, readOnly)
+// 开启阶段受语句超时与取消控制。开启成功后，事务由工作台持有，可在后续请求中提交或回滚。
+func (ws *Workspace) beginManualTxLocked(ctx context.Context, readOnly bool) (Transaction, error) {
+	txCtx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+	tx, err := ws.Adapter.Begin(txCtx, readOnly)
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		cancel()
+		if err == nil {
+			_ = tx.Rollback()
+		}
+		return nil, ctxErr
+	}
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	ws.txCtx = ctx
+	ws.txCtx = txCtx
 	ws.txCancel = cancel
 	return tx, nil
 }
@@ -533,8 +538,11 @@ func (wm *WorkspaceManager) executeQueryInWorkspace(ctx context.Context, ws *Wor
 	// 手工事务：在当前事务中执行（Begin 用工作台 txCtx，语句用请求短超时 ctx）
 	if ws.Tx == nil {
 		// 第一条 SQL 创建事务；只读用户必须 Begin(readOnly=true)
-		tx, err := ws.beginManualTxLocked(ws.ReadOnly)
+		tx, err := ws.beginManualTxLocked(ctx, ws.ReadOnly)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return mapStmtContextError(ws.Adapter, err)
+			}
 			return fmt.Errorf("开启事务失败: %w", err)
 		}
 		if err := wm.pool.BeginTx(ws.ResourceID); err != nil {
@@ -661,8 +669,11 @@ func (wm *WorkspaceManager) executeWriteInWorkspace(ctx context.Context, ws *Wor
 
 	// 手工事务（Begin 用工作台 txCtx，语句用请求短超时 ctx）
 	if ws.Tx == nil {
-		tx, err := ws.beginManualTxLocked(false)
+		tx, err := ws.beginManualTxLocked(ctx, false)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return mapStmtContextError(ws.Adapter, err)
+			}
 			return fmt.Errorf("开启事务失败: %w", err)
 		}
 		if err := wm.pool.BeginTx(ws.ResourceID); err != nil {

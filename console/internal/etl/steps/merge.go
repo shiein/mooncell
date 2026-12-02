@@ -430,7 +430,6 @@ type syncWriter struct {
 	insMap     []insRef
 	commitSize int
 	pending    []syncRow
-	passed     []core.Row
 }
 
 func (w *syncWriter) size() int { return len(w.pending) }
@@ -447,7 +446,7 @@ func (w *syncWriter) add(ctx context.Context, r core.Row) error {
 	}
 	switch flag {
 	case FlagIdentical:
-		w.passed = append(w.passed, r)
+		w.pending = append(w.pending, syncRow{src: r, flag: flag})
 		return nil
 	case FlagNew, FlagChanged, FlagDeleted:
 	default:
@@ -482,16 +481,15 @@ func (w *syncWriter) reject(ctx context.Context, r core.Row, err error) error {
 
 // flush：预览只透传；否则一个事务内按标志批量 插入/更新/删除。
 func (w *syncWriter) flush(ctx context.Context, out *core.OutPort) error {
-	if len(w.pending) == 0 && len(w.passed) == 0 {
+	if len(w.pending) == 0 {
 		return nil
 	}
-	rows, passed := w.pending, w.passed
-	w.pending, w.passed = nil, nil
-	srcs := make([]core.Row, 0, len(rows)+len(passed))
+	rows := w.pending
+	w.pending = nil
+	srcs := make([]core.Row, 0, len(rows))
 	for _, r := range rows {
 		srcs = append(srcs, r.src)
 	}
-	srcs = append(srcs, passed...)
 	if w.rc.Preview {
 		return out.Send(ctx, core.Batch{Schema: out.Schema, Rows: srcs})
 	}
@@ -505,6 +503,9 @@ func (w *syncWriter) flush(ctx context.Context, out *core.OutPort) error {
 		case FlagDeleted:
 			deleted = append(deleted, r)
 		}
+	}
+	if len(news)+len(changed)+len(deleted) == 0 {
+		return out.Send(ctx, core.Batch{Schema: out.Schema, Rows: srcs})
 	}
 	tx, err := w.h.DB.BeginTx(ctx, nil)
 	if err != nil {
