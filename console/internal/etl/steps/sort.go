@@ -3,6 +3,7 @@ package steps
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"encoding/binary"
@@ -104,13 +105,7 @@ func compareNumeric(a, b any) int {
 	} else {
 		fb = toFloat(b)
 	}
-	switch {
-	case fa < fb:
-		return -1
-	case fa > fb:
-		return 1
-	}
-	return 0
+	return cmp.Compare(fa, fb)
 }
 
 func cmpInt(a, b int64) int {
@@ -319,7 +314,96 @@ func (s *sorter) spill() error {
 	return nil
 }
 
-// emit 归并全部分段与内存缓冲，按 BatchSize 输出。
+// emit 归并全部分段与内存缓冲，按 BatchSize 输出；分段超过 maxMergeOpen 时多轮归并控 FD。
+const maxMergeOpen = 64
+
+func (s *sorter) readerBufSize(n int) int {
+	if n <= 0 {
+		n = 1
+	}
+	per := s.budget() / int64(2*n)
+	if per < 4<<10 {
+		return 4 << 10
+	}
+	if per > 64<<10 {
+		return 64 << 10
+	}
+	return int(per)
+}
+
+func (s *sorter) mergeToRun(ctx context.Context, paths []string, outPath string) error {
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		return err
+	}
+	bufSz := s.readerBufSize(len(paths) + 1)
+	w := bufio.NewWriterSize(outFile, bufSz)
+	var files []*os.File
+	closeAll := func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}
+	readers := make([]*runReader, 0, len(paths))
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			closeAll()
+			outFile.Close()
+			return err
+		}
+		files = append(files, f)
+		readers = append(readers, &runReader{r: bufio.NewReaderSize(f, bufSz), file: f, schema: s.schema})
+	}
+	mh := mergeHeap{less: s.less}
+	for _, rr := range readers {
+		if err := rr.next(); err != nil {
+			closeAll()
+			outFile.Close()
+			return err
+		}
+		if rr.cur != nil {
+			mh.rs = append(mh.rs, rr)
+		}
+	}
+	heap.Init(&mh)
+	for mh.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			closeAll()
+			outFile.Close()
+			return err
+		}
+		rr := mh.rs[0]
+		if err := encodeRow(w, s.schema, rr.cur); err != nil {
+			closeAll()
+			outFile.Close()
+			return err
+		}
+		if err := rr.next(); err != nil {
+			closeAll()
+			outFile.Close()
+			return err
+		}
+		if rr.cur == nil {
+			heap.Pop(&mh)
+		} else {
+			heap.Fix(&mh, 0)
+		}
+	}
+	closeAll()
+	if err := w.Flush(); err != nil {
+		outFile.Close()
+		return err
+	}
+	if err := outFile.Close(); err != nil {
+		return err
+	}
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+	return nil
+}
+
 func (s *sorter) emit(ctx context.Context) error {
 	sort.Slice(s.buf, func(i, j int) bool { return s.less(s.buf[i], s.buf[j]) < 0 })
 	out := s.rc.Out(core.PortMain)
@@ -335,14 +419,40 @@ func (s *sorter) emit(ctx context.Context) error {
 	if len(s.runs) == 0 {
 		return sendRows(s.buf)
 	}
-	readers := make([]*runReader, 0, len(s.runs)+1)
-	for _, p := range s.runs {
+	runs := s.runs
+	pass := 0
+	for len(runs) > maxMergeOpen {
+		var next []string
+		for start := 0; start < len(runs); start += maxMergeOpen {
+			end := min(start+maxMergeOpen, len(runs))
+			if end-start == 1 {
+				next = append(next, runs[start])
+				continue
+			}
+			outPath := filepath.Join(s.dir, fmt.Sprintf("merge-%d-%04d.bin", pass, len(next)))
+			if err := s.mergeToRun(ctx, runs[start:end], outPath); err != nil {
+				return err
+			}
+			next = append(next, outPath)
+		}
+		runs = next
+		pass++
+	}
+	bufSz := s.readerBufSize(len(runs) + 1)
+	var files []*os.File
+	defer func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}()
+	readers := make([]*runReader, 0, len(runs)+1)
+	for _, p := range runs {
 		f, err := os.Open(p)
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		readers = append(readers, &runReader{r: bufio.NewReaderSize(f, 1<<20), file: f, schema: s.schema})
+		files = append(files, f)
+		readers = append(readers, &runReader{r: bufio.NewReaderSize(f, bufSz), file: f, schema: s.schema})
 	}
 	readers = append(readers, &runReader{mem: s.buf, schema: s.schema})
 	mh := mergeHeap{less: s.less}
@@ -485,7 +595,7 @@ func decodeRow(r *bufio.Reader, s *core.Schema) (core.Row, error) {
 }
 
 func encodeValue(w io.Writer, k core.Kind, v any) error {
-	var b [16]byte
+	var b [3 * binary.MaxVarintLen64]byte
 	switch k {
 	case core.KindBoolean:
 		if v.(bool) {

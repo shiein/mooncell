@@ -39,7 +39,57 @@ func (a *dmAdapter) Begin(ctx context.Context, readOnly bool) (Transaction, erro
 	if err != nil {
 		return nil, err
 	}
-	return &pgTx{tx: tx}, nil
+	// dm@v1.8.20 复用池化连接时仅当 dc.ReadOnly != opts.ReadOnly 才发 SP_SET_SESSION_READONLY(1)，
+	// 且 Commit/Rollback 会发 SP_SET_SESSION_READONLY(0) 却未重置 Go 侧 dc.ReadOnly，且丢弃 exec 错误。
+	// 因此每次 Begin 必须显式强制并验证会话只读状态，事务结束时再显式清除。
+	if readOnly {
+		if _, err := tx.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("设置达梦只读会话失败: %w", err)
+		}
+		var state any
+		if err := tx.QueryRowContext(ctx, "SELECT RDONLY FROM V$SESSIONS WHERE SESS_ID = SESSID()").Scan(&state); err != nil || !isReadOnlyState(state) {
+			_ = tx.Rollback()
+			if err != nil {
+				return nil, fmt.Errorf("验证达梦只读会话失败: %w", err)
+			}
+			return nil, fmt.Errorf("达梦只读会话未生效（RDONLY=%v）", state)
+		}
+	} else {
+		_, _ = tx.ExecContext(ctx, "SP_SET_SESSION_READONLY(0)")
+	}
+	return &dmTx{tx: tx, readOnly: readOnly}, nil
+}
+
+type dmTx struct {
+	tx       *sql.Tx
+	readOnly bool
+}
+
+func (t *dmTx) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.tx.QueryContext(ctx, query, args...)
+}
+
+func (t *dmTx) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.tx.QueryRowContext(ctx, query, args...)
+}
+
+func (t *dmTx) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.tx.ExecContext(ctx, query, args...)
+}
+
+func (t *dmTx) Commit() error {
+	if t.readOnly {
+		_, _ = t.tx.Exec("SP_SET_SESSION_READONLY(0)")
+	}
+	return t.tx.Commit()
+}
+
+func (t *dmTx) Rollback() error {
+	if t.readOnly {
+		_, _ = t.tx.Exec("SP_SET_SESSION_READONLY(0)")
+	}
+	return t.tx.Rollback()
 }
 
 // Children: root → 绑定 schema（用户模式）；schema → 表/视图/函数/过程/序列分组。
@@ -209,8 +259,10 @@ func (a *dmAdapter) Describe(ctx context.Context, obj MetadataNode) (ObjectStruc
 		})
 	}
 	if err := colRows.Err(); err != nil {
+		colRows.Close()
 		return structure, fmt.Errorf("读取字段失败: %w", err)
 	}
+	colRows.Close()
 
 	// 主键/唯一/外键：all_constraints + all_cons_columns（Oracle 兼容视图）
 	conRows, err := a.db.QueryContext(ctx, `
@@ -335,18 +387,18 @@ func (a *dmAdapter) SQLTemplate(obj MetadataNode, operation string) (string, err
 }
 
 func (a *dmAdapter) PageSQL(query string, limit, offset int) (string, error) {
-	// 与 MySQL 相同：派生表重名列会失败；无顶层 LIMIT 时直接追加（DM 8.1+）。
-	q := strings.TrimRight(strings.TrimSpace(query), ";")
+	// 与 MySQL 相同：派生表重名列会失败；无顶层 LIMIT 时直接追加（DM 8.1+）；换行防尾行 -- 注释吞掉子句。
+	q := preparePageCountQuery(DriverDM, query)
 	if sqlHasTopLevelRowLimiter(q) {
-		return fmt.Sprintf("SELECT * FROM (%s) _page LIMIT %d OFFSET %d", q, limit, offset), nil
+		return fmt.Sprintf("SELECT * FROM (%s\n) _page LIMIT %d OFFSET %d", q, limit, offset), nil
 	}
-	return fmt.Sprintf("%s LIMIT %d OFFSET %d", q, limit, offset), nil
+	return fmt.Sprintf("%s\n LIMIT %d OFFSET %d", q, limit, offset), nil
 }
 
 func (a *dmAdapter) CountSQL(query string) (string, error) {
 	// COUNT 包装失败时由调用方降级 totalStatus=unavailable。
-	q := strings.TrimRight(strings.TrimSpace(query), ";")
-	return fmt.Sprintf("SELECT COUNT(*) FROM (%s) _count", q), nil
+	q := preparePageCountQuery(DriverDM, query)
+	return fmt.Sprintf("SELECT COUNT(*) FROM (%s\n) _count", q), nil
 }
 
 func (a *dmAdapter) QuoteIdentifier(name string) string {

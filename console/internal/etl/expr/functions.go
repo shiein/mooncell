@@ -112,14 +112,23 @@ func buildFunctions() []fnDef {
 	intArg := func(v any, name string) (int, error) {
 		switch x := core.Normalize(v).(type) {
 		case int64:
+			if x > math.MaxInt || x < math.MinInt {
+				return 0, fmt.Errorf("%s 超出整数范围", name)
+			}
 			return int(x), nil
 		case float64:
-			if x == math.Trunc(x) {
-				return int(x), nil
+			if !math.IsNaN(x) && !math.IsInf(x, 0) && x == math.Trunc(x) && x < float64(math.MaxInt64) && x >= float64(math.MinInt64) {
+				i := int64(x)
+				if i <= math.MaxInt && i >= math.MinInt {
+					return int(i), nil
+				}
 			}
 		case decimal.Decimal:
-			if x.Equal(x.Truncate(0)) {
-				return int(x.IntPart()), nil
+			if x.Equal(x.Truncate(0)) && x.BigInt().IsInt64() {
+				i := x.IntPart()
+				if i <= math.MaxInt && i >= math.MinInt {
+					return int(i), nil
+				}
 			}
 		}
 		return 0, fmt.Errorf("%s 必须是整数", name)
@@ -144,17 +153,28 @@ func buildFunctions() []fnDef {
 		}
 	}
 
-	var regexCache sync.Map
+	var (
+		regexMu    sync.Mutex
+		regexCache = map[string]*regexp.Regexp{}
+	)
 	compileRe := func(p string) (*regexp.Regexp, error) {
-		if r, ok := regexCache.Load(p); ok {
-			return r.(*regexp.Regexp), nil
+		regexMu.Lock()
+		r, ok := regexCache[p]
+		regexMu.Unlock()
+		if ok {
+			return r, nil
 		}
-		r, err := regexp.Compile(p)
+		compiled, err := regexp.Compile(p)
 		if err != nil {
 			return nil, fmt.Errorf("正则表达式无效：%w", err)
 		}
-		regexCache.Store(p, r)
-		return r, nil
+		regexMu.Lock()
+		if len(regexCache) >= 1024 {
+			regexCache = map[string]*regexp.Regexp{}
+		}
+		regexCache[p] = compiled
+		regexMu.Unlock()
+		return compiled, nil
 	}
 
 	addDur := func(unit time.Duration, months, years int) func(args ...any) (any, error) {
@@ -254,7 +274,11 @@ func buildFunctions() []fnDef {
 					if n < 0 {
 						n = 0
 					}
-					end = min(len(rs), start-1+n)
+					if n > len(rs)-(start-1) {
+						end = len(rs)
+					} else {
+						end = start - 1 + n
+					}
 				}
 				return string(rs[start-1 : end]), nil
 			}, types: []any{new(func(any, any) string), new(func(any, any, any) string)}},
@@ -327,6 +351,9 @@ func buildFunctions() []fnDef {
 					if n, err = intArg(a[1], "n"); err != nil {
 						return nil, err
 					}
+					if n > 300 || n < -300 {
+						return nil, fmt.Errorf("round 小数位数 %d 超出范围", n)
+					}
 				}
 				switch x := core.Normalize(a[0]).(type) {
 				case nil:
@@ -334,7 +361,14 @@ func buildFunctions() []fnDef {
 				case decimal.Decimal:
 					return x.Round(int32(n)), nil
 				case int64:
-					return x, nil
+					if n >= 0 {
+						return x, nil
+					}
+					bi := decimal.NewFromInt(x).Round(int32(n)).BigInt()
+					if !bi.IsInt64() {
+						return nil, fmt.Errorf("round 结果溢出")
+					}
+					return bi.Int64(), nil
 				case float64:
 					p := math.Pow10(n)
 					return math.Round(x*p) / p, nil
@@ -349,6 +383,9 @@ func buildFunctions() []fnDef {
 				case nil:
 					return nil, nil
 				case int64:
+					if x == math.MinInt64 {
+						return nil, fmt.Errorf("abs 整数溢出")
+					}
 					if x < 0 {
 						return -x, nil
 					}
@@ -401,7 +438,14 @@ func buildFunctions() []fnDef {
 				if err != nil || !ok1 || !ok2 {
 					return nil, err
 				}
-				return int64(x.Sub(y) / time.Second), nil
+				sec := x.Unix() - y.Unix()
+				ns := int64(x.Nanosecond() - y.Nanosecond())
+				if sec > 0 && ns < 0 {
+					sec--
+				} else if sec < 0 && ns > 0 {
+					sec++
+				}
+				return sec, nil
 			}, types: []any{new(func(any, any) int64)}},
 		{doc: doc("diffDays", CatTime, "diffDays(a, b)", I, "a − b 的日历天数（忽略时分秒）。", "diffDays(|, )", ex(`diffDays(today(), birthday)`, "12")),
 			impl: func(a ...any) (any, error) {
@@ -415,7 +459,7 @@ func buildFunctions() []fnDef {
 				}
 				dx := time.Date(x.Year(), x.Month(), x.Day(), 0, 0, 0, 0, time.UTC)
 				dy := time.Date(y.Year(), y.Month(), y.Day(), 0, 0, 0, 0, time.UTC)
-				return int64(dx.Sub(dy).Hours() / 24), nil
+				return (dx.Unix() - dy.Unix()) / 86400, nil
 			}, types: []any{new(func(any, any) int64)}},
 		{doc: doc("truncDay", CatTime, "truncDay(t)", "date", "截断到当天 00:00:00。", "truncDay(|)", ex(`truncDay(created_at)`, "2026-11-10")),
 			impl: conv(core.KindDate), types: []any{new(func(any) time.Time)}},
@@ -535,7 +579,16 @@ func padFn(left bool, str func(any) (string, bool), intArg func(any, string) (in
 		if cur >= n {
 			return s, nil
 		}
-		fill := []rune(strings.Repeat(pad, n))[:n-cur]
+		if n > 1<<20 {
+			return nil, fmt.Errorf("填充长度 %d 超出上限 %d", n, 1<<20)
+		}
+		need := n - cur
+		padRunes := utf8.RuneCountInString(pad)
+		rep := (need + padRunes - 1) / padRunes
+		if int64(len(pad))*int64(rep) > 4<<20 {
+			return nil, fmt.Errorf("填充结果超出大小限制")
+		}
+		fill := []rune(strings.Repeat(pad, rep))[:need]
 		if left {
 			return string(fill) + s, nil
 		}

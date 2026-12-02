@@ -93,6 +93,11 @@ func externalBind(addr string) bool {
 }
 
 func unsafeAgentConfigReason(cfg *Config) string {
+	hasCert := strings.TrimSpace(cfg.Security.TLSCert) != ""
+	hasKey := strings.TrimSpace(cfg.Security.TLSKey) != ""
+	if hasCert != hasKey {
+		return "security.tls_cert 与 security.tls_key 必须成对配置，拒绝半配置回退明文"
+	}
 	if !externalBind(cfg.Server.Addr) {
 		return ""
 	}

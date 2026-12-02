@@ -33,17 +33,23 @@ func (h *Handle) Location() *time.Location { return h.Config.Options.Location() 
 
 // Pool 按连接 ID 缓存 *sql.DB。连接配置变更/删除时由 service 调 Invalidate。
 type Pool struct {
-	resolve Resolver
-	mu      sync.Mutex
-	entries map[string]*poolEntry
-	closed  bool
+	resolve    Resolver
+	mu         sync.Mutex
+	entries    map[string]*poolEntry
+	closed     bool
+	probeMu    sync.Mutex
+	probeCache map[probeKey]probeEntry
 }
 
 type poolEntry struct{ handle *Handle }
 
 // NewPool 创建连接池。
 func NewPool(resolve Resolver) *Pool {
-	return &Pool{resolve: resolve, entries: map[string]*poolEntry{}}
+	return &Pool{
+		resolve:    resolve,
+		entries:    map[string]*poolEntry{},
+		probeCache: map[probeKey]probeEntry{},
+	}
 }
 
 // Get 返回连接（首次使用时打开并 Ping）。
@@ -101,6 +107,7 @@ func (p *Pool) Invalidate(id string) {
 	delete(p.entries, id)
 	p.mu.Unlock()
 	if entry != nil && entry.handle != nil {
+		p.evictProbeHandle(entry.handle)
 		_ = entry.handle.DB.Close()
 	}
 }
@@ -112,6 +119,9 @@ func (p *Pool) Close() {
 	entries := p.entries
 	p.entries = nil
 	p.mu.Unlock()
+	p.probeMu.Lock()
+	p.probeCache = nil
+	p.probeMu.Unlock()
 	for _, entry := range entries {
 		if entry.handle != nil {
 			_ = entry.handle.DB.Close()
@@ -222,10 +232,18 @@ type probeKey struct {
 
 const probeTTL = 30 * time.Second
 
-var (
-	probeMu    sync.Mutex
-	probeCache = map[probeKey]probeEntry{}
-)
+func (p *Pool) evictProbeHandle(h *Handle) {
+	if h == nil {
+		return
+	}
+	p.probeMu.Lock()
+	for k := range p.probeCache {
+		if k.handle == h {
+			delete(p.probeCache, k)
+		}
+	}
+	p.probeMu.Unlock()
+}
 
 // Probe 推导查询结果字段，带 30s 缓存：设计器每次编辑都会触发校验，避免反复打数据库。
 func (p *Pool) Probe(ctx context.Context, id, query string, args []any) (*core.Schema, error) {
@@ -234,20 +252,26 @@ func (p *Pool) Probe(ctx context.Context, id, query string, args []any) (*core.S
 		return nil, err
 	}
 	key := probeKey{handle: h, query: query, args: fmt.Sprintf("%#v", args)}
-	probeMu.Lock()
-	if e, ok := probeCache[key]; ok && time.Since(e.at) < probeTTL {
-		probeMu.Unlock()
+	p.probeMu.Lock()
+	if e, ok := p.probeCache[key]; ok && time.Since(e.at) < probeTTL {
+		p.probeMu.Unlock()
 		return e.schema, e.err
 	}
-	probeMu.Unlock()
+	p.probeMu.Unlock()
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	s, err := QuerySchema(pctx, h, query, args)
-	probeMu.Lock()
-	if len(probeCache) > 512 { // 简单上限，防止无界增长
-		probeCache = map[probeKey]probeEntry{}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
 	}
-	probeCache[key] = probeEntry{schema: s, err: err, at: time.Now()}
-	probeMu.Unlock()
+	p.probeMu.Lock()
+	if p.probeCache == nil {
+		p.probeCache = map[probeKey]probeEntry{}
+	}
+	if len(p.probeCache) > 512 { // 简单上限，防止无界增长
+		p.probeCache = map[probeKey]probeEntry{}
+	}
+	p.probeCache[key] = probeEntry{schema: s, err: err, at: time.Now()}
+	p.probeMu.Unlock()
 	return s, err
 }

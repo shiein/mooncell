@@ -38,7 +38,10 @@ type Service struct {
 	transferMu      sync.Mutex
 	activeTransfers map[string]string    // transferId/downloadId -> Mooncell username
 	transferLastAct map[string]time.Time // 槽位最后活动，用于释放僵尸内存槽
-	uploadLocks     map[string]*sync.Mutex
+	uploadLocks     [256]sync.Mutex
+
+	cleanupMu        sync.Mutex
+	cleanupInFlight  map[string]bool
 
 	closed atomic.Bool
 	stopCh chan struct{}
@@ -59,7 +62,7 @@ func NewService(db *sql.DB, cfg Config) *Service {
 		authFails:       map[string][]time.Time{},
 		activeTransfers: map[string]string{},
 		transferLastAct: map[string]time.Time{},
-		uploadLocks:     map[string]*sync.Mutex{},
+		cleanupInFlight: map[string]bool{},
 		stopCh:          make(chan struct{}),
 	}
 }
@@ -244,6 +247,30 @@ func (s *Service) reapIdleTransferSlots() {
 
 // cleanupPendingTransfers 使用本次已认证 SSH session 清理 cleanup_pending，
 // 并核对 completing 的远端 rename 结果。无法判定时保留原状态供下次重试。
+func (s *Service) cleanupPendingTransfersAsync(sess *Session) {
+	if sess == nil || sess.closed.Load() || s.closed.Load() {
+		return
+	}
+	s.cleanupMu.Lock()
+	if s.cleanupInFlight[sess.ResourceID] {
+		s.cleanupMu.Unlock()
+		return
+	}
+	s.cleanupInFlight[sess.ResourceID] = true
+	s.cleanupMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.cleanupMu.Lock()
+			delete(s.cleanupInFlight, sess.ResourceID)
+			s.cleanupMu.Unlock()
+		}()
+		s.cleanupPendingTransfers(sess)
+	}()
+}
+
 func (s *Service) cleanupPendingTransfers(sess *Session) {
 	if sess == nil || sess.closed.Load() {
 		return

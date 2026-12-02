@@ -69,17 +69,37 @@ func (st StatementType) IsAutoCommitOnly() bool {
 	return st == StmtDDL || st == StmtDCL || st == StmtTruncate || st == StmtCall
 }
 
+type sqlLexOptions struct {
+	backslashStrings bool
+	hashComments     bool
+}
+
+func lexOptionsForDB(dbType string) sqlLexOptions {
+	switch dbType {
+	case DriverMySQL:
+		return sqlLexOptions{backslashStrings: true, hashComments: true}
+	default:
+		return sqlLexOptions{}
+	}
+}
+
 // IsDangerousWrite 返回是否为危险写操作（需要二次确认）。
 // 设计文档：TRUNCATE、DROP、无 WHERE 的 DELETE/UPDATE 在读写模式也要求二次确认。
 func (st StatementType) IsDangerousWrite(sqlText string) bool {
+	return st.IsDangerousWriteFor("", sqlText)
+}
+
+// IsDangerousWriteFor 按方言词法规则检测危险写操作。
+func (st StatementType) IsDangerousWriteFor(dbType, sqlText string) bool {
+	opts := lexOptionsForDB(dbType)
 	switch st {
 	case StmtTruncate:
 		return true
 	case StmtDDL:
-		upper := strings.ToUpper(stripLeadingCommentsAndWhitespace(sqlText))
+		upper := strings.ToUpper(stripLeadingCommentsAndWhitespaceOpts(sqlText, opts))
 		return strings.HasPrefix(upper, "DROP")
 	case StmtDelete, StmtUpdate:
-		return !hasWhereClause(sqlText)
+		return !hasModifyingWhereOpts(sqlText, opts)
 	}
 	return false
 }
@@ -87,7 +107,81 @@ func (st StatementType) IsDangerousWrite(sqlText string) bool {
 // hasWhereClause 检查顶层 DELETE/UPDATE 是否带 WHERE（尽力而为，非完整解析）。
 // 忽略括号内子查询中的 WHERE，避免 USING (SELECT … WHERE …) 绕过危险确认。
 func hasWhereClause(sqlText string) bool {
-	return hasTopLevelKeyword(sqlText, "WHERE")
+	return hasModifyingWhereOpts(sqlText, sqlLexOptions{})
+}
+
+// hasModifyingWhereOpts 检查 DELETE/UPDATE 是否在各自语句/CTE 作用层带 WHERE。
+// 普通 DELETE/UPDATE 要求 depth==0 有 WHERE；CTE 中的 DELETE/UPDATE 要求各自括号层内有 WHERE（不被外层 SELECT ... WHERE 蒙蔽）。
+func hasModifyingWhereOpts(sqlText string, opts sqlLexOptions) bool {
+	cleaned := strings.ToUpper(stripStringLiteralsAndCommentsOpts(sqlText, opts))
+	r := []rune(cleaned)
+	isWith := strings.HasPrefix(strings.TrimSpace(cleaned), "WITH")
+	if !isWith {
+		return hasTopLevelKeywordCleaned(r, "WHERE")
+	}
+	depth := 0
+	foundDML := false
+	for i := 0; i < len(r); i++ {
+		switch r[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			var kwLen int
+			switch {
+			case matchKeywordAt(r, i, "DELETE"):
+				kwLen = 6
+			case matchKeywordAt(r, i, "UPDATE"):
+				kwLen = 6
+			}
+			if kwLen == 0 {
+				continue
+			}
+			foundDML = true
+			d0 := depth
+			// 从该 DELETE/UPDATE 起在同层 d0 查找 WHERE；遇到闭合 ) 离开该层仍未找到 WHERE 即判为未限定。
+			hasWhere := false
+			scanDepth := d0
+			for j := i + kwLen; j < len(r); j++ {
+				if r[j] == '(' {
+					scanDepth++
+					continue
+				}
+				if r[j] == ')' {
+					if scanDepth == d0 {
+						break
+					}
+					if scanDepth > 0 {
+						scanDepth--
+					}
+					continue
+				}
+				if scanDepth == d0 && matchKeywordAt(r, j, "WHERE") {
+					hasWhere = true
+					break
+				}
+			}
+			if !hasWhere {
+				return false
+			}
+			i += kwLen - 1
+		}
+	}
+	return foundDML
+}
+
+func matchKeywordAt(r []rune, i int, kw string) bool {
+	kwRunes := []rune(kw)
+	if i+len(kwRunes) > len(r) || string(r[i:i+len(kwRunes)]) != kw {
+		return false
+	}
+	beforeOK := i == 0 || !isIdentRune(r[i-1])
+	after := i + len(kwRunes)
+	afterOK := after >= len(r) || !isIdentRune(r[after])
+	return beforeOK && afterOK
 }
 
 // sqlHasTopLevelLimit 检查顶层是否已有 LIMIT（忽略子查询/括号内）。
@@ -150,8 +244,6 @@ func hasTopLevelKeywordPhrase(sqlText, phrase string) bool {
 		}
 	}
 	cleaned := strings.TrimSpace(sb.String())
-	// 仅在 depth 无关的顶层：简单 Contains 在已去括号内容上仍可能匹配子查询；
-	// 用 depth 扫描短语更准。
 	target := strings.ToUpper(phrase)
 	depth = 0
 	runes := []rune(cleaned)
@@ -184,12 +276,19 @@ func hasTopLevelKeywordPhrase(sqlText, phrase string) bool {
 
 // hasTopLevelKeyword 在剥离字面量/注释后的 SQL 中查找顶层独立关键字。
 func hasTopLevelKeyword(sqlText, keyword string) bool {
-	upper := strings.ToUpper(stripStringLiteralsAndComments(sqlText))
+	return hasTopLevelKeywordOpts(sqlText, keyword, sqlLexOptions{})
+}
+
+func hasTopLevelKeywordOpts(sqlText, keyword string, opts sqlLexOptions) bool {
+	upper := strings.ToUpper(stripStringLiteralsAndCommentsOpts(sqlText, opts))
+	return hasTopLevelKeywordCleaned([]rune(upper), keyword)
+}
+
+func hasTopLevelKeywordCleaned(runes []rune, keyword string) bool {
 	kw := strings.ToUpper(keyword)
 	kwRunes := []rune(kw)
 	kwLen := len(kwRunes)
 	depth := 0
-	runes := []rune(upper)
 	for i := 0; i < len(runes); i++ {
 		switch runes[i] {
 		case '(':
@@ -217,6 +316,10 @@ func hasTopLevelKeyword(sqlText, keyword string) bool {
 // stripStringLiteralsAndComments 移除 SQL 中的字符串字面量、注释、dollar quote 与 MySQL 反引号标识符，避免误判关键字。
 // 须与 ValidateSingleStatement 的跳过集合保持一致（含 skipBacktick）。
 func stripStringLiteralsAndComments(sql string) string {
+	return stripStringLiteralsAndCommentsOpts(sql, sqlLexOptions{})
+}
+
+func stripStringLiteralsAndCommentsOpts(sql string, opts sqlLexOptions) string {
 	var sb strings.Builder
 	r := []rune(sql)
 	i := 0
@@ -224,7 +327,7 @@ func stripStringLiteralsAndComments(sql string) string {
 		c := r[i]
 		switch {
 		case c == '\'':
-			i = skipSingleQuote(r, i)
+			i = skipSingleQuoteOpts(r, i, opts.backslashStrings || isPGBackslashPrefix(r, i))
 		case c == '"':
 			i = skipDoubleQuote(r, i)
 		case c == '`':
@@ -232,6 +335,8 @@ func stripStringLiteralsAndComments(sql string) string {
 			i = skipBacktick(r, i)
 		case c == '-' && i+1 < len(r) && r[i+1] == '-':
 			i = skipLineComment(r, i)
+		case opts.hashComments && c == '#':
+			i = skipLineCommentFrom(r, i+1)
 		case c == '/' && i+1 < len(r) && r[i+1] == '*':
 			i = skipBlockComment(r, i)
 		case c == '$':
@@ -277,8 +382,12 @@ func isIdentRune(c rune) bool {
 // 数据修改 CTE（体内或最终语句含 INSERT/UPDATE/DELETE/MERGE/TRUNCATE）按写类型处理，
 // 避免一律标 SELECT 导致危险确认/写审计旁路，或自动提交误走只读事务。
 func classifyWithCTE(sql string) StatementType {
-	cleaned := strings.ToUpper(stripStringLiteralsAndComments(sql))
-	// 按出现顺序取第一个写关键字；均无则只读 CTE
+	return classifyWithCTEOpts(sql, sqlLexOptions{})
+}
+
+func classifyWithCTEOpts(sql string, opts sqlLexOptions) StatementType {
+	cleaned := strings.ToUpper(stripStringLiteralsAndCommentsOpts(sql, opts))
+	// 按出现顺序取第一个写关键字；均无则检查顶层 INTO，最后才判只读 CTE
 	type hit struct {
 		pos int
 		t   StatementType
@@ -316,13 +425,22 @@ func classifyWithCTE(sql string) StatementType {
 	if best != nil {
 		return best.t
 	}
+	if hasTopLevelKeywordCleaned([]rune(cleaned), "INTO") {
+		return StmtUnknown
+	}
 	return StmtSelect
 }
 
 // ClassifySQL 分析 SQL 文本，返回语句类型。
 // 先去除前导注释和空白，再取首个关键字。
 func ClassifySQL(sql string) StatementType {
-	s := stripLeadingCommentsAndWhitespace(sql)
+	return ClassifySQLFor("", sql)
+}
+
+// ClassifySQLFor 按方言词法规则分析 SQL 类型。
+func ClassifySQLFor(dbType, sql string) StatementType {
+	opts := lexOptionsForDB(dbType)
+	s := stripLeadingCommentsAndWhitespaceOpts(sql, opts)
 	if s == "" {
 		return StmtUnknown
 	}
@@ -331,9 +449,12 @@ func ClassifySQL(sql string) StatementType {
 
 	switch upper {
 	case "SELECT", "VALUES", "TABLE":
+		if upper == "SELECT" && hasTopLevelKeywordOpts(s, "INTO", opts) {
+			return StmtUnknown
+		}
 		return StmtSelect
 	case "WITH":
-		return classifyWithCTE(s)
+		return classifyWithCTEOpts(s, opts)
 	case "INSERT":
 		return StmtInsert
 	case "UPDATE":
@@ -365,38 +486,43 @@ func ClassifySQL(sql string) StatementType {
 }
 
 // ValidateSingleStatement 校验 SQL 是否为单条语句（不含分号分隔的多语句）。
-// 设计文档：一次请求只允许一条 SQL；服务端独立识别引号、注释和 PostgreSQL dollar quote。
-// 另识别 MySQL 反引号标识符（`col` / “ `a;b` “），避免合法标识符被误判为多语句。
 func ValidateSingleStatement(sql string) error {
+	return ValidateSingleStatementFor("", sql)
+}
+
+// ValidateSingleStatementFor 按方言词法规则校验 SQL 是否为单条语句。
+func ValidateSingleStatementFor(dbType, sql string) error {
 	sql = strings.TrimSpace(sql)
 	if sql == "" {
 		return errors.New("SQL 不能为空")
 	}
+	opts := lexOptionsForDB(dbType)
 	// 扫描：跳过字符串字面量、注释、dollar quote、反引号，检测语句外的分号。
-	rune := []rune(sql)
+	runes := []rune(sql)
 	i := 0
-	for i < len(rune) {
-		c := rune[i]
+	for i < len(runes) {
+		c := runes[i]
 		switch {
-		case c == '\'': // 单引号字符串
-			i = skipSingleQuote(rune, i)
+		case c == '\'': // 单引号字符串（含 MySQL \' 与 PG E'\''）
+			i = skipSingleQuoteOpts(runes, i, opts.backslashStrings || isPGBackslashPrefix(runes, i))
 		case c == '"': // 双引号标识符
-			i = skipDoubleQuote(rune, i)
+			i = skipDoubleQuote(runes, i)
 		case c == '`': // MySQL 反引号标识符
-			i = skipBacktick(rune, i)
-		case c == '-' && i+1 < len(rune) && rune[i+1] == '-': // 行注释
-			i = skipLineComment(rune, i)
-		case c == '/' && i+1 < len(rune) && rune[i+1] == '*': // 块注释
-			i = skipBlockComment(rune, i)
+			i = skipBacktick(runes, i)
+		case c == '-' && i+1 < len(runes) && runes[i+1] == '-': // 行注释
+			i = skipLineComment(runes, i)
+		case opts.hashComments && c == '#': // MySQL # 行注释
+			i = skipLineCommentFrom(runes, i+1)
+		case c == '/' && i+1 < len(runes) && runes[i+1] == '*': // 块注释（支持嵌套）
+			i = skipBlockComment(runes, i)
 		case c == '$': // PG dollar quote：$tag$...$tag$（含 $$）
-			if ni, ok := trySkipDollarQuote(rune, i); ok {
+			if ni, ok := trySkipDollarQuote(runes, i); ok {
 				i = ni
-				continue
 			}
 			// 非 dollar quote（如 $1 参数）正常前进
 		case c == ';': // 语句外分号
 			// 分号后允许仅空白/注释（如 SELECT 1; -- note），有实质内容则视为多语句
-			rest := stripLeadingCommentsAndWhitespace(string(rune[i+1:]))
+			rest := stripLeadingCommentsAndWhitespaceOpts(string(runes[i+1:]), opts)
 			if rest != "" {
 				return errors.New("一次请求只允许一条 SQL，检测到多语句")
 			}
@@ -408,6 +534,10 @@ func ValidateSingleStatement(sql string) error {
 }
 
 func stripLeadingCommentsAndWhitespace(sql string) string {
+	return stripLeadingCommentsAndWhitespaceOpts(sql, sqlLexOptions{})
+}
+
+func stripLeadingCommentsAndWhitespaceOpts(sql string, opts sqlLexOptions) string {
 	r := []rune(sql)
 	i := 0
 	for i < len(r) {
@@ -419,6 +549,13 @@ func stripLeadingCommentsAndWhitespace(sql string) string {
 		if c == '-' && i+1 < len(r) && r[i+1] == '-' {
 			// skipLineComment 停在 \n 或 len；EOF 行注释无换行时不得 i++ 越界
 			i = skipLineComment(r, i)
+			if i < len(r) {
+				i++
+			}
+			continue
+		}
+		if opts.hashComments && c == '#' {
+			i = skipLineCommentFrom(r, i+1)
 			if i < len(r) {
 				i++
 			}
@@ -451,9 +588,28 @@ func firstWord(s string) string {
 	return sb.String()
 }
 
+func isPGBackslashPrefix(r []rune, quoteIdx int) bool {
+	if quoteIdx <= 0 {
+		return false
+	}
+	prev := r[quoteIdx-1]
+	if prev != 'E' && prev != 'e' {
+		return false
+	}
+	return quoteIdx < 2 || !isIdentRune(r[quoteIdx-2])
+}
+
 func skipSingleQuote(r []rune, i int) int {
+	return skipSingleQuoteOpts(r, i, isPGBackslashPrefix(r, i))
+}
+
+func skipSingleQuoteOpts(r []rune, i int, backslashEscape bool) int {
 	i++ // 跳过开头 '
 	for i < len(r) {
+		if backslashEscape && r[i] == '\\' {
+			i += 2
+			continue
+		}
 		if r[i] == '\'' {
 			if i+1 < len(r) && r[i+1] == '\'' { // 转义的 ''
 				i += 2
@@ -498,7 +654,10 @@ func skipBacktick(r []rune, i int) int {
 }
 
 func skipLineComment(r []rune, i int) int {
-	i += 2 // 跳过 --
+	return skipLineCommentFrom(r, i+2)
+}
+
+func skipLineCommentFrom(r []rune, i int) int {
 	for i < len(r) {
 		if r[i] == '\n' {
 			return i
@@ -509,10 +668,21 @@ func skipLineComment(r []rune, i int) int {
 }
 
 func skipBlockComment(r []rune, i int) int {
-	i += 2 // 跳过 /*
+	i += 2 // 跳过开头 /*
+	depth := 1
 	for i < len(r) {
+		if r[i] == '/' && i+1 < len(r) && r[i+1] == '*' {
+			depth++
+			i += 2
+			continue
+		}
 		if r[i] == '*' && i+1 < len(r) && r[i+1] == '/' {
-			return i + 1
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+			i += 2
+			continue
 		}
 		i++
 	}
@@ -523,7 +693,7 @@ func skipBlockComment(r []rune, i int) int {
 //
 //	$$...$$ 或 $tag$...$tag$
 //
-// tag 为可选标识符（字母/数字/下划线）。成功时返回闭合标签最后一个 rune 的下标。
+// tag 为可选标识符（非数字开头的字母/下划线 + 字母/数字/下划线）。成功时返回闭合标签最后一个 rune 的下标。
 // $1 等参数占位符返回 ok=false。
 func trySkipDollarQuote(r []rune, i int) (int, bool) {
 	if i >= len(r) || r[i] != '$' {
@@ -533,6 +703,9 @@ func trySkipDollarQuote(r []rune, i int) (int, bool) {
 	j := i + 1
 	for j < len(r) && r[j] != '$' {
 		c := r[j]
+		if j == i+1 && unicode.IsDigit(c) {
+			return i, false
+		}
 		if !(unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_') {
 			return i, false
 		}
@@ -562,4 +735,43 @@ func trySkipDollarQuote(r []rune, i int) (int, bool) {
 	}
 	// 未闭合：吞到末尾，避免后续误判
 	return len(r) - 1, true
+}
+
+// preparePageCountQuery 安全移除语句末尾（即使后面跟着注释）的分号及多余尾随空白，
+// 使后续 \n) / \n LIMIT 不会被前面的 -- 或 # 行注释吞掉，也不会在 ; -- note 后残留语法错误的分号。
+func preparePageCountQuery(dbType, query string) string {
+	sql := strings.TrimSpace(query)
+	if sql == "" {
+		return ""
+	}
+	opts := lexOptionsForDB(dbType)
+	runes := []rune(sql)
+	i := 0
+	for i < len(runes) {
+		c := runes[i]
+		switch {
+		case c == '\'':
+			i = skipSingleQuoteOpts(runes, i, opts.backslashStrings || isPGBackslashPrefix(runes, i))
+		case c == '"':
+			i = skipDoubleQuote(runes, i)
+		case c == '`':
+			i = skipBacktick(runes, i)
+		case c == '-' && i+1 < len(runes) && runes[i+1] == '-':
+			i = skipLineComment(runes, i)
+		case opts.hashComments && c == '#':
+			i = skipLineCommentFrom(runes, i+1)
+		case c == '/' && i+1 < len(runes) && runes[i+1] == '*':
+			i = skipBlockComment(runes, i)
+		case c == '$':
+			if ni, ok := trySkipDollarQuote(runes, i); ok {
+				i = ni
+			}
+		case c == ';':
+			if stripLeadingCommentsAndWhitespaceOpts(string(runes[i+1:]), opts) == "" {
+				return strings.TrimSpace(string(runes[:i]))
+			}
+		}
+		i++
+	}
+	return sql
 }

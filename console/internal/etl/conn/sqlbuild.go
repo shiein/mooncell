@@ -3,20 +3,80 @@ package conn
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	"mooncell/console/internal/etl/core"
+	"mooncell/console/internal/etl/sqltext"
 )
 
-// QuerySchema 用方言的 ProbeSQL 包装查询，只取列元数据推导字段（设计期，不读数据）。
+// QuerySchema 用方言的 ProbeSQL 包装查询，在只读事务中仅取列元数据推导字段（设计期，不读数据）。
 func QuerySchema(ctx context.Context, h *Handle, query string, args []any) (*core.Schema, error) {
-	rows, err := h.DB.QueryContext(ctx, h.Dialect.ProbeSQL(query), args...)
+	cleaned, err := sqltext.ValidateSingleStatement(query, h.Dialect.Lexer())
+	if err != nil {
+		return nil, err
+	}
+	txOpts := &sql.TxOptions{ReadOnly: h.Dialect.ID() != "sqlite"}
+	tx, err := h.DB.BeginTx(ctx, txOpts)
+	if err != nil {
+		return nil, err
+	}
+	if h.Dialect.ID() == "dm" {
+		if _, err := tx.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("开启只读事务失败: %w", err)
+		}
+		var raw any
+		if err := tx.QueryRowContext(ctx, "SELECT RDONLY FROM V$SESSIONS WHERE SESS_ID = SESSID()").Scan(&raw); err != nil || !dmReadOnlyState(raw) {
+			_, _ = tx.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			_ = tx.Rollback()
+			if err != nil {
+				return nil, fmt.Errorf("校验只读会话状态失败: %w", err)
+			}
+			return nil, errors.New("无法确认会话处于只读模式")
+		}
+		defer func() {
+			_, _ = tx.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			_ = tx.Rollback()
+		}()
+	} else {
+		defer tx.Rollback()
+	}
+	rows, err := tx.QueryContext(ctx, h.Dialect.ProbeSQL(cleaned), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return SchemaFromRows(h.Dialect, rows)
+}
+
+func dmReadOnlyState(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	case uint64:
+		return val != 0
+	case []byte:
+		return dmReadOnlyText(string(val))
+	case string:
+		return dmReadOnlyText(val)
+	default:
+		return false
+	}
+}
+
+func dmReadOnlyText(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "1", "Y", "YES", "TRUE", "T":
+		return true
+	default:
+		return false
+	}
 }
 
 // SchemaFromRows 由结果集列类型构造 Schema；重名列按 Kettle 习惯追加 _1、_2。
@@ -110,6 +170,16 @@ func RowsPerStatement(d Dialect, ncols, batch int) int {
 	return n
 }
 
+// UpdateRowsPerStatement 返回批量 UPDATE/MERGE 派生行集单批行数：
+// 非 PG/Kingbase 方言以 256 为上限，避免 UNION ALL 分支过深。
+func UpdateRowsPerStatement(d Dialect, ncols, batch int) int {
+	n := RowsPerStatement(d, ncols, batch)
+	if d.ID() != "postgres" && d.ID() != "kingbase" && n > 256 {
+		n = 256
+	}
+	return n
+}
+
 // placeholders 生成从 start 开始的 n 个占位符。
 func placeholders(d Dialect, start, n int) string {
 	ps := make([]string, n)
@@ -162,8 +232,14 @@ func LookupSQL(d Dialect, t TableRef, keys, fetch []string, nkeys int) string {
 // IndexedKeyLookupSQL 给每组输入参数标上其批内序号，使用目标列自身的比较语义查找命中。
 // 返回序号与目标键列。调用方须限制 UNION ALL 的分支数。
 func IndexedKeyLookupSQL(d Dialect, t TableRef, keys []string, nkeys int) string {
+	return IndexedKeyLookupWithColsSQL(d, t, keys, nil, nkeys)
+}
+
+// IndexedKeyLookupWithColsSQL 同 IndexedKeyLookupSQL，但可额外取回 fetch 列用于跳过未变化行比对。
+func IndexedKeyLookupWithColsSQL(d Dialect, t TableRef, keys, fetch []string, nkeys int) string {
 	var b strings.Builder
-	projection := quoteAll(d, keys)
+	projCols := append(append(make([]string, 0, len(keys)+len(fetch)), keys...), fetch...)
+	projection := quoteAll(d, projCols)
 	table := d.Qualified(t)
 	p := 1
 	for i := 0; i < nkeys; i++ {
@@ -276,6 +352,16 @@ type DerivedCol struct {
 // VALUES 派生表是单个计划节点；N×SELECT UNION ALL 让优化器按 N 个子查询解析规划，
 // 大批量下解析开销显著（R1-M2 实测 PG 通用路径 13k 行/s，改 VALUES 后见 §18）。
 func UpdateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int) string {
+	return updateFromSQL(d, t, keys, set, nrows, "")
+}
+
+// IndexedUpdateFromSQL 在 UpdateFromSQL 的派生表 m 中追加批内行下标列 idxCol（值为 0..nrows-1），
+// 供 RETURNING m.<idxCol> 按数据库实际命中判定输入行序号，避免受大小写/尾随空格差异影响。
+func IndexedUpdateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int, idxCol string) string {
+	return updateFromSQL(d, t, keys, set, nrows, idxCol)
+}
+
+func updateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int, idxCol string) string {
 	cols := append(append(make([]DerivedCol, 0, len(keys)+len(set)), keys...), set...)
 	var b strings.Builder
 	p := 1
@@ -314,10 +400,16 @@ func UpdateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int) str
 				b.WriteString(", ")
 			}
 			b.WriteByte('(')
-			for i, c := range cols {
-				if i > 0 {
+			wroteCol := false
+			if idxCol != "" {
+				fmt.Fprintf(&b, "%d", r)
+				wroteCol = true
+			}
+			for _, c := range cols {
+				if wroteCol {
 					b.WriteString(", ")
 				}
+				wroteCol = true
 				if r == 0 && c.Cast != "" {
 					b.WriteString("CAST(")
 					b.WriteString(next())
@@ -331,10 +423,16 @@ func UpdateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int) str
 			b.WriteByte(')')
 		}
 		b.WriteString(") AS m(")
-		for i, c := range cols {
-			if i > 0 {
+		wroteCol := false
+		if idxCol != "" {
+			b.WriteString(d.Quote(idxCol))
+			wroteCol = true
+		}
+		for _, c := range cols {
+			if wroteCol {
 				b.WriteString(", ")
 			}
+			wroteCol = true
 			b.WriteString(d.Quote(c.Name))
 		}
 		b.WriteString(") ")
@@ -344,10 +442,20 @@ func UpdateFromSQL(d Dialect, t TableRef, keys, set []DerivedCol, nrows int) str
 				b.WriteString(" UNION ALL ")
 			}
 			b.WriteString("SELECT ")
-			for i, c := range cols {
-				if i > 0 {
+			wroteCol := false
+			if idxCol != "" {
+				fmt.Fprintf(&b, "%d", r)
+				if r == 0 {
+					b.WriteString(" AS ")
+					b.WriteString(d.Quote(idxCol))
+				}
+				wroteCol = true
+			}
+			for _, c := range cols {
+				if wroteCol {
 					b.WriteString(", ")
 				}
+				wroteCol = true
 				if r == 0 && c.Cast != "" {
 					b.WriteString("CAST(")
 					b.WriteString(next())

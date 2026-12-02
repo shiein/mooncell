@@ -226,6 +226,14 @@ func (s *Store) deleteEntity(kind, id string) error {
 	return err
 }
 
+func (s *Store) incrementCabinetDownloads(id string) error {
+	_, err := s.db.Exec(
+		`UPDATE entities SET data = json_set(data, '$.downloads', COALESCE(CAST(json_extract(data, '$.downloads') AS INTEGER), 0) + 1) WHERE kind = 'cabinet' AND id = ?`,
+		id,
+	)
+	return err
+}
+
 func (s *Store) getEntity(kind, id string) (json.RawMessage, bool) {
 	var data string
 	if err := s.db.QueryRow("SELECT data FROM entities WHERE kind = ? AND id = ?", kind, id).Scan(&data); err != nil {

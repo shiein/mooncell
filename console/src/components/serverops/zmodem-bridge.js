@@ -54,7 +54,14 @@ export function createZmodemBridge(opts) {
   let active = null;
   let detectBuf = new Uint8Array(0);
   let processing = Promise.resolve();
+  let pendingQueue = 0;
   let holdTimer = null;
+
+  function abortRemoteZmodem() {
+    // 5×CAN (0x18) + 5×BS (0x08)：标准 ZMODEM 中止序列，终止远端 sz/rz 重试循环。
+    const seq = new Uint8Array([0x18, 0x18, 0x18, 0x18, 0x18, 0x08, 0x08, 0x08, 0x08, 0x08]);
+    Promise.resolve(sendToRemote(seq)).catch(() => {});
+  }
 
   function clearHoldTimer() {
     if (holdTimer != null) {
@@ -138,19 +145,29 @@ export function createZmodemBridge(opts) {
       input.type = 'file';
       input.style.display = 'none';
       document.body.appendChild(input);
-      input.onchange = () => {
-        const f = input.files && input.files[0];
+      let settled = false;
+      let focusTimer = null;
+      const done = (f) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        if (focusTimer != null) clearTimeout(focusTimer);
+        window.removeEventListener('focus', onWinFocus);
         input.remove();
         resolve(f || null);
       };
-      // 用户取消：部分浏览器不触发 onchange
-      const t = setTimeout(() => {
-        if (document.body.contains(input)) {
-          input.remove();
-          resolve(null);
-        }
-      }, 120000);
-      input.addEventListener('change', () => clearTimeout(t), { once: true });
+      const onWinFocus = () => {
+        // 兼容无 cancel 事件的旧浏览器：窗口重新聚焦后若未触发 change 则判定取消。
+        if (focusTimer != null) clearTimeout(focusTimer);
+        focusTimer = setTimeout(() => {
+          const f = input.files && input.files[0];
+          if (!f) done(null);
+        }, 400);
+      };
+      input.onchange = () => done(input.files && input.files[0]);
+      input.addEventListener('cancel', () => done(null), { once: true });
+      window.addEventListener('focus', onWinFocus, { once: true });
+      const t = setTimeout(() => done(null), 120000);
       input.click();
     });
   }
@@ -188,56 +205,72 @@ export function createZmodemBridge(opts) {
     active = { kind: 'tx', machine: tx, pendingInput: new Uint8Array(0), cancelled: false };
     await processActiveInput(seed);
 
-    const file = await pickLocalFile();
-    if (!file || !active || active.machine !== tx || active.cancelled) {
-      active = null;
-      onError && onError(new Error(file ? '已取消' : '未选择文件'));
-      return;
-    }
-    if (file.size > maxBytes) {
-      active = null;
-      onError && onError(new Error(`超过 zmodem 上限 ${Math.floor(maxBytes / (1024 * 1024))} MiB，请改用 SFTP`));
-      return;
-    }
-    onStart && onStart({ name: file.name, size: file.size, direction: 'upload' });
-    tx.startFile(file.name, file.size, file.lastModified || undefined);
-    await flushOutgoing(tx);
-
-    // 驱动发送：pollFile → feedFile → drain
-    const pump = async () => {
-      while (active && active.kind === 'tx' && active.machine === tx) {
-        let req = tx.pollFile();
-        while (req) {
-          const end = Math.min(req.offset + req.len, file.size);
-          const slice = file.slice(req.offset, end);
-          const buf = new Uint8Array(await slice.arrayBuffer());
-          tx.feedFile(buf);
-          await flushOutgoing(tx);
-          req = tx.pollFile();
-        }
-        await flushOutgoing(tx);
-        // feedIncoming 可能因 pendingRequest 暂停并留下同一 WS 包的尾部；
-        // 文件请求满足后主动继续消费，不依赖远端再发一个包来“唤醒”。
-        await enqueue(() => processActiveInput());
-        if (!active || active.machine !== tx) return;
-        const ev = tx.pollEvent();
-        if (ev === SenderEvent.FileComplete || ev === 'FileComplete') {
-          tx.finishSession();
-          await flushOutgoing(tx);
-        }
-        if (ev === SenderEvent.SessionComplete || ev === 'SessionComplete') {
-          onComplete && onComplete({ name: file.name, direction: 'upload' });
-          active = null;
-          return;
-        }
-        // 短暂让出，等待更多 feedIncoming
-        await new Promise((r) => setTimeout(r, 10));
-        if (!active) return;
+    // 异步弹出文件选择框，不阻塞 processing 队列与终端控制。
+    (async () => {
+      const file = await pickLocalFile();
+      if (!file || !active || active.machine !== tx || active.cancelled) {
+        if (active && active.machine === tx) active = null;
+        abortRemoteZmodem();
+        onError && onError(new Error(file ? '已取消' : '未选择文件'));
+        return;
       }
-    };
-    pump().catch((e) => {
-      active = null;
-      onError && onError(e);
+      if (file.size > maxBytes) {
+        if (active && active.machine === tx) active = null;
+        abortRemoteZmodem();
+        onError && onError(new Error(`超过 zmodem 上限 ${Math.floor(maxBytes / (1024 * 1024))} MiB，请改用 SFTP`));
+        return;
+      }
+      onStart && onStart({ name: file.name, size: file.size, direction: 'upload' });
+      await enqueue(async () => {
+        if (!active || active.machine !== tx || active.cancelled) return;
+        tx.startFile(file.name, file.size, file.lastModified || undefined);
+        await flushOutgoing(tx);
+      });
+
+      // 驱动发送：文件切片在队列外读取，所有 tx 状态机操作经 enqueue 串行。
+      while (active && active.kind === 'tx' && active.machine === tx && !active.cancelled) {
+        let nextReq = null;
+        await enqueue(async () => {
+          if (!active || active.machine !== tx || active.cancelled) return;
+          nextReq = tx.pollFile();
+        });
+        while (nextReq && active && active.machine === tx && !active.cancelled) {
+          const end = Math.min(nextReq.offset + nextReq.len, file.size);
+          const buf = new Uint8Array(await file.slice(nextReq.offset, end).arrayBuffer());
+          nextReq = null;
+          await enqueue(async () => {
+            if (!active || active.machine !== tx || active.cancelled) return;
+            tx.feedFile(buf);
+            await flushOutgoing(tx);
+            nextReq = tx.pollFile();
+          });
+        }
+        let finished = false;
+        await enqueue(async () => {
+          if (!active || active.machine !== tx || active.cancelled) return;
+          await flushOutgoing(tx);
+          await processActiveInput();
+          if (!active || active.machine !== tx || active.cancelled) return;
+          for (let ev = tx.pollEvent(); ev != null; ev = tx.pollEvent()) {
+            if (ev === SenderEvent.FileComplete || ev === 'FileComplete') {
+              tx.finishSession();
+              await flushOutgoing(tx);
+            }
+            if (ev === SenderEvent.SessionComplete || ev === 'SessionComplete') {
+              onComplete && onComplete({ name: file.name, direction: 'upload' });
+              active = null;
+              finished = true;
+              break;
+            }
+          }
+        });
+        if (finished || !active || active.machine !== tx) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    })().catch((e) => {
+      if (active && active.machine === tx) active = null;
+      abortRemoteZmodem();
+      onError && onError(e instanceof Error ? e : new Error(String(e)));
     });
   }
 
@@ -252,8 +285,9 @@ export function createZmodemBridge(opts) {
         const size = rx.getFileSize() || 0;
         if (size > maxBytes) {
           active = null;
+          abortRemoteZmodem();
           onError && onError(new Error(`远端文件超过 zmodem 上限，请改用 SFTP 下载`));
-          return;
+          return true;
         }
         active.fileName = name;
         active.fileSize = size;
@@ -269,6 +303,7 @@ export function createZmodemBridge(opts) {
           active.receivedBytes += part.length;
           if (active.receivedBytes > maxBytes) {
             active = null;
+            abortRemoteZmodem();
             onError && onError(new Error('接收数据超过 zmodem 上限'));
             return true;
           }
@@ -290,6 +325,7 @@ export function createZmodemBridge(opts) {
         active.receivedBytes += part.length;
         if (active.receivedBytes > maxBytes) {
           active = null;
+          abortRemoteZmodem();
           onError && onError(new Error('接收数据超过 zmodem 上限'));
           return true;
         }
@@ -298,8 +334,8 @@ export function createZmodemBridge(opts) {
     return progressed;
   }
 
-  // feedIncoming 可能只消费输入前缀；每次先排空 outgoing/file/event，
-  // 再继续喂未消费尾部，直到状态机确实需要等待新的远端数据。
+  // feedIncoming 可能只消费输入前缀；先处理事件（避免超限 sz 已发出 ZRPOS），
+  // 再排空 outgoing 并继续喂未消费尾部。
   async function processActiveInput(input) {
     if (!active) return;
     if (input && input.length) {
@@ -307,8 +343,7 @@ export function createZmodemBridge(opts) {
     }
     for (let i = 0; i < 1024 && active; i++) {
       const current = active;
-      let progressed = (await flushOutgoing(current.machine)) > 0;
-      if (!active || active !== current) return;
+      let progressed = false;
       if (current.kind === 'rx' && pumpReceiverEvents(current.machine)) {
         progressed = true;
       }
@@ -316,6 +351,7 @@ export function createZmodemBridge(opts) {
       if ((await flushOutgoing(current.machine)) > 0) {
         progressed = true;
       }
+      if (!active || active !== current) return;
       if (!current.pendingInput.length) return;
       // Sender 有待满足的本地文件请求时，feedIncoming 会返回 0 且不会接收新 wire 数据。
       // 先保留尾部，pump 满足请求后会再次调度本函数。
@@ -342,7 +378,10 @@ export function createZmodemBridge(opts) {
   }
 
   function enqueue(work) {
-    const next = processing.then(work);
+    pendingQueue++;
+    const next = processing.then(work).finally(() => {
+      pendingQueue--;
+    });
     processing = next.catch((e) => {
       active = null;
       onError && onError(e instanceof Error ? e : new Error(String(e)));
@@ -426,12 +465,12 @@ export function createZmodemBridge(opts) {
 
   function onTerminalOutput(u8) {
     if (!u8 || u8.length === 0) return processing;
-    // 快路径：无活动 ZMODEM、无探测残留、本帧不含 `*` → 同步写终端，避免 Promise 微任务排队拖慢回显。
-    if (!active && detectBuf.length === 0 && holdTimer == null && !bufferHasZPAD(u8)) {
+    // 快路径：队列空闲、无活动 ZMODEM、无探测残留、本帧不含 `*` → 同步写终端，避免 Promise 微任务排队拖慢回显。
+    if (pendingQueue === 0 && !active && detectBuf.length === 0 && holdTimer == null && !bufferHasZPAD(u8)) {
       writeToTerm(u8);
       return processing;
     }
-    // 慢路径：可能进入/处于 ZMODEM，串行 feed 状态机。
+    // 慢路径：可能进入/处于 ZMODEM 或前序帧仍在排队，串行维护顺序与状态机。
     const copy = u8.slice();
     return enqueue(() => processTerminalOutput(copy));
   }

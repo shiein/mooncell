@@ -6,8 +6,26 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
+
+var sha256FingerprintRe = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)
+
+func validHostKeyAlgorithm(algo string) bool {
+	if algo == ssh.KeyAlgoRSA {
+		return true
+	}
+	for _, a := range ssh.SupportedAlgorithms().HostKeys {
+		if a == algo {
+			return true
+		}
+	}
+	return false
+}
 
 // ListResources GET /api/server-resources
 func (s *Service) ListResources(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +87,7 @@ func (s *Service) CreateResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, CodeForbidden, "仅管理员可创建服务器资源", false)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var in ResourceInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, "请求格式错误", false)
@@ -114,6 +133,7 @@ func (s *Service) UpdateResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var body struct {
 		ResourceInput
 		UpdatedAt int64 `json:"updatedAt"`
@@ -141,6 +161,9 @@ func (s *Service) UpdateResource(w http.ResponseWriter, r *http.Request) {
 	}
 	connChanged := cur.Host != body.Host || cur.Port != body.Port || cur.Username != body.Username
 	now := time.Now().UnixMilli()
+	if now <= expected {
+		now = expected + 1
+	}
 	if err := updateResource(s.db, id, body.ResourceInput, connChanged, expected, now); err != nil {
 		writeAPIError(w, err)
 		return
@@ -175,10 +198,15 @@ func (s *Service) DeleteResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, CodeNotFound, "服务器资源不存在", false)
 		return
 	}
-	s.InvalidateResource(id)
+	transferIDs, _ := listResourceTransferIDs(s.db, id)
 	if err := deleteResource(s.db, id); err != nil {
 		writeErr(w, http.StatusInternalServerError, CodeDBError, "删除资源失败", true)
 		return
+	}
+	// 先删库后失效会话/租约/内存槽，防止在途 CreateSession 在删库前穿过检查。
+	s.InvalidateResource(id)
+	for _, tid := range transferIDs {
+		s.releaseTransfer(tid)
 	}
 	s.auditLog(user, "删除服务器资源", cur.Name, "成功")
 	writeOK(w, map[string]bool{"ok": true})
@@ -196,6 +224,7 @@ func (s *Service) ProbeHostKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, CodeForbidden, "仅管理员可探测主机指纹", false)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var body struct {
 		Host string `json:"host"`
 		Port int    `json:"port"`
@@ -212,7 +241,7 @@ func (s *Service) ProbeHostKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	result, err := ProbeHostKey(body.Host, body.Port, s.cfg.connectTimeout())
+	result, err := ProbeHostKey(r.Context(), body.Host, body.Port, s.cfg.connectTimeout())
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -235,6 +264,7 @@ func (s *Service) ConfirmHostKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var body struct {
 		Algorithm string `json:"algorithm"`
 		SHA256    string `json:"sha256"`
@@ -244,8 +274,22 @@ func (s *Service) ConfirmHostKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, "请求格式错误", false)
 		return
 	}
+	body.Algorithm = strings.TrimSpace(body.Algorithm)
+	body.SHA256 = strings.TrimSpace(body.SHA256)
+	if body.UpdatedAt <= 0 {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "缺少 updatedAt 版本号", false)
+		return
+	}
 	if body.SHA256 == "" || body.Algorithm == "" {
 		writeErr(w, http.StatusBadRequest, CodeValidation, "算法与指纹不能为空", false)
+		return
+	}
+	if !validHostKeyAlgorithm(body.Algorithm) {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "不支持的主机公钥算法", false)
+		return
+	}
+	if !sha256FingerprintRe.MatchString(body.SHA256) {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "主机指纹格式无效", false)
 		return
 	}
 	cur, found, err := getResource(s.db, id)
@@ -258,10 +302,10 @@ func (s *Service) ConfirmHostKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expected := body.UpdatedAt
-	if expected == 0 {
-		expected = cur.UpdatedAt
-	}
 	now := time.Now().UnixMilli()
+	if now <= expected {
+		now = expected + 1
+	}
 	if err := confirmHostKey(s.db, id, body.Algorithm, body.SHA256, expected, now); err != nil {
 		writeAPIError(w, err)
 		return

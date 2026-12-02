@@ -213,6 +213,9 @@ func externalBind(addr string) bool {
 }
 
 func unsafeConsoleConfigReason(cfg *Config) string {
+	if cfg.Security.RequireTLSAgents && isPlaintextNonLoopback(cfg.Agent.Addr) {
+		return "security.require_tls_agents 开启时默认 Agent 地址不能是非 loopback 明文 http"
+	}
 	if !externalBind(cfg.Server.Addr) {
 		return ""
 	}

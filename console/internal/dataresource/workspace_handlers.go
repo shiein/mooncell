@@ -154,31 +154,31 @@ func (s *Service) CreateWorkspaceHandler(w http.ResponseWriter, r *http.Request)
 	}
 	adapter, err := NewAdapter(db, res.DBType, BoundSchema(res))
 	if err != nil {
-		s.pools.CloseSessionDB(id, loginSessionID)
+		s.pools.CloseSessionDBIfMatch(id, loginSessionID, db)
 		writeErr(w, http.StatusInternalServerError, "ADAPTER_ERROR", "创建适配器失败")
 		return
 	}
 	if s.valid != nil && !s.valid(loginSessionID) {
-		s.pools.CloseSessionDB(id, loginSessionID)
+		s.pools.CloseSessionDBIfMatch(id, loginSessionID, db)
 		writeErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "登录会话已失效")
 		return
 	}
 	// 外部连接可能耗时数秒；发布工作台前重新读取授权并以代际锁封住 logout/撤权竞态。
 	mode, err = UserAccessMode(s.db, user, role, id)
 	if err != nil {
-		s.pools.CloseSessionDB(id, loginSessionID)
+		s.pools.CloseSessionDBIfMatch(id, loginSessionID, db)
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "读取资源授权失败")
 		return
 	}
 	if mode == "" {
-		s.pools.CloseSessionDB(id, loginSessionID)
+		s.pools.CloseSessionDBIfMatch(id, loginSessionID, db)
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "无权访问该资源")
 		return
 	}
 	// 仅 AccessRead 标记为只读工作台；admin/write 可写
 	ws, registered := s.createWorkspaceIfCurrent(generation, id, user, loginSessionID, adapter, mode == AccessRead)
 	if !registered {
-		s.pools.CloseSessionDB(id, loginSessionID)
+		s.pools.CloseSessionDBIfMatch(id, loginSessionID, db)
 		writeErr(w, http.StatusConflict, "SESSION_STATE_CHANGED", "登录会话或授权已变更，请重试")
 		return
 	}
@@ -251,7 +251,8 @@ func (s *Service) ExecuteInWorkspaceHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	stmtType := ClassifySQL(body.SQL)
+	dbType := dbTypeOfAdapter(ws.Adapter)
+	stmtType := ClassifySQLFor(dbType, body.SQL)
 	// 无写权限（只读或其它非 write）一律拒绝写操作；mode=="" 已在 resolve 拦截
 	if !canWriteAccess(mode) && !stmtType.IsReadOnly() {
 		s.auditSQL(user, "只读写入被拒绝", id, stmtType, body.SQL, "拒绝·READ_ONLY", 0)
@@ -260,7 +261,7 @@ func (s *Service) ExecuteInWorkspaceHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	// 危险 SQL 二次确认：TRUNCATE/DROP/无 WHERE 的 DELETE/UPDATE
-	if stmtType.IsDangerousWrite(body.SQL) && !body.Confirmed {
+	if stmtType.IsDangerousWriteFor(dbType, body.SQL) && !body.Confirmed {
 		s.auditSQL(user, "危险SQL被拒绝", id, stmtType, body.SQL, "拒绝·DANGEROUS", 0)
 		writeErr(w, http.StatusForbidden, "DANGEROUS_SQL", "危险操作需二次确认：TRUNCATE/DROP/无 WHERE 的 DELETE 或 UPDATE")
 		return
@@ -531,8 +532,13 @@ func (s *Service) ExportFromWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = mode // 授权已在 resolve 校验；SQL 已限制为只读
 
-	// 锁内仅快照 LastSQL/Adapter；导出走独立只读查询，不长时间占用 ws.mu
+	// 锁内校验工作台仍有效并快照 LastSQL/Adapter；导出走独立只读查询，同时登记 cancel 供撤权/退出中断。
 	ws.mu.Lock()
+	if err := ws.ensureOpenLocked(); err != nil {
+		ws.mu.Unlock()
+		writeErr(w, http.StatusGone, "WORKSPACE_CLOSED", err.Error())
+		return
+	}
 	ws.LastActivity = time.Now()
 	sqlText := body.SQL
 	if sqlText == "" {
@@ -545,13 +551,21 @@ func (s *Service) ExportFromWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "NO_QUERY", "无可导出的查询")
 		return
 	}
-	if err := prepareExportSQL(sqlText); err != nil {
+	if err := prepareExportSQLFor(dbTypeOfAdapter(adapter), sqlText); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_SQL", err.Error())
 		return
 	}
 
 	ectx, cancel := context.WithTimeout(r.Context(), ExportTimeout)
-	defer cancel()
+	eid := ws.registerExportCancel(cancel)
+	defer func() {
+		ws.unregisterExportCancel(eid)
+		cancel()
+	}()
+	if ws.isClosed() {
+		writeErr(w, http.StatusGone, "WORKSPACE_CLOSED", errWorkspaceClosed.Error())
+		return
+	}
 
 	switch body.Format {
 	case "csv":
@@ -573,6 +587,10 @@ func (s *Service) ExportFromWorkspace(w http.ResponseWriter, r *http.Request) {
 			if lim, ok := err.(*ErrExportLimit); ok {
 				writeErr(w, http.StatusRequestEntityTooLarge, "EXPORT_LIMIT", lim.Reason)
 				return
+			}
+			var bodyStarted *ErrExportBodyStarted
+			if errors.As(err, &bodyStarted) {
+				panic(http.ErrAbortHandler)
 			}
 			writeErr(w, http.StatusBadRequest, "EXPORT_ERROR", err.Error())
 			return

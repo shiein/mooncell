@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -95,11 +96,16 @@ func init() {
 				ic.Errorf("keys", "keys_required", "至少需要一个查询键")
 			}
 			for i, k := range c.Keys {
-				if main.Index(k.Stream) < 0 {
+				mi := main.Index(k.Stream)
+				if mi < 0 {
 					ic.Errorf(fmt.Sprintf("keys[%d]", i), "field_missing", "主流中没有字段 %q", k.Stream)
 				}
-				if ref.Index(k.Column) < 0 {
+				ri := ref.Index(k.Column)
+				if ri < 0 {
 					ic.Errorf(fmt.Sprintf("keys[%d]", i), "field_missing", "参照流中没有字段 %q", k.Column)
+				}
+				if mi >= 0 && ri >= 0 && main.Field(mi).Kind != ref.Field(ri).Kind {
+					ic.Warnf(fmt.Sprintf("keys[%d]", i), "kind_mismatch", "查询键 %s（%s）与参照键 %s（%s）类型不同，可能影响等值匹配", k.Stream, main.Field(mi).Kind.Label(), k.Column, ref.Field(ri).Kind.Label())
 				}
 			}
 			fields, _, _, probs := planReturns(ref, c.Returns, ic.NodeID)
@@ -136,15 +142,10 @@ func init() {
 			if len(probs) > 0 {
 				return nil, probs[0]
 			}
-			var maxEntries int64 = -1
-			if rc.MemoryBudget > 0 {
-				// 条目估算：哈希 16 + 每返回值 ~40 字节。
-				maxEntries = rc.MemoryBudget / int64(16+len(rIdx)*40)
-			}
 			return core.RunnerFunc(func(ctx context.Context) error {
 				// 1) 参照流全量入哈希表（重复键保留首行）
 				table := map[[16]byte][]any{}
-				var nEntries int64
+				var usedMem int64
 				buf := make([]byte, 0, 128)
 				err := rc.In(PortInfo).Each(ctx, func(b core.Batch) error {
 					for _, r := range b.Rows {
@@ -155,15 +156,15 @@ func init() {
 						if _, ok := table[h]; ok {
 							continue
 						}
-						if maxEntries >= 0 && nEntries >= maxEntries {
-							return fmt.Errorf("参照流已超过内存预算（%d 条），请调大转换内存预算或改用「数据库查询」", maxEntries)
-						}
 						vals := make([]any, len(rIdx))
 						for j, idx := range rIdx {
 							vals[j] = r[idx]
 						}
+						usedMem += 64 + valuesMemBytes(vals)
+						if rc.MemoryBudget > 0 && usedMem > rc.MemoryBudget {
+							return fmt.Errorf("参照流已超过内存预算（%d MB），请调大转换内存预算或改用「数据库查询」", rc.MemoryBudget>>20)
+						}
 						table[h] = vals
-						nEntries++
 					}
 					return nil
 				})
@@ -249,6 +250,11 @@ func init() {
 			if len(fields) == 0 {
 				ic.Warnf("returns", "no_returns", "没有返回字段：步骤只做存在性判断")
 			}
+			if orderCol := strings.TrimSpace(c.OrderBy); orderCol != "" {
+				if _, ok := resolveColumnName(cols, orderCol); !ok {
+					ic.Errorf("orderBy", "column_missing", "目标表 %s 没有排序字段 %q", ref, c.OrderBy)
+				}
+			}
 			s, err := ic.Main().Append(fields...)
 			if err != nil {
 				ic.Errorf("returns", "schema", "%s", err.Error())
@@ -297,15 +303,24 @@ func init() {
 				for i, c := range keys {
 					where = append(where, fmt.Sprintf("%s = %s", d.Quote(c.column.Name), d.Placeholder(i+1)))
 				}
-				l.sql = fmt.Sprintf("SELECT %s FROM %s WHERE %s", strings.Join(retCols, ", "), ref, strings.Join(where, " AND "))
-				if c.OrderBy != "" {
-					l.sql += " ORDER BY " + d.Quote(c.OrderBy)
+				selectCols := "1"
+				if len(retCols) > 0 {
+					selectCols = strings.Join(retCols, ", ")
+				}
+				l.sql = fmt.Sprintf("SELECT %s FROM %s WHERE %s", selectCols, d.Qualified(ref), strings.Join(where, " AND "))
+				if orderRaw := strings.TrimSpace(c.OrderBy); orderRaw != "" {
+					orderCol, ok := resolveColumnName(cols, orderRaw)
+					if !ok {
+						return fmt.Errorf("目标表 %s 没有排序字段 %q", ref, c.OrderBy)
+					}
+					l.sql += " ORDER BY " + d.Quote(orderCol)
 				}
 				if !c.NoCache {
 					l.cache = map[[16]byte][]any{}
 					l.maxEntries = -1
 					if rc.MemoryBudget > 0 {
-						l.maxEntries = rc.MemoryBudget / int64(16+len(rIdx)*40)
+						denom := int64(64 + len(rIdx)*40)
+						l.maxEntries = rc.MemoryBudget / denom
 					}
 				}
 				l.buf = make([]byte, 0, 128)
@@ -315,10 +330,14 @@ func init() {
 					for _, r := range b.Rows {
 						or, err := l.one(ctx, r)
 						if err != nil {
-							if err := rc.Reject(ctx, r, err, ""); err != nil {
-								return err
+							var re *core.RowError
+							if errors.As(err, &re) {
+								if rerr := rc.Reject(ctx, r, err, re.Field); rerr != nil {
+									return rerr
+								}
+								continue
 							}
-							continue
+							return err
 						}
 						rows = append(rows, or)
 					}
@@ -376,7 +395,7 @@ func (l *dbLookup) one(ctx context.Context, r core.Row) (core.Row, error) {
 			for i, v := range keyVals {
 				b, err := l.h.Dialect.Bind(v, l.keys[i].target)
 				if err != nil {
-					return nil, err
+					return nil, core.NewRowError(l.keys[i].stream.Name, err)
 				}
 				args[i] = b
 			}
@@ -386,7 +405,7 @@ func (l *dbLookup) one(ctx context.Context, r core.Row) (core.Row, error) {
 			}
 			n := 0
 			for rows.Next() {
-				if n == 0 {
+				if n == 0 && len(l.defaults) > 0 {
 					vals = make([]any, len(l.defaults))
 					scan := make([]any, len(l.defaults))
 					for i := range scan {
@@ -400,10 +419,12 @@ func (l *dbLookup) one(ctx context.Context, r core.Row) (core.Row, error) {
 						v, err := l.h.Dialect.Normalize(vals[i], l.retFields[i], l.loc)
 						if err != nil {
 							rows.Close()
-							return nil, err
+							return nil, core.NewRowError(l.retFields[i].Name, err)
 						}
 						vals[i] = v
 					}
+				} else if n == 0 {
+					vals = []any{}
 				}
 				n++
 				if n >= 2 {
@@ -416,7 +437,7 @@ func (l *dbLookup) one(ctx context.Context, r core.Row) (core.Row, error) {
 			}
 			rows.Close()
 			if l.failMulti && n > 1 {
-				return nil, fmt.Errorf("查询命中多行（「多行命中报错」已开启）")
+				return nil, core.NewRowError("", errors.New("查询命中多行（「多行命中报错」已开启）"))
 			}
 			if n == 0 {
 				vals = nil
@@ -433,4 +454,32 @@ func (l *dbLookup) one(ctx context.Context, r core.Row) (core.Row, error) {
 		copy(out[len(r):], vals)
 	}
 	return out, nil
+}
+
+func resolveColumnName(cols []conn.ColumnMeta, name string) (string, bool) {
+	for _, c := range cols {
+		if c.Name == name {
+			return c.Name, true
+		}
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.Name, name) {
+			return c.Name, true
+		}
+	}
+	return "", false
+}
+
+func valuesMemBytes(vals []any) int64 {
+	var sum int64
+	for _, v := range vals {
+		sum += 16
+		switch x := v.(type) {
+		case string:
+			sum += int64(len(x))
+		case []byte:
+			sum += int64(len(x))
+		}
+	}
+	return sum
 }

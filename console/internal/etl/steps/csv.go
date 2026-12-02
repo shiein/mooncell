@@ -1,8 +1,11 @@
 package steps
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,25 +51,47 @@ func csvDelim(d string) (rune, error) {
 	return r[0], nil
 }
 
-// decodeReader 按编码包装读取器（utf-8 原样，gbk 解码为 utf-8）。
+// stripUTF8BOM 若输入流以 UTF-8 BOM（EF BB BF）开头则剔除，避免首列表头/首值带不可见前缀。
+func stripUTF8BOM(r io.Reader) io.Reader {
+	br := bufio.NewReader(r)
+	if head, err := br.Peek(3); err == nil && bytes.Equal(head, []byte{0xEF, 0xBB, 0xBF}) {
+		_, _ = br.Discard(3)
+	}
+	return br
+}
+
+// decodeReader 按编码包装读取器（utf-8 剔除 BOM，gbk/gb18030 解码为 utf-8）。
 func decodeReader(r io.Reader, enc string) (io.Reader, error) {
 	switch strings.ToLower(strings.TrimSpace(enc)) {
 	case "", "utf-8", "utf8":
-		return r, nil
-	case "gbk", "gb18030":
+		return stripUTF8BOM(r), nil
+	case "gbk":
 		return transform.NewReader(r, simplifiedchinese.GBK.NewDecoder()), nil
+	case "gb18030":
+		return transform.NewReader(r, simplifiedchinese.GB18030.NewDecoder()), nil
 	}
-	return nil, fmt.Errorf("不支持的编码 %q（支持 utf-8 / gbk）", enc)
+	return nil, fmt.Errorf("不支持的编码 %q（支持 utf-8 / gbk / gb18030）", enc)
 }
 
 func encodeWriter(w io.Writer, enc string) (io.Writer, error) {
 	switch strings.ToLower(strings.TrimSpace(enc)) {
 	case "", "utf-8", "utf8":
 		return w, nil
-	case "gbk", "gb18030":
+	case "gbk":
 		return transform.NewWriter(w, simplifiedchinese.GBK.NewEncoder()), nil
+	case "gb18030":
+		return transform.NewWriter(w, simplifiedchinese.GB18030.NewEncoder()), nil
 	}
-	return nil, fmt.Errorf("不支持的编码 %q（支持 utf-8 / gbk）", enc)
+	return nil, fmt.Errorf("不支持的编码 %q（支持 utf-8 / gbk / gb18030）", enc)
+}
+
+func checkCSVEncoding(enc string) error {
+	switch strings.ToLower(strings.TrimSpace(enc)) {
+	case "", "utf-8", "utf8", "gbk", "gb18030":
+		return nil
+	default:
+		return fmt.Errorf("不支持的编码 %q（支持 utf-8 / gbk / gb18030）", enc)
+	}
 }
 
 // ---------------------------------------------------------------- CSV 输入
@@ -98,6 +123,9 @@ func init() {
 			}
 			if _, err := csvDelim(c.Delimiter); err != nil {
 				ic.Errorf("delimiter", "delimiter", "%s", err.Error())
+			}
+			if err := checkCSVEncoding(c.Encoding); err != nil {
+				ic.Errorf("encoding", "encoding", "%s", err.Error())
 			}
 			s, err := csvFieldsSchema(c.Fields)
 			if err != nil {
@@ -140,6 +168,9 @@ func init() {
 				em := rc.Emitter(core.PortMain)
 				line := 0
 				for {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					rec, err := r.Read()
 					if err == io.EOF {
 						break
@@ -153,7 +184,12 @@ func init() {
 					}
 					row, rerr := csvRow(rec, s, opts)
 					if rerr != nil {
-						if err := rc.Reject(ctx, padRow(row, s.Len()), fmt.Errorf("第 %d 行：%w", line, rerr), ""); err != nil {
+						field := ""
+						var re *core.RowError
+						if errors.As(rerr, &re) {
+							field = re.Field
+						}
+						if err := rc.Reject(ctx, padRow(row, s.Len()), fmt.Errorf("第 %d 行：%w", line, rerr), field); err != nil {
 							return err
 						}
 						continue
@@ -242,6 +278,9 @@ func init() {
 			if _, err := csvDelim(c.Delimiter); err != nil {
 				ic.Errorf("delimiter", "delimiter", "%s", err.Error())
 			}
+			if err := checkCSVEncoding(c.Encoding); err != nil {
+				ic.Errorf("encoding", "encoding", "%s", err.Error())
+			}
 			if ic.Copies > 1 {
 				// 各副本独立打开同一路径：覆盖模式互相截断/覆写偏移，追加模式下
 				// csv.Writer 按 4KB 缓冲冲刷，会在记录中间与其他副本交错。
@@ -319,6 +358,7 @@ func init() {
 					if err := w.Error(); err != nil {
 						return err
 					}
+					rc.Metrics.Output.Add(int64(len(b.Rows)))
 					return out.Send(ctx, b)
 				})
 				if err == nil {

@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -37,12 +40,14 @@ func GuardedTransport(env Env) *http.Transport {
 	allow := HTTPAllowLoopbackFrom(env)
 	tr, _ := http.DefaultTransport.(*http.Transport)
 	clone := tr.Clone()
+	clone.Proxy = nil
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	clone.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
+		var dialAddrs []string
 		if !allow {
 			ips, err := dialer.Resolver.LookupIP(ctx, "ip", host)
 			if err != nil {
@@ -52,14 +57,26 @@ func GuardedTransport(env Env) *http.Transport {
 				if blockedIP(ip) {
 					return nil, fmt.Errorf("HTTP 目标 %s 解析到禁用地址 %s（回环/链路本地/未指定地址默认拒绝，可用 etl.http_allow_loopback 放开）", host, ip)
 				}
+				dialAddrs = append(dialAddrs, net.JoinHostPort(ip.String(), port))
 			}
-			if len(ips) == 0 {
+			if len(dialAddrs) == 0 {
 				return nil, fmt.Errorf("HTTP 目标主机 %s 无可用地址", host)
 			}
+		} else {
+			dialAddrs = []string{addr}
 		}
-		conn, err := dialer.DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
+		var (
+			conn    net.Conn
+			lastErr error
+		)
+		for _, target := range dialAddrs {
+			conn, lastErr = dialer.DialContext(ctx, network, target)
+			if lastErr == nil {
+				break
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
 		}
 		if !allow {
 			if ip, ok := conn.RemoteAddr().(*net.TCPAddr); ok && blockedIP(ip.IP) {
@@ -72,7 +89,52 @@ func GuardedTransport(env Env) *http.Transport {
 	return clone
 }
 
-// GuardedHTTPClient 返回带 SSRF 防护的 HTTP 客户端。
+// GuardedHTTPClient 返回带 SSRF 防护与安全重定向策略的 HTTP 客户端。
 func GuardedHTTPClient(env Env, timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, Transport: GuardedTransport(env)}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: GuardedTransport(env),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("HTTP 重定向次数过多")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("不支持的重定向协议 %q", req.URL.Scheme)
+			}
+			if len(via) > 0 && !sameHTTPOrigin(via[0].URL, req.URL) {
+				stripCrossOriginHeaders(req.Header)
+			}
+			return nil
+		},
+	}
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(urlHostPort(a), urlHostPort(b))
+}
+
+func urlHostPort(u *url.URL) string {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func stripCrossOriginHeaders(h http.Header) {
+	for k := range h {
+		switch http.CanonicalHeaderKey(k) {
+		case "Accept", "Accept-Encoding", "Accept-Language", "Cache-Control", "Content-Type", "User-Agent":
+		default:
+			delete(h, k)
+		}
+	}
 }

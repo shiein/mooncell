@@ -12,20 +12,46 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func safeHostKeyAlgos(pinnedAlgo string) []string {
+	supported := ssh.SupportedAlgorithms().HostKeys
+	if pinnedAlgo == "" {
+		return supported
+	}
+	if pinnedAlgo == ssh.KeyAlgoRSA {
+		// RSA 主机密钥应优先使用 SHA-2 签名算法（key.Type() 仍为 "ssh-rsa"），避免静默降级到 SHA-1。
+		var out []string
+		for _, a := range supported {
+			if a == ssh.KeyAlgoRSASHA512 || a == ssh.KeyAlgoRSASHA256 {
+				out = append(out, a)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	}
+	for _, a := range supported {
+		if a == pinnedAlgo {
+			return []string{pinnedAlgo}
+		}
+	}
+	return supported
+}
+
 // dialSSH 使用密码认证连接目标，并强制 host key 指纹校验。
 // password 在返回后由调用方负责不再引用；本函数不保存副本。
 func dialSSH(ctx context.Context, host string, port int, username, password string, hostKeyAlgo, hostKeySHA256 string, timeout time.Duration) (*ssh.Client, error) {
 	if hostKeySHA256 == "" {
 		return nil, apiErr(CodeHostKeyUnconfirmed, "主机指纹未确认，无法连接", false)
 	}
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	addr := net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), fmt.Sprintf("%d", port))
 	cfg := &ssh.ClientConfig{
 		User: username,
 		Auth: []ssh.AuthMethod{
 			ssh.Password(password),
 		},
 		HostKeyCallback:   fixedHostKeyCallback(hostKeyAlgo, hostKeySHA256),
-		HostKeyAlgorithms: nil, // 安全默认，不静默启用弱算法
+		HostKeyAlgorithms: safeHostKeyAlgos(hostKeyAlgo),
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)

@@ -18,6 +18,10 @@ import (
 // nginxContainerRe 与 Agent 端 containerNameRe 保持一致:Docker 容器名/ID 形态校验,守住「reload 参数只追加合法标识符」。
 var nginxContainerRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 
+var appIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func validAppID(id string) bool { return appIDRe.MatchString(id) }
+
 // 部署/还原:前端只提交 制品 + version + releaseId,不再组装 Agent 配置。
 // Console 据已保存的类型化应用配置(entity kind=app)在服务端生成 Agent 请求,
 // 关闭「前端可注入任意 binPath/reloadCmd 等」的信任面;releaseId 提供幂等。
@@ -144,12 +148,12 @@ func (a *api) validateAppConfig(raw json.RawMessage) (string, bool) {
 func (a *api) putAppConfig(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	defer r.Body.Close()
-	if id == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少应用 id"})
+	if !validAppID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "应用 id 非法"})
 		return
 	}
 	var m map[string]any
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&m); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&m); err != nil || m == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 		return
 	}
@@ -781,7 +785,7 @@ func (a *api) agentDeployStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body, ct := buildDeployBody(cfgJSON, file)
-	resp, perr := cl.postStream("/api/apps/"+id+"/deploy/stream", ct, body)
+	resp, perr := cl.postStream("/api/apps/"+url.PathEscape(id)+"/deploy/stream", ct, body)
 	a.streamAndAudit(w, r, cl, resp, perr, "部署", id, releaseID, fp)
 }
 
@@ -829,7 +833,7 @@ func (a *api) agentRestoreStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agentBody, _ := json.Marshal(map[string]any{"config": json.RawMessage(cfgJSON), "backup": req.Backup})
-	resp, perr := cl.postStream("/api/apps/"+id+"/restore/stream", "application/json", bytes.NewReader(agentBody))
+	resp, perr := cl.postStream("/api/apps/"+url.PathEscape(id)+"/restore/stream", "application/json", bytes.NewReader(agentBody))
 	a.streamAndAudit(w, r, cl, resp, perr, "还原", id, req.ReleaseID, fp)
 }
 

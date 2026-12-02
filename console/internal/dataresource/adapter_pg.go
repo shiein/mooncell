@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"gitea.com/kingbase/gokb"
 )
 
 // pgAdapter 实现 PostgreSQL/Kingbase/Vastbase 的适配器。
@@ -572,17 +573,16 @@ func (a *pgAdapter) SQLTemplate(obj MetadataNode, operation string) (string, err
 	return "", fmt.Errorf("不支持的操作: %s", operation)
 }
 
-// PageSQL 包装查询为分页查询（子查询包装，兼容用户 SQL 已含 LIMIT）。
+// PageSQL 包装查询为分页查询（子查询包装，兼容用户 SQL 已含 LIMIT；换行闭合防止尾行 -- 注释吞掉右括号）。
 func (a *pgAdapter) PageSQL(query string, limit, offset int) (string, error) {
-	q := strings.TrimRight(strings.TrimSpace(query), ";")
-	return fmt.Sprintf("SELECT * FROM (%s) AS _page LIMIT %d OFFSET %d", q, limit, offset), nil
+	q := preparePageCountQuery(DriverPostgreSQL, query)
+	return fmt.Sprintf("SELECT * FROM (%s\n) AS _page LIMIT %d OFFSET %d", q, limit, offset), nil
 }
 
 // CountSQL 包装查询为计数查询。
 func (a *pgAdapter) CountSQL(query string) (string, error) {
-	// 去掉末尾分号
-	q := strings.TrimRight(strings.TrimSpace(query), ";")
-	return fmt.Sprintf("SELECT COUNT(*) FROM (%s) AS _count", q), nil
+	q := preparePageCountQuery(DriverPostgreSQL, query)
+	return fmt.Sprintf("SELECT COUNT(*) FROM (%s\n) AS _count", q), nil
 }
 
 // QuoteIdentifier 安全引用标识符（PostgreSQL 用双引号）。
@@ -605,6 +605,7 @@ func (a *pgAdapter) NormalizeError(err error) DatabaseError {
 	code := "DB_ERROR"
 	sqlState := ""
 	var pgErr *pgconn.PgError
+	var kbErr *gokb.Error
 	if errors.As(err, &pgErr) && pgErr != nil {
 		sqlState = pgErr.Code
 		if pgErr.Message != "" {
@@ -614,6 +615,15 @@ func (a *pgAdapter) NormalizeError(err error) DatabaseError {
 			}
 		}
 		code = classifyPGSQLState(pgErr.Code)
+	} else if errors.As(err, &kbErr) && kbErr != nil {
+		sqlState = string(kbErr.Code)
+		if kbErr.Message != "" {
+			msg = kbErr.Message
+			if kbErr.Detail != "" {
+				msg = msg + ": " + kbErr.Detail
+			}
+		}
+		code = classifyPGSQLState(sqlState)
 	} else {
 		// 非 pgx 包装错误时回退子串（兼容驱动边界）
 		lower := strings.ToLower(msg)
@@ -681,10 +691,10 @@ func (a *pgAdapter) Capabilities() Capabilities {
 }
 
 var (
-	// scheme://user:pass@host → 抹掉 userinfo
-	reURLCred = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s"']+@`)
-	// password=… / pwd=…（值到空白或分隔符）
-	reKVSecret = regexp.MustCompile(`(?i)\b(password|pwd|passwd)\s*=\s*([^\s;&"']+)`)
+	// scheme://user:pass@host → 抹掉 userinfo（含达梦密码带空白/斜杠/引号的场景）
+	reURLCred = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\r\n?&#]+@`)
+	// password=… / pwd=…（支持单引号转义、双引号与无引号值）
+	reKVSecret = regexp.MustCompile(`(?i)\b(password|pwd|passwd)\s*=\s*(?:'(?:\\.|[^'])*'|"(?:\\.|[^"])*"|[^\s;&"']+)`)
 )
 
 // sanitizeErrMsg 移除错误消息中可能包含的敏感信息（DSN、密码等）。

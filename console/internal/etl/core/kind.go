@@ -181,7 +181,7 @@ func Convert(v any, to Kind, opts ConvertOptions) (any, error) {
 			}
 			return decimalToInt(d, fail)
 		case float64:
-			if math.IsNaN(x) || math.IsInf(x, 0) || x != math.Trunc(x) || x > math.MaxInt64 || x < math.MinInt64 {
+			if math.IsNaN(x) || math.IsInf(x, 0) || x != math.Trunc(x) || x >= float64(math.MaxInt64) || x < float64(math.MinInt64) {
 				return fail(errors.New("不是整数或超出范围"))
 			}
 			return int64(x), nil

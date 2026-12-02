@@ -573,6 +573,19 @@ func ValidateInput(input *DataResourceInput) error {
 	if input.Username == "" {
 		return errors.New("用户名不能为空")
 	}
+	for _, fld := range []string{input.Host, input.Username, input.DatabaseName, input.DefaultSchema} {
+		if strings.ContainsAny(fld, "\r\n\x00") {
+			return errors.New("连接字段不能包含换行或空字符")
+		}
+	}
+	if input.DBType == DriverMySQL {
+		if strings.Contains(input.Username, ":") {
+			return errors.New("MySQL 用户名不能包含冒号")
+		}
+		if strings.ContainsAny(input.Host, "@()") {
+			return errors.New("MySQL 主机不能包含 @ 或括号")
+		}
+	}
 	// 达梦：实例内只有 schema/用户模式两层，无独立「库」；库名字段可空（用 schema 或用户名）
 	if input.DBType == DriverDM {
 		// 官方驱动按第一个 ":" 拆 user/password，且 query 不做 URL 解码。

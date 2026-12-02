@@ -67,6 +67,12 @@ func (a *api) endDrain() {
 	a.busyMu.Unlock()
 }
 
+func (a *api) isDraining() bool {
+	a.busyMu.Lock()
+	defer a.busyMu.Unlock()
+	return a.draining
+}
+
 // waitDrained 在超时内等待在飞操作清零。draining 已置时新操作进不来,故 busy 只减不增,必然收敛。
 func (a *api) waitDrained(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)

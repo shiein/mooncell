@@ -23,6 +23,12 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resourceID := r.PathValue("id")
+	// 读资源前先快照代际，避免读到旧资源后再快照Post-Invalidate代际导致TOCTOU绕过。
+	rGen := s.sess.ResourceGeneration(resourceID)
+	gGen := s.sess.GrantGeneration(user, resourceID)
+	uGen := s.sess.UserGeneration(user)
+	lGen := s.sess.LoginSessionGeneration(loginSessionID)
+
 	res, err := RequireAccess(s.db, user, role, resourceID)
 	if err != nil {
 		writeAPIError(w, err)
@@ -48,6 +54,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	providedPassword := body.Password != ""
 	var pw []byte
 	usingLease := false
+	var leaseVer uint64
 	if providedPassword {
 		pw = []byte(body.Password)
 	} else {
@@ -61,7 +68,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var found bool
-		pw, found = s.creds.Get(loginSessionID, resourceID)
+		pw, leaseVer, found = s.creds.GetWithVersion(loginSessionID, resourceID)
 		if !found {
 			writeErr(w, http.StatusPreconditionRequired, CodePasswordRequired, "请输入 SSH 密码", false)
 			return
@@ -77,9 +84,13 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	defer wipeBytes(pw)
 	if body.Cols <= 0 {
 		body.Cols = 120
+	} else if body.Cols > 1000 {
+		body.Cols = 1000
 	}
 	if body.Rows <= 0 {
 		body.Rows = 36
+	} else if body.Rows > 500 {
+		body.Rows = 500
 	}
 
 	clientIP := clientIPFromRequest(r)
@@ -100,17 +111,11 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 连接前快照代际。
-	rGen := s.sess.ResourceGeneration(resourceID)
-	gGen := s.sess.GrantGeneration(user, resourceID)
-	uGen := s.sess.UserGeneration(user)
-	lGen := s.sess.LoginSessionGeneration(loginSessionID)
-
 	client, err := dialSSH(r.Context(), res.Host, res.Port, res.Username, string(pw), res.HostKeyAlgorithm, res.HostKeySHA256, s.cfg.connectTimeout())
 	if err != nil {
 		if ae, ok := err.(*APIError); ok && ae.Code == CodeSSHAuthFailed {
 			if usingLease {
-				s.creds.DeleteLoginSessionResource(loginSessionID, resourceID)
+				s.creds.DeleteIfVersion(loginSessionID, resourceID, leaseVer)
 				wipeBytes(pw)
 				writeErr(w, http.StatusPreconditionRequired, CodePasswordRequired, "已保存的 SSH 凭据失效，请重新输入密码", false)
 				s.auditLog(user, "SSH 连接", res.Name, "失败")
@@ -136,11 +141,20 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, CodeResourceChanged, "授权或资源配置已变更，请重试", true)
 		return
 	}
-	// 复核数据库授权。
-	if _, err := RequireAccess(s.db, user, role, resourceID); err != nil {
+	// 复核数据库授权与连接参数（防读资源与快照之间配置被改或指纹被轮换）。
+	latest, err := RequireAccess(s.db, user, role, resourceID)
+	if err != nil {
 		_ = client.Close()
 		wipeBytes(pw)
 		writeAPIError(w, err)
+		return
+	}
+	if latest.UpdatedAt != res.UpdatedAt || latest.Host != res.Host || latest.Port != res.Port ||
+		latest.Username != res.Username || latest.HostKeyAlgorithm != res.HostKeyAlgorithm ||
+		latest.HostKeySHA256 != res.HostKeySHA256 || latest.HostKeySHA256 == "" {
+		_ = client.Close()
+		wipeBytes(pw)
+		writeErr(w, http.StatusConflict, CodeResourceChanged, "资源配置或主机指纹已变更，请重试", true)
 		return
 	}
 
@@ -189,8 +203,8 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	wipeBytes(pw)
 	s.auditLog(user, "SSH 连接", res.Name, "成功")
 
-	// 清理失败不伪装为连接失败，记录保留供下次重试。
-	s.cleanupPendingTransfers(sess)
+	// 清理失败不伪装为连接失败，异步后台回收并保留记录供下次重试。
+	s.cleanupPendingTransfersAsync(sess)
 
 	// 主动活动：滑动 Mooncell 登录会话。
 	s.touchLoginSessionFromRequest(r)

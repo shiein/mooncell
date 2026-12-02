@@ -109,8 +109,8 @@ func init() {
 		Validate: func(vc *workflow.ValidateContext, c *HTTPConfig) error {
 			if strings.TrimSpace(c.URL) == "" {
 				vc.Errorf("url", "url_required", "请填写 URL")
-			} else if u, err := url.ParseRequestURI(core.ExpandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" {
-				vc.Errorf("url", "url", "URL 无效")
+			} else if u, err := url.ParseRequestURI(core.ExpandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				vc.Errorf("url", "url", "URL 无效（仅支持 http/https）")
 			}
 			for _, name := range actionVarRefs(c.URL, c.Body, c.Headers, nil) {
 				if _, ok := vc.VarKinds[name]; !ok {
@@ -139,6 +139,9 @@ func init() {
 				if !ok {
 					return nil, false
 				}
+				if v.V == nil {
+					return "", true
+				}
 				return core.FormatValue(v.V), true
 			}
 			u := core.ExpandVars(c.URL, resolve)
@@ -162,15 +165,20 @@ func init() {
 				timeout = 30
 			}
 			cli := core.GuardedHTTPClient(ec.Env, time.Duration(timeout)*time.Second)
-			ec.Log.Detail("请求 %s %s", method, u)
+			defer cli.CloseIdleConnections()
+			ec.Log.Detail("请求 %s %s", method, redactActionURL(u))
 			resp, err := cli.Do(req)
 			if err != nil {
 				return workflow.Outcome{}, fmt.Errorf("请求失败：%w", err)
 			}
 			defer resp.Body.Close()
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			const maxHTTPBody = 64 << 20
+			data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody+1))
 			if err != nil {
 				return workflow.Outcome{}, err
+			}
+			if len(data) > maxHTTPBody {
+				return workflow.Outcome{}, fmt.Errorf("响应体超过 %d MiB 上限", maxHTTPBody>>20)
 			}
 			vars := map[string]core.Value{}
 			if c.StatusVar != "" {
@@ -262,7 +270,7 @@ func init() {
 			if err != nil {
 				return workflow.Outcome{}, err
 			}
-			kinds := kindsFromVars(ec.Vars)
+			kinds := mergedVarKinds(ec)
 			params := map[string]core.Value{}
 			for k, src := range c.Params {
 				vp, err := compileVarExpr(src, kinds)
@@ -293,8 +301,8 @@ func init() {
 		Validate: func(vc *workflow.ValidateContext, c *NotifyConfig) error {
 			if strings.TrimSpace(c.URL) == "" {
 				vc.Errorf("url", "url_required", "请填写 Webhook 地址")
-			} else if u, err := url.ParseRequestURI(core.ExpandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" {
-				vc.Errorf("url", "url", "Webhook 地址无效")
+			} else if u, err := url.ParseRequestURI(core.ExpandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				vc.Errorf("url", "url", "Webhook 地址无效（仅支持 http/https）")
 			}
 			for _, name := range actionVarRefs(c.URL, c.Template, c.Headers, nil) {
 				if _, ok := vc.VarKinds[name]; !ok {
@@ -308,6 +316,9 @@ func init() {
 				v, ok := ec.Vars.Get(name)
 				if !ok {
 					return nil, false
+				}
+				if v.V == nil {
+					return "", true
 				}
 				return core.FormatValue(v.V), true
 			}
@@ -349,12 +360,14 @@ func init() {
 					req.Header.Set(c.SecretHeader, core.ExpandVars(secret, resolve))
 				}
 			}
-			resp, err := core.GuardedHTTPClient(ec.Env, 15*time.Second).Do(req)
+			cli := core.GuardedHTTPClient(ec.Env, 15*time.Second)
+			defer cli.CloseIdleConnections()
+			resp, err := cli.Do(req)
 			if err != nil {
 				return workflow.Outcome{}, fmt.Errorf("发送失败：%w", err)
 			}
 			defer resp.Body.Close()
-			io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				return workflow.Outcome{}, fmt.Errorf("Webhook 返回 HTTP %d", resp.StatusCode)
 			}
@@ -432,6 +445,22 @@ func actionVarRefs(text, body string, headers map[string]string, extra []string)
 		out = append(out, core.VarRefs(s)...)
 	}
 	return out
+}
+
+func redactActionURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return oneLineAction(raw)
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			q.Set(k, "***")
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 func oneLineAction(s string) string {

@@ -89,9 +89,12 @@ func (vp *varProgram) eval(vars *core.Vars) (any, error) {
 	return vp.prog.NewEvaluator(vars).Eval(row)
 }
 
-func kindsFromVars(vars *core.Vars) map[string]core.Kind {
+func mergedVarKinds(ec *workflow.ExecContext) map[string]core.Kind {
 	m := map[string]core.Kind{}
-	for k, v := range vars.Flatten() {
+	for k, kd := range ec.VarKinds {
+		m[k] = kd
+	}
+	for k, v := range ec.Vars.Flatten() {
 		m[k] = v.Kind
 	}
 	return m
@@ -131,7 +134,15 @@ func validateSQL(vc *workflow.ValidateContext, connID, sql string) {
 		vc.Errorf("sql", "sql_required", "请填写 SQL")
 		return
 	}
-	refs, err := sqltext.Scan(sql, sqltext.Options{})
+	var lexOpts sqltext.Options
+	if vc.Env != nil && connID != "" {
+		if pool, err := conn.PoolFrom(vc.Env); err == nil {
+			if h, err := pool.Get(vc.Ctx, connID); err == nil {
+				lexOpts = h.Dialect.Lexer()
+			}
+		}
+	}
+	refs, err := sqltext.Scan(sql, lexOpts)
 	if err != nil {
 		vc.Errorf("sql", "sql_vars", "%s", err.Error())
 		return
@@ -216,7 +227,7 @@ func init() {
 			if err != nil {
 				return workflow.Outcome{}, err
 			}
-			kinds := kindsFromVars(ec.Vars)
+			kinds := mergedVarKinds(ec)
 			params := map[string]core.Value{}
 			for k, src := range c.Params {
 				vp, err := compileVarExpr(src, kinds)
@@ -377,7 +388,7 @@ func init() {
 			return nil
 		},
 		Execute: func(ctx context.Context, ec *workflow.ExecContext, c *ConditionConfig) (workflow.Outcome, error) {
-			vp, err := compileVarExpr(c.Expr, kindsFromVars(ec.Vars))
+			vp, err := compileVarExpr(c.Expr, mergedVarKinds(ec))
 			if err != nil {
 				return workflow.Outcome{}, err
 			}
@@ -423,21 +434,25 @@ func init() {
 		},
 		Execute: func(ctx context.Context, ec *workflow.ExecContext, c *SetVarsConfig) (workflow.Outcome, error) {
 			vars := map[string]core.Value{}
+			scope := core.NewVars(ec.Vars)
+			kinds := mergedVarKinds(ec)
 			var parts []string
 			for _, a := range c.Assign {
-				vp, err := compileVarExpr(a.Expr, kindsFromVars(ec.Vars))
+				vp, err := compileVarExpr(a.Expr, kinds)
 				if err != nil {
 					return workflow.Outcome{}, err
 				}
-				v, err := vp.eval(ec.Vars)
+				v, err := vp.eval(scope)
 				if err != nil {
 					return workflow.Outcome{}, fmt.Errorf("%s：%w", a.Var, err)
 				}
 				if v, err = core.Convert(v, a.Kind, core.ConvertOptions{}); err != nil {
 					return workflow.Outcome{}, fmt.Errorf("%s：%w", a.Var, err)
 				}
-				vars[a.Var] = core.Value{Kind: a.Kind, V: v}
-				ec.Vars.Set(a.Var, vars[a.Var]) // 同一作业项内后面的赋值可引用前面的
+				val := core.Value{Kind: a.Kind, V: v}
+				vars[a.Var] = val
+				scope.Set(a.Var, val) // 局部作用域允许后续赋值引用前面的变量，失败时不污染 ec.Vars
+				kinds[a.Var] = a.Kind
 				parts = append(parts, fmt.Sprintf("%s = %s", a.Var, core.FormatValue(v)))
 			}
 			return workflow.Outcome{Vars: vars, Message: strings.Join(parts, "，")}, nil

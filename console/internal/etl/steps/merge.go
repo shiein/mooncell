@@ -316,7 +316,11 @@ func init() {
 					}
 				}
 			}
-			ins, _, ok2 := bindColumns(ic, h, ref, ic.Main(), fm, "fields")
+			var ins []boundColumn
+			ok2 := true
+			if len(fm) > 0 {
+				ins, _, ok2 = bindColumns(ic, h, ref, ic.Main(), fm, "fields")
+			}
 			if !ok1 || !ok2 {
 				return nil
 			}
@@ -361,7 +365,11 @@ func init() {
 						}
 					}
 				}
-				fields, _, ok2 := bindColumns(ic, h, ref, in, fm, "fields")
+				var fields []boundColumn
+				ok2 := true
+				if len(fm) > 0 {
+					fields, _, ok2 = bindColumns(ic, h, ref, in, fm, "fields")
+				}
 				if !ok1 || !ok2 {
 					return ic.Problems().First()
 				}
@@ -369,19 +377,25 @@ func init() {
 				if commitSize <= 0 {
 					commitSize = 1000
 				}
-				w := &syncWriter{rc: rc, h: h, table: ref, flagIdx: flagIdx, keys: keys, fields: fields, commitSize: commitSize}
-				// 插入列 = 键列 + 非键字段列；记录各列的值来源（keyVals 或 setVals 的下标）
+				// 插入列 = 键列 + 非键字段列；更新列剔除键列，避免 UpdateFromSQL 派生列重复别名。
 				keyCols := map[string]bool{}
+				for _, kc := range keys {
+					keyCols[kc.column.Name] = true
+				}
+				var updFields []boundColumn
+				for _, fc := range fields {
+					if !keyCols[fc.column.Name] {
+						updFields = append(updFields, fc)
+					}
+				}
+				w := &syncWriter{rc: rc, h: h, table: ref, flagIdx: flagIdx, keys: keys, fields: updFields, commitSize: commitSize}
 				for _, c := range w.keys {
-					keyCols[c.column.Name] = true
 					w.insMap = append(w.insMap, insRef{key: true, idx: len(w.insCols)})
 					w.insCols = append(w.insCols, c)
 				}
 				for i, c := range w.fields {
-					if !keyCols[c.column.Name] {
-						w.insMap = append(w.insMap, insRef{idx: i})
-						w.insCols = append(w.insCols, c)
-					}
+					w.insMap = append(w.insMap, insRef{idx: i})
+					w.insCols = append(w.insCols, c)
 				}
 				out := rc.Out(core.PortMain)
 				err = rc.In(core.PortMain).Each(ctx, func(b core.Batch) error {
@@ -517,13 +531,30 @@ func (w *syncWriter) flush(ctx context.Context, out *core.OutPort) error {
 			tx.Rollback()
 		}
 	}()
-	if err := w.insertRows(ctx, tx, news); err != nil {
+	// 同一批次若含多条相同键的 changed，保留最后一次出现（与逐行覆盖一致）
+	if len(changed) > 1 {
+		lastIdx := make(map[string]int, len(changed))
+		keys := make([]string, len(changed))
+		for i, r := range changed {
+			k := dbKey(r.keyVals, w.keys)
+			keys[i] = k
+			lastIdx[k] = i
+		}
+		dedup := make([]syncRow, 0, len(lastIdx))
+		for i, r := range changed {
+			if lastIdx[keys[i]] == i {
+				dedup = append(dedup, r)
+			}
+		}
+		changed = dedup
+	}
+	if err := w.deleteRows(ctx, tx, deleted); err != nil {
 		return err
 	}
 	if err := w.updateRows(ctx, tx, changed); err != nil {
 		return err
 	}
-	if err := w.deleteRows(ctx, tx, deleted); err != nil {
+	if err := w.insertRows(ctx, tx, news); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -569,7 +600,7 @@ func (w *syncWriter) insertRows(ctx context.Context, tx conn.Querier, rows []syn
 }
 
 func (w *syncWriter) updateRows(ctx context.Context, tx conn.Querier, rows []syncRow) error {
-	if len(rows) == 0 {
+	if len(rows) == 0 || len(w.fields) == 0 {
 		return nil
 	}
 	d := w.h.Dialect
@@ -582,7 +613,7 @@ func (w *syncWriter) updateRows(ctx context.Context, tx conn.Querier, rows []syn
 		set[i] = conn.DerivedCol{Name: c.column.Name, Cast: d.ParamCast(c.target)}
 	}
 	perRow := len(keys) + len(set)
-	per := min(w.commitSize, max(1, d.MaxParams()/perRow))
+	per := conn.UpdateRowsPerStatement(d, perRow, w.commitSize)
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
 		args := make([]any, 0, (end-start)*perRow)

@@ -609,10 +609,19 @@ func TestRequestCancelDoesNotKillManualTx(t *testing.T) {
 
 	// 无论第二条是否失败，提交应至少保留已成功且未回滚的写入
 	// 若 tx 绑了请求 ctx，此处会报 already rolled back
-	if _, err := wm.CommitWorkspace(ws); err != nil {
-		// 若第二条把状态打成 failed 且驱动已中止，仍可能提交失败；再查库
-		// 核心断言：不能是「事务在第一条请求结束时就被 cancel 掉」
-		t.Logf("commit err: %v", err)
+	if err := func() error {
+		_, err := wm.CommitWorkspace(ws)
+		return err
+	}(); err == nil {
+		t.Logf("second stmt succeeded despite dead ctx; tx committed")
+	} else {
+		// 事务进入 failed 状态后 Commit 必须拒绝，且需显式 Rollback 释放连接池占用的单连接
+		if !strings.Contains(err.Error(), "已失败") {
+			t.Fatalf("unexpected commit err: %v", err)
+		}
+		if _, rerr := wm.RollbackWorkspace(ws); rerr != nil {
+			t.Fatalf("rollback err: %v", rerr)
+		}
 	}
 
 	// 更硬的断言：用独立事务路径再跑一遍「仅第一条 + 直接 commit」

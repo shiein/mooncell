@@ -63,6 +63,9 @@ type Hop struct {
 type Note struct {
 	ID   string          `json:"id"`
 	Text string          `json:"text"`
+	X    float64         `json:"x,omitempty"`
+	Y    float64         `json:"y,omitempty"`
+	W    float64         `json:"w,omitempty"`
 	UI   json.RawMessage `json:"ui,omitempty"`
 }
 
@@ -137,6 +140,7 @@ type ExecContext struct {
 	NodeName string
 	Attempt  int
 	Vars     *core.Vars
+	VarKinds map[string]core.Kind
 	Log      *core.Logger
 	Env      core.Env
 }

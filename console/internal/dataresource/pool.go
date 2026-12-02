@@ -109,15 +109,20 @@ func (pm *PoolManager) ConnectSessionDBIf(
 
 	key := sessionPoolKey(r.ID, loginSessionID)
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
 	if accept != nil && !accept() {
+		pm.mu.Unlock()
 		db.Close()
 		return nil, ErrConnectionLeaseStale
 	}
+	var oldDB *sql.DB
 	if old, ok := pm.pools[key]; ok && old.db != nil {
-		old.db.Close()
+		oldDB = old.db
 	}
 	pm.pools[key] = poolEntry{db: db, resourceID: r.ID, username: username, loginSessionID: loginSessionID}
+	pm.mu.Unlock()
+	if oldDB != nil {
+		oldDB.Close()
+	}
 	return db, nil
 }
 
@@ -140,62 +145,55 @@ func (pm *PoolManager) CloseUserDB(resourceID, username string) {
 	pm.CloseSessionDB(resourceID, "test:"+username)
 }
 
-func (pm *PoolManager) CloseSessionDB(resourceID, loginSessionID string) {
+func (pm *PoolManager) closeMatching(match func(key string, entry poolEntry) bool) {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	key := sessionPoolKey(resourceID, loginSessionID)
-	if entry, ok := pm.pools[key]; ok {
-		if entry.db != nil {
-			entry.db.Close()
+	var toClose []*sql.DB
+	for key, entry := range pm.pools {
+		if match(key, entry) {
+			if entry.db != nil {
+				toClose = append(toClose, entry.db)
+			}
+			delete(pm.pools, key)
 		}
-		delete(pm.pools, key)
 	}
+	pm.mu.Unlock()
+	for _, db := range toClose {
+		db.Close()
+	}
+}
+
+func (pm *PoolManager) CloseSessionDB(resourceID, loginSessionID string) {
+	targetKey := sessionPoolKey(resourceID, loginSessionID)
+	pm.closeMatching(func(key string, _ poolEntry) bool { return key == targetKey })
+}
+
+// CloseSessionDBIfMatch 仅当池中当前仍指向 target 时才关闭，避免并发新建的池被旧请求误关。
+func (pm *PoolManager) CloseSessionDBIfMatch(resourceID, loginSessionID string, target *sql.DB) {
+	if target == nil {
+		return
+	}
+	targetKey := sessionPoolKey(resourceID, loginSessionID)
+	pm.closeMatching(func(key string, entry poolEntry) bool { return key == targetKey && entry.db == target })
 }
 
 // CloseDB 关闭并移除资源的连接池。用于资源更新或删除时。
 func (pm *PoolManager) CloseDB(resourceID string) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
 	prefix := resourceID + "\x00"
-	for key, entry := range pm.pools {
-		if strings.HasPrefix(key, prefix) {
-			entry.db.Close()
-			delete(pm.pools, key)
-		}
-	}
+	pm.closeMatching(func(key string, _ poolEntry) bool { return strings.HasPrefix(key, prefix) })
 }
 
 func (pm *PoolManager) CloseUserDBs(username string) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	for key, entry := range pm.pools {
-		if entry.username == username {
-			entry.db.Close()
-			delete(pm.pools, key)
-		}
-	}
+	pm.closeMatching(func(_ string, entry poolEntry) bool { return entry.username == username })
 }
 
 func (pm *PoolManager) CloseLoginSessionDBs(loginSessionID string) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	for key, entry := range pm.pools {
-		if entry.loginSessionID == loginSessionID {
-			entry.db.Close()
-			delete(pm.pools, key)
-		}
-	}
+	pm.closeMatching(func(_ string, entry poolEntry) bool { return entry.loginSessionID == loginSessionID })
 }
 
 func (pm *PoolManager) CloseUserResourceDBs(username, resourceID string) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	for key, entry := range pm.pools {
-		if entry.username == username && entry.resourceID == resourceID {
-			entry.db.Close()
-			delete(pm.pools, key)
-		}
-	}
+	pm.closeMatching(func(_ string, entry poolEntry) bool {
+		return entry.username == username && entry.resourceID == resourceID
+	})
 }
 
 // HasActiveTx 检查资源是否有活动手工事务。
@@ -308,9 +306,12 @@ func (pm *PoolManager) EndExclusive(resourceID string) {
 // CloseAll 关闭所有连接池（Console 退出时）。
 func (pm *PoolManager) CloseAll() {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	for _, entry := range pm.pools {
-		entry.db.Close()
-	}
+	old := pm.pools
 	pm.pools = map[string]poolEntry{}
+	pm.mu.Unlock()
+	for _, entry := range old {
+		if entry.db != nil {
+			entry.db.Close()
+		}
+	}
 }

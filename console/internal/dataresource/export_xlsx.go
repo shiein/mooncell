@@ -20,7 +20,7 @@ var exportXLSXSem = make(chan struct{}, 2)
 
 // ExportXLSX 在内存构建工作簿后写出；超限时返回明确错误且不写出半截文件。
 func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, w http.ResponseWriter) error {
-	if err := prepareExportSQL(sqlText); err != nil {
+	if err := prepareExportSQLFor(dbTypeOfAdapter(adapter), sqlText); err != nil {
 		return err
 	}
 	select {
@@ -117,7 +117,10 @@ func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, 
 
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=export-%s.xlsx", time.Now().Format("20060102-150405")))
-	return f.Write(w)
+	if err := f.Write(w); err != nil {
+		return &ErrExportBodyStarted{Err: err}
+	}
+	return nil
 }
 
 // valueToXLSX 将数据库值转为 excelize 可识别的原生单元格类型（数值/日期非文本）。
@@ -151,8 +154,15 @@ func valueToXLSX(v any, dbTypeName string) interface{} {
 	case uint64:
 		return excelSafeUint64(val)
 	case float32:
-		return float64(val)
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return strconv.FormatFloat(f, 'g', -1, 32)
+		}
+		return f
 	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return strconv.FormatFloat(val, 'g', -1, 64)
+		}
 		return val
 	case []byte:
 		if isTextualDBType(dbTypeName) || (!isBinaryDBType(dbTypeName) && isLikelyUTF8Text(val)) {
@@ -194,6 +204,9 @@ func valueToXLSX(v any, dbTypeName string) interface{} {
 		return nil
 	case sql.NullFloat64:
 		if val.Valid {
+			if math.IsNaN(val.Float64) || math.IsInf(val.Float64, 0) {
+				return strconv.FormatFloat(val.Float64, 'g', -1, 64)
+			}
 			return val.Float64
 		}
 		return nil

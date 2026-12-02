@@ -163,12 +163,27 @@ function ScheduleDialog({ initial, onClose, onSaved }) {
               {params.map((p) => (
                 <div key={p.name} className="etl-list-row" style={{ gridTemplateColumns: '150px 1fr' }}>
                   <span className="mono" style={{ fontSize: 12 }}>{p.name} <span className="etl-muted">{KIND_LABEL[p.kind]}</span></span>
-                  <input className="input" value={(s.params[p.name] && s.params[p.name].value) ?? ''} placeholder={p.default ? `默认 ${p.default.value}` : '无默认'}
-                    onChange={(e) => {
-                      const next = { ...s.params };
-                      if (e.target.value === '') delete next[p.name]; else next[p.name] = makeValue(p.kind, e.target.value);
-                      set({ params: next });
-                    }} />
+                  {p.kind === 'boolean' ? (
+                    <Select
+                      value={s.params[p.name]?.value != null ? String(s.params[p.name].value) : ''}
+                      options={[
+                        { value: '', label: p.default ? `默认（${p.default.value}）` : '使用默认 / 空' },
+                        { value: 'true', label: 'true（是）' },
+                        { value: 'false', label: 'false（否）' },
+                      ]}
+                      onChange={(val) => {
+                        const next = { ...s.params };
+                        if (val === '') delete next[p.name]; else next[p.name] = makeValue(p.kind, val);
+                        set({ params: next });
+                      }} />
+                  ) : (
+                    <input className="input" value={(s.params[p.name] && s.params[p.name].value) ?? ''} placeholder={p.default ? `默认 ${p.default.value}` : '无默认'}
+                      onChange={(e) => {
+                        const next = { ...s.params };
+                        if (e.target.value === '') delete next[p.name]; else next[p.name] = makeValue(p.kind, e.target.value);
+                        set({ params: next });
+                      }} />
+                  )}
                 </div>
               ))}
             </div>

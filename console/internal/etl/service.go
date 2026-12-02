@@ -80,9 +80,11 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	drainTransition sync.Mutex // 串行交接调度器与运行准入，调度回调只取 drainMu。
 	drainMu         sync.Mutex
 	draining        bool
 	pendingTriggers int
+	execWG          sync.WaitGroup
 }
 
 // Migrate 建表；由 Console 启动时无条件调用（功能开关只控制路由与后台任务）。
@@ -149,11 +151,20 @@ func (s *Service) Start() {
 	}()
 }
 
-// Close 停止调度、取消在途运行、关闭连接池。
+// Close 停止调度、取消在途运行、等待运行收尾、关闭连接池。
 func (s *Service) Close() {
 	s.sched.Stop()
 	s.runs.cancelAll("Console 正在关闭")
 	s.cancel()
+	done := make(chan struct{})
+	go func() {
+		s.execWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 	s.pool.Close()
 }
 
@@ -162,24 +173,50 @@ var ErrBusy = errors.New("数据集成有任务正在运行")
 
 // BeginDrain 供 Console 自更新调用：暂停调度；有在途运行则恢复并返回 ErrBusy（附任务名）。
 func (s *Service) BeginDrain() error {
+	s.drainTransition.Lock()
+	defer s.drainTransition.Unlock()
+
+	// 已忙时立即拒绝。等待扫描退出时，回调仍须能获取 drainMu 把本轮运行登记完毕。
 	s.drainMu.Lock()
-	defer s.drainMu.Unlock()
+	err := s.drainAdmissionErrorLocked()
+	s.drainMu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.sched.Pause()
+	s.drainMu.Lock()
+	err = s.drainAdmissionErrorLocked()
+	if err == nil {
+		s.draining = true
+	}
+	s.drainMu.Unlock()
+	if err != nil {
+		s.sched.Resume()
+	}
+	return err
+}
+
+func (s *Service) drainAdmissionErrorLocked() error {
+	if s.draining {
+		return fmt.Errorf("%w：Console 已在等待升级", ErrBusy)
+	}
 	if names := s.runs.activeNames(); len(names) > 0 {
 		return fmt.Errorf("%w：%s。请等待完成或取消后再升级", ErrBusy, strings.Join(names, "、"))
 	}
 	if s.pendingTriggers > 0 {
 		return fmt.Errorf("%w：有运行请求正在登记，请稍后再升级", ErrBusy)
 	}
-	s.draining = true
-	s.sched.Pause()
 	return nil
 }
 
 // EndDrain 自更新失败/放弃时恢复。
 func (s *Service) EndDrain() {
+	s.drainTransition.Lock()
+	defer s.drainTransition.Unlock()
 	s.drainMu.Lock()
-	defer s.drainMu.Unlock()
 	s.draining = false
+	s.drainMu.Unlock()
+	// Resume 可同步补跑错过的调度，回调需要获取 drainMu。
 	s.sched.Resume()
 }
 

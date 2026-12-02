@@ -214,12 +214,7 @@ func (a *api) serveFile(w http.ResponseWriter, meta map[string]any) {
 	}
 	defer f.Close()
 
-	if dl, ok := meta["downloads"].(float64); ok {
-		meta["downloads"] = dl + 1
-		if b, e := json.Marshal(meta); e == nil {
-			a.store.putEntity("cabinet", id, b)
-		}
-	}
+	_ = a.store.incrementCabinetDownloads(id)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", cabinetContentDisposition(name))
 	io.Copy(w, f)

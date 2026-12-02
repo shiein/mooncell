@@ -437,6 +437,9 @@ func NewOutPort(s *Schema, mode Distribution, targets []Target, m *Metrics) *Out
 
 // Send 发送批次；无下游时丢弃。空批次不发送。
 func (p *OutPort) Send(ctx context.Context, b Batch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(b.Rows) == 0 || len(p.targets) == 0 {
 		return nil
 	}

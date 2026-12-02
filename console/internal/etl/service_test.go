@@ -317,6 +317,55 @@ func TestDrainRejectsTriggerWaitingForRegistration(t *testing.T) {
 	}
 }
 
+func TestDrainResumesMissedSchedule(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "console.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(db, dbPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Start()
+	defer s.cancel()
+	if err := s.BeginDrain(); err != nil {
+		t.Fatal(err)
+	}
+	def, err := s.st.CreateDefinition(store.Definition{Kind: "pipeline", Name: "定时任务",
+		Doc: json.RawMessage(`{"kind":"pipeline","nodes":[{"id":"g","type":"generate_rows","name":"g","config":{"limit":1}}]}`)}, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := s.st.SaveSchedule(store.Schedule{
+		TargetID: def.ID, Name: def.Name, Cron: "* * * * *", Timezone: "UTC", Enabled: true,
+		Overlap: "skip", Misfire: "run_once", NextFireAt: time.Now().Add(-time.Minute).UnixMilli(),
+	}, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := make(chan struct{})
+	go func() {
+		s.EndDrain()
+		close(resumed)
+	}()
+	select {
+	case <-resumed:
+		defer s.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("恢复调度时未能完成 run_once 补跑")
+	}
+	runs, err := s.st.ListRuns(store.RunFilter{DefinitionID: def.ID})
+	if err != nil || len(runs) != 1 || runs[0].ScheduleID != sc.ID {
+		t.Fatalf("应为错过的调度登记一次运行：%+v (%v)", runs, err)
+	}
+}
+
 func TestNewKeepsExistingFileRootPermissions(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "exchange")
@@ -852,17 +901,15 @@ func TestDefinitionGrants(t *testing.T) {
 		{"POST", "/api/etl/definitions", map[string]any{"kind": "pipeline", "name": "x"}},
 		{"POST", "/api/etl/definitions/import/preview", map[string]any{"document": map[string]any{}}},
 		{"POST", "/api/etl/connections", map[string]any{"name": "c", "dbType": "postgres", "host": "h", "username": "u"}},
+		{"GET", "/api/etl/connections", nil},
+		{"POST", "/api/etl/definitions/validate", map[string]any{"kind": "pipeline", "doc": doc}},
 		{"POST", "/api/etl/pipelines/preview", map[string]any{"doc": doc, "nodeId": "d", "limit": 2}},
 	} {
 		if code := h.call(tc.method, tc.path, tc.body, nil); code != 403 {
 			t.Fatalf("%s %s 无授权应 403，实得 %d", tc.method, tc.path, code)
 		}
 	}
-	// 连接只读元数据（设计器需要）与普通读路径对普通用户放开
-	var conns map[string]any
-	if code := h.call("GET", "/api/etl/connections", nil, &conns); code != 200 {
-		t.Fatalf("连接列表应 200：%d", code)
-	}
+	// 普通只读目录对已登录用户放开
 	if code := h.call("GET", "/api/etl/catalog", nil, nil); code != 200 {
 		t.Fatalf("目录应 200：%d", code)
 	}
@@ -896,6 +943,8 @@ func TestDefinitionGrants(t *testing.T) {
 		{"DELETE", "/api/etl/definitions/" + d1.ID, nil},
 		{"POST", "/api/etl/definitions/" + d1.ID + "/duplicate", nil},
 		{"POST", "/api/etl/schedules", map[string]any{"targetId": d1.ID, "cron": "0 2 * * *"}},
+		{"GET", "/api/etl/connections", nil},
+		{"POST", "/api/etl/definitions/validate", map[string]any{"kind": "pipeline", "doc": doc}},
 		{"POST", "/api/etl/pipelines/preview", map[string]any{"doc": doc, "nodeId": "d", "limit": 2}},
 	} {
 		if code := h.call(tc.method, tc.path, tc.body, nil); code != 403 {
@@ -916,6 +965,14 @@ func TestDefinitionGrants(t *testing.T) {
 	}
 	if mode, _ := h.s.st.AccessMode("u1", cp.ID); mode != store.ModeEdit {
 		t.Fatalf("副本应自动归属 edit：%q", mode)
+	}
+	var conns map[string]any
+	if code := h.call("GET", "/api/etl/connections", nil, &conns); code != 200 {
+		t.Fatalf("edit 授权应可读连接：%d", code)
+	}
+	var val map[string]any
+	if code := h.call("POST", "/api/etl/definitions/validate", map[string]any{"kind": "pipeline", "doc": doc}, &val); code != 200 {
+		t.Fatalf("edit 授权应可校验：%d %v", code, val)
 	}
 	var pv map[string]any
 	if code := h.call("POST", "/api/etl/pipelines/preview", map[string]any{"doc": doc, "nodeId": "d", "limit": 2}, &pv); code != 200 {

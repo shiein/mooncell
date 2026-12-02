@@ -148,8 +148,8 @@ func TestMonitorWorkerPool(t *testing.T) {
 // TestMonitorWorkerPoolEmpty 验证空任务与边界收敛(concurrency>n 时按 n 起 worker)。
 func TestMonitorWorkerPoolEmpty(t *testing.T) {
 	monitorWorkerPool(0, 8, func(i int) { t.Error("空任务不应执行") })
-	called := 0
-	monitorWorkerPool(3, 100, func(i int) { called++ })
+	var called int64
+	monitorWorkerPool(3, 100, func(i int) { atomic.AddInt64(&called, 1) })
 	if called != 3 {
 		t.Errorf("n=3 应执行 3 次,实际 %d", called)
 	}

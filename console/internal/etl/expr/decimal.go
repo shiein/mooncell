@@ -3,6 +3,7 @@ package expr
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/expr-lang/expr"
 	"github.com/shopspring/decimal"
@@ -22,6 +23,9 @@ func toDecimal(v any) (decimal.Decimal, bool) {
 	case int64:
 		return decimal.NewFromInt(x), true
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return decimal.Decimal{}, false
+		}
 		return decimal.NewFromFloat(x), true
 	}
 	return decimal.Decimal{}, false
@@ -73,8 +77,16 @@ func decimalOptions() []expr.Option {
 		}, signatures(pairs, decType)...))
 	}
 	for name, f := range cmp {
-		f := f
+		name, f := name, f
 		opts = append(opts, expr.Function(name, func(a ...any) (any, error) {
+			if a[0] == nil || a[1] == nil {
+				switch name {
+				case "decEq":
+					return a[0] == nil && a[1] == nil, nil
+				case "decNe":
+					return a[0] != nil || a[1] != nil, nil
+				}
+			}
 			x, y, err := decArgs(a)
 			if err != nil {
 				return nil, err

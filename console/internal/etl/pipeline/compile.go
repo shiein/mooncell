@@ -51,7 +51,8 @@ type CompileOptions struct {
 	Env       core.Env
 	ExtraVars map[string]core.Kind // 作业传入的变量（参数之外）
 	// VarSamples 覆盖设计期样例值（如作业里已知的变量默认值）。
-	VarSamples map[string]any
+	VarSamples  map[string]any
+	PreviewNode string // Preview 指定时，允许未连出错误连线的目标节点填充 error 输出 schema
 }
 
 // sampleFor 返回某类型的设计期样例值（仅用于探测 SQL 字段，不会写入任何数据）。
@@ -262,6 +263,22 @@ func Compile(ctx context.Context, def *Definition, opts CompileOptions) *Plan {
 			sort.Slice(shared, func(i, j int) bool { return p.ByID[shared[i]].Node.Name < p.ByID[shared[j]].Node.Name })
 			errf(pn.Node.ID, "", "info_shared_upstream", "「%s」的「%s」输入与其他输入共用上游「%s」：参照流须读完才开始处理主流，共用上游会在数据量超过通道缓冲时互相等待而卡死；请为「%s」使用独立的输入步骤", pn.Node.Name, port.Label, p.ByID[shared[0]].Node.Name, port.Label)
 		}
+		// merge_rows 同时按键拉取 main 与 info 两路有序流：若两路之间没有 sort_rows 屏障而共享上游，
+		// 一侧超前写满缓冲时会阻塞上游向另一侧发送，同样造成死锁。
+		if pn.Node.Type == "merge_rows" && len(pn.InHops[core.PortMain]) > 0 && len(pn.InHops["info"]) > 0 {
+			mainUp := upstreamOf(p, pn.InHops[core.PortMain], "sort_rows")
+			infoUp := upstreamOf(p, pn.InHops["info"], "sort_rows")
+			var shared []string
+			for id := range mainUp {
+				if infoUp[id] {
+					shared = append(shared, id)
+				}
+			}
+			if len(shared) > 0 {
+				sort.Slice(shared, func(i, j int) bool { return p.ByID[shared[i]].Node.Name < p.ByID[shared[j]].Node.Name })
+				errf(pn.Node.ID, "", "merge_shared_upstream", "「%s」的两路输入共用未隔离的上游「%s」：按序归并会在数据量超过通道缓冲时互相等待而卡死；请为两路使用独立输入或在分流后各自经「排序记录」隔离", pn.Node.Name, p.ByID[shared[0]].Node.Name)
+			}
+		}
 	}
 
 	// R1-B3：多副本节点的下游若存在要求有序输入的步骤（unique_sorted、merge_rows 等），
@@ -360,7 +377,7 @@ func Compile(ctx context.Context, def *Definition, opts CompileOptions) *Plan {
 				pn.Blocked = true
 			}
 		}
-		if pn.Type.Meta().ErrorPort && len(pn.OutHops[core.PortError]) > 0 {
+		if pn.Type.Meta().ErrorPort && (len(pn.OutHops[core.PortError]) > 0 || (opts.PreviewNode != "" && opts.PreviewNode == pn.Node.ID)) {
 			es, err := ic.ErrorBase().Append(core.ErrorFields()...)
 			if err != nil {
 				errf(pn.Node.ID, "", "error_schema", "错误输出字段与现有字段冲突：%s", err.Error())

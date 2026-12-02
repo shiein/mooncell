@@ -26,18 +26,8 @@ func cleanRemotePath(p string) (string, error) {
 	return cleaned, nil
 }
 
-// validateFilename 上传文件名：单个组件，禁止 /、.、..、NUL。
+// validateFilename 上传文件名：单个组件，禁止 /、.、..、NUL 与控制字符。
 func validateFilename(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return apiErr(CodeValidation, "文件名不能为空", false)
-	}
-	if name == "." || name == ".." {
-		return apiErr(CodeValidation, "文件名非法", false)
-	}
-	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
-		return apiErr(CodeValidation, "文件名不能包含路径分隔符", false)
-	}
 	for _, r := range name {
 		if r < 32 || r == 127 {
 			return apiErr(CodeValidation, "文件名含控制字符", false)
@@ -45,6 +35,16 @@ func validateFilename(name string) error {
 		if unicode.IsSpace(r) && r != ' ' {
 			return apiErr(CodeValidation, "文件名含非法空白", false)
 		}
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return apiErr(CodeValidation, "文件名不能为空", false)
+	}
+	if trimmed == "." || trimmed == ".." {
+		return apiErr(CodeValidation, "文件名非法", false)
+	}
+	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {
+		return apiErr(CodeValidation, "文件名不能包含路径分隔符", false)
 	}
 	if len(name) > 255 {
 		return apiErr(CodeValidation, "文件名过长", false)

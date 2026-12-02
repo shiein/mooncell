@@ -51,6 +51,9 @@ func init() {
 			return core.RunnerFunc(func(ctx context.Context) error {
 				em := rc.Emitter(core.PortMain)
 				for i := int64(1); i <= c.Limit; i++ {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					row := make(core.Row, len(values), len(values)+1)
 					copy(row, values)
 					if c.SequenceField != "" {

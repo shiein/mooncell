@@ -35,10 +35,9 @@ type Session struct {
 	// lastActivityUnix 最后主动活动（输入/resize/SFTP/创建）；idle 回收依据。
 	lastActivityUnix atomic.Int64
 
-	client   *ssh.Client
-	sftp     *sftp.Client
-	sftpOnce sync.Once
-	sftpErr  error
+	client *ssh.Client
+	sftp   *sftp.Client
+	sftpMu sync.Mutex
 
 	// PTY 会话（终端 WebSocket 持有；关闭时一并释放）
 	sshSession *ssh.Session
@@ -334,18 +333,19 @@ func (m *SessionManager) get(sessionID, username, resourceID, loginSessionID str
 
 func (m *SessionManager) FindReusable(username, resourceID, loginSessionID string) *Session {
 	m.mu.Lock()
-	var found *Session
+	var candidates []*Session
 	for _, s := range m.sessions {
-		if s.Username == username && s.ResourceID == resourceID && s.LoginSessionID == loginSessionID {
-			found = s
-			break
+		if !s.closed.Load() && s.Username == username && s.ResourceID == resourceID && s.LoginSessionID == loginSessionID {
+			candidates = append(candidates, s)
 		}
 	}
 	m.mu.Unlock()
-	if found == nil {
-		return nil
+	for _, c := range candidates {
+		if valid := m.GetForLogin(c.ID, username, resourceID, loginSessionID); valid != nil {
+			return valid
+		}
 	}
-	return m.GetForLogin(found.ID, username, resourceID, loginSessionID)
+	return nil
 }
 
 // ReapTimedOut 关闭所有绝对过期或 idle 超时的会话，返回关闭数量。
@@ -433,41 +433,38 @@ func (s *Session) closeIfTerminal(terminal *ssh.Session) {
 	}
 }
 
-// SFTP 懒打开 SFTP 子系统（同一 session 复用）。
+// SFTP 懒打开 SFTP 子系统（同一 session 复用；若先前打开失败则后续请求可重试）。
 func (s *Session) SFTP() (*sftp.Client, error) {
 	if s.closed.Load() {
 		return nil, apiErr(CodeSessionClosed, "会话已结束", false)
 	}
-	s.sftpOnce.Do(func() {
-		s.mu.Lock()
-		client := s.client
-		s.mu.Unlock()
-		if client == nil {
-			s.sftpErr = apiErr(CodeSessionClosed, "会话已结束", false)
-			return
-		}
-		c, err := sftp.NewClient(client)
-		if err != nil {
-			s.sftpErr = apiErr(CodeSSHConnectionFailed, "打开 SFTP 失败", true)
-			return
-		}
-		s.mu.Lock()
-		closed := s.closed.Load()
-		if !closed {
-			s.sftp = c
-		}
-		s.mu.Unlock()
-		if closed {
-			_ = c.Close()
-		}
-	})
-	if s.sftpErr != nil {
-		return nil, s.sftpErr
+	s.sftpMu.Lock()
+	defer s.sftpMu.Unlock()
+	if s.closed.Load() {
+		return nil, apiErr(CodeSessionClosed, "会话已结束", false)
 	}
 	s.mu.Lock()
-	c := s.sftp
+	existing := s.sftp
+	client := s.client
 	s.mu.Unlock()
-	if c == nil {
+	if existing != nil {
+		return existing, nil
+	}
+	if client == nil {
+		return nil, apiErr(CodeSessionClosed, "会话已结束", false)
+	}
+	c, err := sftp.NewClient(client)
+	if err != nil {
+		return nil, apiErr(CodeSSHConnectionFailed, "打开 SFTP 失败", true)
+	}
+	s.mu.Lock()
+	closed := s.closed.Load()
+	if !closed {
+		s.sftp = c
+	}
+	s.mu.Unlock()
+	if closed {
+		_ = c.Close()
 		return nil, apiErr(CodeSessionClosed, "会话已结束", false)
 	}
 	return c, nil

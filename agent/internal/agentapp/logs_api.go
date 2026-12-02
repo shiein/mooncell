@@ -157,22 +157,18 @@ func (a *agent) logDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	fname := unitName(id) + "-logs-" + time.Now().Format("20060102_150405") + ".log.gz"
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", "attachment; filename="+fname)
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
-
 	var cmd *exec.Cmd
 	if q.Get("runner") == "nohup" {
 		// nohup:导出重定向日志文件末尾若干行(纯文件无时间范围检索,since/until 不适用)。
 		// 据 binPath 从启动规格推导真实日志路径,与 logStream 一致。
 		bp := strings.TrimSpace(q.Get("binPath"))
 		if !withinRoots(bp, a.cfg.Paths.DeployRoots) {
-			return // 头已写,无法回 4xx;直接结束(导出空)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "binPath 不在部署白名单内"})
+			return
 		}
 		path := nohupResolvedLogPath(bp)
 		if !withinRoots(path, a.cfg.Paths.LogRoots) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "日志路径不在 log_roots 白名单内"})
 			return
 		}
 		cmd = exec.CommandContext(r.Context(), "tail", "-n", "20000", path)
@@ -180,15 +176,35 @@ func (a *agent) logDownload(w http.ResponseWriter, r *http.Request) {
 		cmd = exec.CommandContext(r.Context(), "pm2", "logs", pm2NameReq(r, id), "--lines", "20000", "--nostream", "--raw")
 	} else {
 		args := []string{"-u", unitName(id), "-o", "short-iso", "--no-pager"}
-		// since/until 必须是纯数字 unix 秒,防注入。
+		// since/until 必须是纯数字非负 unix 秒,防注入。
+		hasRange := false
 		if s := q.Get("since"); isUnixSec(s) {
 			args = append(args, "--since", "@"+s)
+			hasRange = true
 		}
 		if u := q.Get("until"); isUnixSec(u) {
 			args = append(args, "--until", "@"+u)
+			hasRange = true
+		}
+		if !hasRange {
+			args = append(args, "-n", "100000")
 		}
 		cmd = exec.CommandContext(r.Context(), "journalctl", args...)
 	}
+
+	release, ok := a.acquireLogStream()
+	if !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "日志流/导出并发已达上限,请稍后重试"})
+		return
+	}
+	defer release()
+
+	fname := unitName(id) + "-logs-" + time.Now().Format("20060102_150405") + ".log.gz"
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", "attachment; filename="+fname)
+	gz := gzip.NewWriter(w)
+	defer gz.Close()
+
 	cmd.Stdout = gz
 	cmd.Run()
 }
@@ -197,8 +213,8 @@ func isUnixSec(s string) bool {
 	if s == "" {
 		return false
 	}
-	_, err := strconv.ParseInt(s, 10, 64)
-	return err == nil
+	v, err := strconv.ParseInt(s, 10, 64)
+	return err == nil && v >= 0
 }
 
 // logFileStream 处理 GET /api/apps/{id}/logs/file/stream?path=&tail= :

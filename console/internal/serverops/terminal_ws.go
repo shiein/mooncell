@@ -45,12 +45,13 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
-		// 仅放行 originOK 已校验的精确 Origin，禁止后缀匹配。
-		OriginPatterns: originPatterns(r),
+		// 同源已由 originOK 严格校验，跳过 coder/websocket 的 glob 模式（防 IPv6 方括号被误判为字符类）。
+		InsecureSkipVerify: true,
 	})
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(maxWSBinaryFrame + 1)
 	// WebSocket 已 hijack，不继续依赖 request context；用专用 context 统一中断读写。
 	ctx, cancelWS := context.WithCancel(context.Background())
 	defer cancelWS()
@@ -61,13 +62,19 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 
 	client := sess.Client()
 	if client == nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSessionClosed, "message": "会话已结束"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSessionClosed, "message": "会话已结束"})
 		return
 	}
 
 	sshSess, err := client.NewSession()
 	if err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "创建 SSH 会话失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "创建 SSH 会话失败"})
+		sess.mu.Lock()
+		hasPTY := sess.sshSession != nil
+		sess.mu.Unlock()
+		if !hasPTY {
+			sess.Close()
+		}
 		return
 	}
 	sess.mu.Lock()
@@ -123,27 +130,27 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		rows = 36
 	}
 	if err := sshSess.RequestPty("xterm-256color", rows, cols, modes); err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "申请 PTY 失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "申请 PTY 失败"})
 		return
 	}
 
 	stdout, err := sshSess.StdoutPipe()
 	if err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端输出失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端输出失败"})
 		return
 	}
 	stderr, err := sshSess.StderrPipe()
 	if err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端错误流失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端错误流失败"})
 		return
 	}
 	stdin, err := sshSess.StdinPipe()
 	if err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端输入失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "打开终端输入失败"})
 		return
 	}
 	if err := sshSess.Shell(); err != nil {
-		_ = writeWSJSON(r.Context(), conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "启动 Shell 失败"})
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "启动 Shell 失败"})
 		return
 	}
 
@@ -201,39 +208,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		close(outCh)
 	}()
 
-	// Mooncell 会话校验 + SSH keepalive
-	go func() {
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		missed := 0
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sess.ctx.Done():
-				return
-			case <-ptyDone:
-				return
-			case <-t.C:
-				if s.valid != nil && !s.valid(loginSessionID) {
-					_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeMooncellSessionExp, "message": "登录已过期"})
-					finish()
-					return
-				}
-				if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-					missed++
-					if missed >= defaultKeepaliveMissed {
-						finish()
-						return
-					}
-				} else {
-					missed = 0
-				}
-			}
-		}
-	}()
-
-	// 写协程：所有 WS 写串行；小包合并减少帧开销，但等待上限极短以免拖慢回显。
+	// 写串行保护：控制帧与终端二进制共用 writeMu。
 	var writeMu sync.Mutex
 	writeBin := func(data []byte) error {
 		writeMu.Lock()
@@ -247,6 +222,83 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		defer writeMu.Unlock()
 		return writeWSJSONLocked(ctx, conn, v)
 	}
+	writeTxtTimeout := func(v any, timeout time.Duration) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return writeWSJSONLocked(wctx, conn, v)
+	}
+
+	// Mooncell 登录态校验与 SSH keepalive 解耦：
+	// keepalive 阻塞/挂死时不得拖累 Mooncell 会话失效检测；每次 keepalive 设 15s 超时防无限阻塞。
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sess.ctx.Done():
+				return
+			case <-ptyDone:
+				return
+			case <-t.C:
+				if s.valid != nil && !s.valid(loginSessionID) {
+					_ = writeTxtTimeout(map[string]any{"type": "error", "code": CodeMooncellSessionExp, "message": "登录已过期"}, 2*time.Second)
+					finish()
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		missed := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sess.ctx.Done():
+				return
+			case <-ptyDone:
+				return
+			case <-t.C:
+				kaCh := make(chan error, 1)
+				go func() {
+					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+					kaCh <- err
+				}()
+				var err error
+				timer := time.NewTimer(15 * time.Second)
+				select {
+				case err = <-kaCh:
+					timer.Stop()
+				case <-timer.C:
+					err = context.DeadlineExceeded
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-sess.ctx.Done():
+					timer.Stop()
+					return
+				case <-ptyDone:
+					timer.Stop()
+					return
+				}
+				if err != nil {
+					missed++
+					if missed >= defaultKeepaliveMissed {
+						finish()
+						return
+					}
+				} else {
+					missed = 0
+				}
+			}
+		}
+	}()
 
 	// 键入路径上的 Mooncell 登录续期：SQL 节流已有，但仍走 DB；额外 30s 内存节流避免每键一次 Exec。
 	var lastMCTouch atomic.Int64
@@ -288,6 +340,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 					case more, ok2 := <-outCh:
 						if !ok2 {
 							if err := writeBin(buf); err != nil {
+								finish()
 								return
 							}
 							return
@@ -298,6 +351,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if err := writeBin(buf); err != nil {
+					finish()
 					return
 				}
 			}
@@ -339,7 +393,14 @@ readLoop:
 		switch ctrl.Type {
 		case "resize":
 			if ctrl.Cols > 0 && ctrl.Rows > 0 {
-				_ = sshSess.WindowChange(ctrl.Rows, ctrl.Cols)
+				cols, rows := ctrl.Cols, ctrl.Rows
+				if cols > 1000 {
+					cols = 1000
+				}
+				if rows > 500 {
+					rows = 500
+				}
+				_ = sshSess.WindowChange(rows, cols)
 				touchActivity(false)
 			}
 		case "ping":

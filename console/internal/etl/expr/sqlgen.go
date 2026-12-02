@@ -66,9 +66,12 @@ func ToSQL(src string, quote func(string) string, fields map[string]core.Kind, n
 		return SQLCond{}, toCompileError(err)
 	}
 	w := &sqlWriter{quote: quote, fields: fields, notNull: notNull, emit: emit}
-	sql, err := w.cond(tr.Node, false)
+	sql, guards, err := w.cond(tr.Node, false)
 	if err != nil {
 		return SQLCond{}, err
+	}
+	if len(guards) > 0 {
+		sql = w.guard(sql, guards)
 	}
 	return SQLCond{SQL: sql, Args: w.args, Residual: w.residual}, nil
 }
@@ -188,96 +191,124 @@ var orderingOp = map[string]bool{"<": true, "<=": true, ">": true, ">=": true}
 // cond 翻译布尔条件。safeOnly=true 时只允许 NULL 安全结构
 // （|| 任一臂与 not 的复合操作数内，次序比较/裸布尔字段在 NULL 时
 // 引擎报错拒行而 SQL 三值会把 NULL 并入另一侧结果，投递结果不再一致）。
-func (w *sqlWriter) cond(n ast.Node, safeOnly bool) (string, error) {
+func (w *sqlWriter) cond(n ast.Node, safeOnly bool) (string, []string, error) {
 	switch t := n.(type) {
 	case *ast.BinaryNode:
 		switch t.Operator {
 		case "&&", "and":
-			l, err := w.cond(t.Left, safeOnly)
+			l, lg, err := w.cond(t.Left, safeOnly)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			r, err := w.cond(t.Right, safeOnly)
+			r, rg, err := w.cond(t.Right, safeOnly)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return "(" + l + " AND " + r + ")", nil
+			sql := "(" + l + " AND " + r + ")"
+			var all []string
+			if len(lg) > 0 || len(rg) > 0 {
+				all = append(append([]string(nil), lg...), rg...)
+			}
+			return sql, all, nil
 		case "||", "or":
 			// || 的 NULL 敏感：任一侧次序比较为 NULL 时引擎报错而 SQL 可能得 true
-			l, err := w.cond(t.Left, true)
+			l, _, err := w.cond(t.Left, true)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			r, err := w.cond(t.Right, true)
+			r, _, err := w.cond(t.Right, true)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return "(" + l + " OR " + r + ")", nil
+			return "(" + l + " OR " + r + ")", nil, nil
 		case "in", "not in":
-			return w.inList(t, false)
+			s, err := w.inList(t, false)
+			return s, nil, err
 		case "==", "!=":
-			return w.equality(t, false)
+			s, err := w.equality(t, false)
+			return s, nil, err
 		default:
 			if !orderingOp[t.Operator] {
-				return w.fail("运算符 %q 不可下推", t.Operator)
+				s, err := w.fail("运算符 %q 不可下推", t.Operator)
+				return s, nil, err
 			}
 			if safeOnly {
-				return w.fail("次序比较不能在 || / not 内下推（NULL 时引擎报错而 SQL 会并入另一侧结果）")
+				s, err := w.fail("次序比较不能在 || / not 内下推（NULL 时引擎报错而 SQL 会并入另一侧结果）")
+				return s, nil, err
 			}
 			raw, names, err := w.leaf(t)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return w.guard(raw, names), nil
+			return raw, w.nullableNames(names), nil
 		}
 	case *ast.UnaryNode:
 		if t.Operator != "not" && t.Operator != "!" {
-			return w.fail("一元运算符 %q 不可下推", t.Operator)
+			s, err := w.fail("一元运算符 %q 不可下推", t.Operator)
+			return s, nil, err
 		}
 		return w.not(t, safeOnly)
 	case *ast.CallNode:
 		switch calleeName(t.Callee) {
 		case "isNull":
 			if len(t.Arguments) != 1 {
-				return w.fail("isNull() 需要 1 个参数")
+				s, err := w.fail("isNull() 需要 1 个参数")
+				return s, nil, err
 			}
 			x, _, err := w.ref(t.Arguments[0])
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			return "(" + x + " IS NULL)", nil
+			return "(" + x + " IS NULL)", nil, nil
 		case "field":
 			return w.boolField(t, safeOnly)
 		case "var":
-			return w.fail("var() 是运行时变量，不能下推")
+			s, err := w.fail("var() 是运行时变量，不能下推")
+			return s, nil, err
 		default:
-			return w.fail("函数不可下推")
+			s, err := w.fail("函数不可下推")
+			return s, nil, err
 		}
 	case *ast.IdentifierNode:
 		return w.boolField(t, safeOnly)
 	case *ast.BoolNode:
 		if t.Value {
-			return "(TRUE)", nil
+			return "(TRUE)", nil, nil
 		}
-		return "(FALSE)", nil
+		return "(FALSE)", nil, nil
 	default:
-		return w.fail("结构 %T 不可下推", n)
+		s, err := w.fail("结构 %T 不可下推", n)
+		return s, nil, err
 	}
 }
 
 // boolField 是裸字段作条件：须布尔 kind，且属 NULL 敏感叶。
-func (w *sqlWriter) boolField(n ast.Node, safeOnly bool) (string, error) {
+func (w *sqlWriter) boolField(n ast.Node, safeOnly bool) (string, []string, error) {
 	if safeOnly {
 		if _, err := w.boolFieldRaw(n); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return w.fail("裸布尔字段不能在 || / not 内下推（NULL 时引擎报错而 SQL 并入另一侧）")
+		s, err := w.fail("裸布尔字段不能在 || / not 内下推（NULL 时引擎报错而 SQL 并入另一侧）")
+		return s, nil, err
 	}
 	raw, names, err := w.leaf(n)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return w.guard(raw, names), nil
+	return raw, w.nullableNames(names), nil
+}
+
+func (w *sqlWriter) nullableNames(names []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] || w.notNull[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out
 }
 
 // boolFieldRaw 翻译裸布尔字段（不加 NULL 守卫），并把字段名记入 collect。
@@ -355,21 +386,23 @@ func (w *sqlWriter) unsafeLeaf(n ast.Node) bool {
 }
 
 // not 翻译 not/!。
-func (w *sqlWriter) not(t *ast.UnaryNode, safeOnly bool) (string, error) {
+func (w *sqlWriter) not(t *ast.UnaryNode, safeOnly bool) (string, []string, error) {
 	inner := t.Node
 	// 单个 NULL 敏感叶：NOT 作用在未守卫的叶上，再整体补可空字段的 IS NULL 超集分支
 	// （先守卫再取反会变成子集）。在 || / not 内则会把 NULL 并入另一侧 → 只允许非 NULL 敏感位置。
 	if w.unsafeLeaf(inner) {
 		if safeOnly {
-			return w.fail("not 不能包裹次序比较或裸布尔字段（NULL 时引擎报错而 SQL 并入另一侧）")
+			s, err := w.fail("not 不能包裹次序比较或裸布尔字段（NULL 时引擎报错而 SQL 并入另一侧）")
+			return s, nil, err
 		}
 		raw, names, err := w.leaf(inner)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return w.guard("(NOT "+raw+")", names), nil
+		return "(NOT " + raw + ")", w.nullableNames(names), nil
 	}
-	return w.neg(inner)
+	s, err := w.neg(inner)
+	return s, nil, err
 }
 
 // neg 对 NULL 安全子树按德摩根律取反；遇到 NULL 敏感结构即拒绝。
@@ -408,7 +441,8 @@ func (w *sqlWriter) neg(n ast.Node) (string, error) {
 		if t.Operator != "not" && t.Operator != "!" {
 			return w.fail("not 内不支持一元运算符 %q", t.Operator)
 		}
-		return w.cond(t.Node, true) // not not X ≡ X，X 须 NULL 安全
+		s, _, err := w.cond(t.Node, true) // not not X ≡ X，X 须 NULL 安全
+		return s, err
 	case *ast.CallNode:
 		if calleeName(t.Callee) == "isNull" && len(t.Arguments) == 1 {
 			x, _, err := w.ref(t.Arguments[0])

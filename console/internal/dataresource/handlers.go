@@ -54,9 +54,14 @@ func writeOK(w http.ResponseWriter, v any) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		b = []byte(`{"error":"内部序列化错误","code":"INTERNAL_ERROR","txState":"none"}`)
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(b)
 }
 
 // newID 生成资源/SQL 的唯一 ID。
@@ -138,6 +143,7 @@ func (s *Service) CreateResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "仅管理员可创建数据资源")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var input DataResourceInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "请求格式错误")
@@ -208,6 +214,13 @@ func (s *Service) UpdateResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	// 与导入/手工事务及并发管理操作互斥：先占 exclusive 再读当前状态，消除 TOCTOU。
+	if !s.pools.TryBeginExclusive(id) {
+		writeErr(w, http.StatusConflict, "RESOURCE_BUSY", "资源正在执行 SQL、导入或存在活动事务，请稍后再更新")
+		return
+	}
+	defer s.pools.EndExclusive(id)
+
 	prev, found, err := GetDataResource(s.db, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "读取资源失败")
@@ -217,13 +230,8 @@ func (s *Service) UpdateResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
 		return
 	}
-	// 与导入/手工事务互斥：同一锁下占用 exclusive，避免 TOCTOU
-	if !s.pools.TryBeginExclusive(id) {
-		writeErr(w, http.StatusConflict, "RESOURCE_BUSY", "资源正在执行 SQL、导入或存在活动事务，请稍后再更新")
-		return
-	}
-	defer s.pools.EndExclusive(id)
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var input DataResourceInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "请求格式错误")
@@ -269,6 +277,13 @@ func (s *Service) DeleteResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	// 与导入/手工事务及并发管理操作互斥：先占 exclusive 再读当前状态，消除 TOCTOU。
+	if !s.pools.TryBeginExclusive(id) {
+		writeErr(w, http.StatusConflict, "RESOURCE_BUSY", "资源正在执行 SQL、导入或存在活动事务，请稍后再删除")
+		return
+	}
+	defer s.pools.EndExclusive(id)
+
 	res, found, err := GetDataResource(s.db, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", "读取资源失败")
@@ -278,13 +293,8 @@ func (s *Service) DeleteResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
 		return
 	}
-	// 与导入/手工事务互斥
-	if !s.pools.TryBeginExclusive(id) {
-		writeErr(w, http.StatusConflict, "RESOURCE_BUSY", "资源正在执行 SQL、导入或存在活动事务，请稍后再删除")
-		return
-	}
-	defer s.pools.EndExclusive(id)
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Name string `json:"name"`
 	}
@@ -319,6 +329,7 @@ func (s *Service) TestConnectionHandler(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusForbidden, "FORBIDDEN", "仅管理员可测试连接")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var input DataResourceInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "请求格式错误")
@@ -337,7 +348,7 @@ func (s *Service) TestConnectionHandler(w http.ResponseWriter, r *http.Request) 
 		DatabaseName: input.DatabaseName, DefaultSchema: input.DefaultSchema,
 		Username: input.Username, SSLMode: input.SSLMode,
 	}
-	result := TestConnection(res, input.Password)
+	result := TestConnectionContext(r.Context(), res, input.Password)
 	writeOK(w, testResultResponse(result))
 }
 
@@ -365,6 +376,7 @@ func (s *Service) TestResourceDraftHandler(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var input DataResourceInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "请求格式错误")
@@ -383,7 +395,7 @@ func (s *Service) TestResourceDraftHandler(w http.ResponseWriter, r *http.Reques
 		DatabaseName: input.DatabaseName, DefaultSchema: input.DefaultSchema,
 		Username: input.Username, SSLMode: input.SSLMode,
 	}
-	result := TestConnection(res, input.Password)
+	result := TestConnectionContext(r.Context(), res, input.Password)
 	writeOK(w, testResultResponse(result))
 }
 
@@ -410,6 +422,7 @@ func (s *Service) TestExistingConnection(w http.ResponseWriter, r *http.Request)
 	}
 	// 快照配置版本：测试可能长达 10s，写回时用 CAS 防止旧结果覆盖新配置
 	configVersion := res.UpdatedAt
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -417,7 +430,7 @@ func (s *Service) TestExistingConnection(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "PASSWORD_REQUIRED", "测试连接时密码不能为空")
 		return
 	}
-	result := TestConnection(res, body.Password)
+	result := TestConnectionContext(r.Context(), res, body.Password)
 	status := result.PersistStatus()
 	revoked, err := UpdateTestStatusAndRevokeRead(s.db, id, status, configVersion)
 	if err != nil {

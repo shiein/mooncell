@@ -1,12 +1,16 @@
 package consoleapp
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"os/signal"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"mooncell/console/internal/dataresource"
@@ -331,10 +335,29 @@ func Run(distFS fs.FS, version string, args []string) {
 	mux.Handle("/", http.FileServer(http.FS(sub)))
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Addr, cfg.Server.Port)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           buildHTTPHandler(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-sigCtx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			log.Printf("[server] 优雅退出超时/失败: %v", err)
+		}
+	}()
 	log.Printf("Mooncell Console 运行于 http://%s", addr)
-	if err := http.ListenAndServe(addr, securityHeaders(mux)); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[server] %v", err)
 	}
+}
+
+func buildHTTPHandler(mux http.Handler) http.Handler {
+	return securityHeaders(http.NewCrossOriginProtection().Handler(mux))
 }
 
 // securityHeaders 给所有响应注入基础安全头(纵深防御,内网/对外皆生效)。

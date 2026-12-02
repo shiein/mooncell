@@ -2,10 +2,12 @@
 package serverops
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -54,7 +56,25 @@ func (s *Service) ListFiles(w http.ResponseWriter, r *http.Request) {
 		absPath = wd
 	}
 
-	entries, err := sc.ReadDir(absPath)
+	type readDirRes struct {
+		entries []os.FileInfo
+		err     error
+	}
+	rdCh := make(chan readDirRes, 1)
+	go func() {
+		entries, err := sc.ReadDir(absPath)
+		rdCh <- readDirRes{entries: entries, err: err}
+	}()
+	lctx, lcancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer lcancel()
+	var entries []os.FileInfo
+	select {
+	case res := <-rdCh:
+		entries, err = res.entries, res.err
+	case <-lctx.Done():
+		writeErr(w, http.StatusGatewayTimeout, CodeSSHConnectTimeout, "读取远端目录超时或已取消", true)
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, CodeValidation, "无法读取目录", true)
 		return
@@ -71,7 +91,7 @@ func (s *Service) ListFiles(w http.ResponseWriter, r *http.Request) {
 		typ := "file"
 		if e.IsDir() {
 			typ = "directory"
-		} else if e.Mode()&0o170000 == 0o120000 { // symlink
+		} else if e.Mode()&os.ModeSymlink != 0 { // symlink（pkg/sftp 将 POSIX 模式映射到 os.ModeSymlink）
 			typ = "symlink"
 		} else if !e.Mode().IsRegular() {
 			typ = "other"
@@ -146,6 +166,25 @@ func (s *Service) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 先 Stat 拒绝 FIFO/设备等特殊文件（防止 sc.Open 阻塞单线程 sftp-server）。
+	preSt, err := sc.Stat(cleaned)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, CodeNotFound, "文件不存在或无法访问", false)
+		return
+	}
+	if preSt.IsDir() {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "不能下载目录", false)
+		return
+	}
+	if !preSt.Mode().IsRegular() {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "仅支持下载普通文件", false)
+		return
+	}
+	if preSt.Size() > s.cfg.maxDownloadBytes() {
+		writeErr(w, http.StatusRequestEntityTooLarge, CodeTransferTooLarge, "文件超过下载上限", false)
+		return
+	}
+
 	f, err := sc.Open(cleaned)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, CodeNotFound, "文件不存在或无法打开", false)
@@ -160,6 +199,10 @@ func (s *Service) DownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if st.IsDir() {
 		writeErr(w, http.StatusBadRequest, CodeValidation, "不能下载目录", false)
+		return
+	}
+	if !st.Mode().IsRegular() {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "仅支持下载普通文件", false)
 		return
 	}
 	size := st.Size()
@@ -232,6 +275,9 @@ func (s *Service) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if copyErr == nil && copied < length {
+		copyErr = io.ErrUnexpectedEOF
+	}
 	resName := resourceID
 	if res, found, _ := getResource(s.db, resourceID); found {
 		resName = res.Name

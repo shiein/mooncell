@@ -201,7 +201,8 @@ func TestToSQLNullableResidual(t *testing.T) {
 		{`not (b > 1)`, `(NOT ("b" > ?))`, false},
 		{`flag`, `(("flag") OR ("flag" IS NULL))`, true},
 		{`not flag`, `((NOT ("flag")) OR ("flag" IS NULL))`, true},
-		{`a > 1 && b == 2`, `((("a" > ?) OR ("a" IS NULL)) AND ("b" = ?))`, true},
+		{`a > 1 && b == 2`, `((("a" > ?) AND ("b" = ?)) OR ("a" IS NULL))`, true},
+		{`b == 2 && a > 1`, `((("b" = ?) AND ("a" > ?)) OR ("a" IS NULL))`, true},
 		{`d >= d`, `(("d" >= "d") OR ("d" IS NULL))`, true},
 		// NULL 安全结构：可空也无需复核
 		{`a == 1`, `("a" = ?)`, false},

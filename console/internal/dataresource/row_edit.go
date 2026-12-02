@@ -3,6 +3,7 @@ package dataresource
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -82,6 +83,11 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 		pkSet[pk] = true
 		pkSet[strings.ToLower(pk)] = true
 	}
+	colTypeMap := map[string]string{}
+	for _, c := range structure.Columns {
+		colTypeMap[c.Name] = c.DataType
+	}
+	isPG := dbTypeOfAdapter(adapter) == DriverPostgreSQL
 
 	qual := qualifyTable(adapter, schema, table)
 	start := time.Now()
@@ -129,7 +135,7 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 				return nil, fmt.Errorf("第 %d 条更新重复指定列: %s", i+1, real)
 			}
 			setCols[real] = true
-			nv, err := normalizeEditValue(val)
+			nv, err := normalizeEditValueForCol(val, colTypeMap[real])
 			if err != nil {
 				return nil, fmt.Errorf("第 %d 条更新列 %s: %w", i+1, col, err)
 			}
@@ -139,23 +145,27 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 			if !ok {
 				return nil, fmt.Errorf("第 %d 条更新缺少列 %s 的原值，请重新查询后再编辑", i+1, real)
 			}
-			onv, err := normalizeEditValue(ov)
+			onv, err := normalizeEditValueForCol(ov, colTypeMap[real])
 			if err != nil {
 				return nil, fmt.Errorf("第 %d 条更新列 %s 原值: %w", i+1, col, err)
 			}
 			oldConds = append(oldConds, oldCond{col: real, val: onv})
 		}
-		whereSQL, whereArgs, err := buildPKWhere(adapter, serverPKs, up.Keys, &ph)
+		whereSQL, whereArgs, err := buildPKWhere(adapter, serverPKs, colTypeMap, up.Keys, &ph)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 条更新: %w", i+1, err)
 		}
 		// 乐观条件接在主键 WHERE 之后，占位符序号连续
 		for _, oc := range oldConds {
+			lhs := adapter.QuoteIdentifier(oc.col)
+			if isPG && pgNeedsTextEquality(colTypeMap[oc.col]) {
+				lhs += "::text"
+			}
 			if oc.val == nil {
 				whereSQL += " AND " + adapter.QuoteIdentifier(oc.col) + " IS NULL"
 			} else {
 				ph++
-				whereSQL += " AND " + adapter.QuoteIdentifier(oc.col) + " = " + adapter.Placeholder(ph)
+				whereSQL += " AND " + lhs + " = " + adapter.Placeholder(ph)
 				whereArgs = append(whereArgs, oc.val)
 			}
 		}
@@ -180,12 +190,12 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 		// 校验主键值类型
 		for _, pk := range serverPKs {
 			if v, ok := lookupKey(del.Keys, pk); ok {
-				if _, err := normalizeEditValue(v); err != nil {
+				if _, err := normalizeEditValueForCol(v, colTypeMap[pk]); err != nil {
 					return nil, fmt.Errorf("第 %d 条删除: %w", i+1, err)
 				}
 			}
 		}
-		whereSQL, whereArgs, err := buildPKWhere(adapter, serverPKs, del.Keys, &ph)
+		whereSQL, whereArgs, err := buildPKWhere(adapter, serverPKs, colTypeMap, del.Keys, &ph)
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 条删除: %w", i+1, err)
 		}
@@ -199,7 +209,7 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 			if !ok {
 				return nil, fmt.Errorf("第 %d 条删除缺少列 %s 的原值，请重新查询后再删除", i+1, col)
 			}
-			nv, err := normalizeEditValue(val)
+			nv, err := normalizeEditValueForCol(val, column.DataType)
 			if err != nil {
 				return nil, fmt.Errorf("第 %d 条删除列 %s: %w", i+1, col, err)
 			}
@@ -207,7 +217,11 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 				whereSQL += " AND " + adapter.QuoteIdentifier(col) + " IS NULL"
 			} else {
 				ph++
-				whereSQL += " AND " + adapter.QuoteIdentifier(col) + " = " + adapter.Placeholder(ph)
+				lhs := adapter.QuoteIdentifier(col)
+				if isPG && pgNeedsTextEquality(column.DataType) {
+					lhs += "::text"
+				}
+				whereSQL += " AND " + lhs + " = " + adapter.Placeholder(ph)
 				whereArgs = append(whereArgs, nv)
 			}
 		}
@@ -250,7 +264,7 @@ func qualifyTable(adapter DataSourceAdapter, schema, table string) string {
 	return adapter.QuoteIdentifier(schema) + "." + qt
 }
 
-func buildPKWhere(adapter DataSourceAdapter, primaryKeys []string, keys map[string]any, ph *int) (string, []any, error) {
+func buildPKWhere(adapter DataSourceAdapter, primaryKeys []string, colTypes map[string]string, keys map[string]any, ph *int) (string, []any, error) {
 	parts := make([]string, 0, len(primaryKeys))
 	args := make([]any, 0, len(primaryKeys))
 	for _, pk := range primaryKeys {
@@ -258,7 +272,7 @@ func buildPKWhere(adapter DataSourceAdapter, primaryKeys []string, keys map[stri
 		if !ok {
 			return "", nil, fmt.Errorf("缺少主键值: %s", pk)
 		}
-		nv, err := normalizeEditValue(val)
+		nv, err := normalizeEditValueForCol(val, colTypes[pk])
 		if err != nil {
 			return "", nil, err
 		}
@@ -313,15 +327,55 @@ func resolveColumnName(structure ObjectStructure, name string) (string, error) {
 }
 
 func normalizeEditValue(v any) (any, error) {
+	return normalizeEditValueForCol(v, "")
+}
+
+func normalizeEditValueForCol(v any, dataType string) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
 	// 拒绝对象/数组（含 binary 占位），避免被静默写成 NULL
-	switch v.(type) {
+	switch val := v.(type) {
 	case map[string]any, []any:
 		return nil, fmt.Errorf("不支持的单元格值类型（对象/数组/二进制不可写回）")
+	case json.Number:
+		if i64, err := val.Int64(); err == nil {
+			return i64, nil
+		}
+		// 大整数或高精小数保留精确十进制字符串交由驱动/服务端解析，避免 float64 丢精度。
+		return val.String(), nil
+	case string:
+		if isTemporalColumnType(dataType) {
+			if t, ok := parseEditTemporal(val); ok {
+				return t, nil
+			}
+		}
+		return val, nil
 	}
 	return v, nil
+}
+
+func isTemporalColumnType(dataType string) bool {
+	u := strings.ToUpper(strings.TrimSpace(dataType))
+	if idx := strings.IndexByte(u, '('); idx >= 0 {
+		u = strings.TrimSpace(u[:idx])
+	}
+	return strings.Contains(u, "DATE") || strings.Contains(u, "TIME")
+}
+
+func parseEditTemporal(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func pgNeedsTextEquality(dataType string) bool {
+	u := strings.ToLower(strings.TrimSpace(dataType))
+	return u == "json" || u == "xml" || u == "point" || u == "line" || u == "lseg" || u == "box" || u == "path" || u == "polygon" || u == "circle"
 }
 
 func sameStringSet(a, b []string) bool {

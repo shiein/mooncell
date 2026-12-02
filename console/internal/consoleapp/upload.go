@@ -42,7 +42,11 @@ func newUploadID() string {
 
 func (a *api) uploadDirPath() string {
 	d := filepath.Join(os.TempDir(), "mc-uploads")
-	os.MkdirAll(d, 0700)
+	if fi, err := os.Lstat(d); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		os.Remove(d)
+	}
+	os.MkdirAll(d, 0o700)
+	os.Chmod(d, 0o700)
 	return d
 }
 
@@ -50,6 +54,10 @@ func (a *api) uploadDirPath() string {
 // appId 绑定目标应用:非 admin 必须已授权该应用,防止零授权用户撑满临时盘。
 func (a *api) uploadStart(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	if a.isDraining() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停新上传,请稍后重试"})
+		return
+	}
 	user, role, ok := a.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录"})
@@ -79,7 +87,7 @@ func (a *api) uploadStart(w http.ResponseWriter, r *http.Request) {
 	}
 	id := newUploadID()
 	path := filepath.Join(a.uploadDirPath(), id)
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "创建上传临时文件失败"})
 		return
@@ -141,10 +149,11 @@ func (a *api) uploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	// 传输层硬上限:本块写入后不得超过声明大小与全局上限。
 	remaining := sess.Size - sess.Received
-	if remaining < 0 {
-		remaining = 0
+	if remaining <= 0 {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "上传超过声明大小/上限"})
+		return
 	}
-	body := http.MaxBytesReader(w, r.Body, remaining+1) // +1 探测超限
+	body := http.MaxBytesReader(w, r.Body, remaining)
 	f, err := os.OpenFile(sess.Path, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "打开上传文件失败"})
@@ -162,6 +171,12 @@ func (a *api) uploadChunk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入分块失败"})
+		return
+	}
+	if n > remaining {
+		f.Truncate(off)
+		f.Close()
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "上传超过声明大小/上限"})
 		return
 	}
 	f.Close()

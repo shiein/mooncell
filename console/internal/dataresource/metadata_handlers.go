@@ -157,6 +157,10 @@ func (s *Service) MetadataDDL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if !adapter.Capabilities().DDLSupported {
+		writeErr(w, http.StatusBadRequest, "DDL_UNSUPPORTED", "当前数据库类型不支持完整 DDL 导出")
+		return
+	}
 	nodeID := r.URL.Query().Get("nodeId")
 	if nodeID == "" {
 		writeErr(w, http.StatusBadRequest, "BAD_NODE_ID", "缺少 nodeId")
@@ -222,6 +226,7 @@ var ErrRequestBodyTooLarge = errors.New("REQUEST_BODY_TOO_LARGE")
 func jsonDecodeBody(w http.ResponseWriter, r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, jsonBodyMaxBytes)
 	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

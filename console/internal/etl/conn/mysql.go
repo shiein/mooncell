@@ -52,6 +52,12 @@ func (d mysqlDialect) Qualified(t TableRef) string {
 }
 
 func (mysqlDialect) DSN(c Config, password string) (string, error) {
+	if strings.Contains(c.Username, ":") {
+		return "", fmt.Errorf("MySQL 用户名不能包含冒号")
+	}
+	if strings.ContainsAny(c.Host, "@()\r\n\x00") {
+		return "", fmt.Errorf("MySQL 主机名包含非法字符")
+	}
 	cfg := mysql.NewConfig()
 	cfg.User = c.Username
 	cfg.Passwd = password
@@ -186,7 +192,7 @@ func (mysqlDialect) Indexes(ctx context.Context, q Querier, t TableRef) ([]Index
 func (d mysqlDialect) TruncateSQL(t TableRef) string { return "TRUNCATE TABLE " + d.Qualified(t) }
 
 func (mysqlDialect) ProbeSQL(query string) string {
-	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + ") mc_probe WHERE 1=0"
+	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + "\n) mc_probe WHERE 1=0"
 }
 
 // UpsertSQL 生成 ON DUPLICATE KEY UPDATE upsert。

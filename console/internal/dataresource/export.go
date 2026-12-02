@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"strconv"
@@ -89,10 +90,14 @@ func normalizeCSVWriteError(err error) error {
 
 // prepareExportSQL 校验导出 SQL：单语句且必须为只读查询。
 func prepareExportSQL(sqlText string) error {
-	if err := ValidateSingleStatement(sqlText); err != nil {
+	return prepareExportSQLFor("", sqlText)
+}
+
+func prepareExportSQLFor(dbType, sqlText string) error {
+	if err := ValidateSingleStatementFor(dbType, sqlText); err != nil {
 		return err
 	}
-	if !ClassifySQL(sqlText).IsReadOnly() {
+	if !ClassifySQLFor(dbType, sqlText).IsReadOnly() {
 		return fmt.Errorf("仅支持导出 SELECT 查询结果")
 	}
 	return nil
@@ -101,7 +106,7 @@ func prepareExportSQL(sqlText string) error {
 // ExportCSV 先写入临时文件，确认未超限后再发送响应。
 // 超限时返回 ErrExportLimit 且不写 HTTP 体，避免 200 + 截断文件被当成成功下载。
 func ExportCSV(ctx context.Context, adapter DataSourceAdapter, sqlText string, w http.ResponseWriter) error {
-	if err := prepareExportSQL(sqlText); err != nil {
+	if err := prepareExportSQLFor(dbTypeOfAdapter(adapter), sqlText); err != nil {
 		return err
 	}
 	select {
@@ -147,7 +152,11 @@ func ExportCSV(ctx context.Context, adapter DataSourceAdapter, sqlText string, w
 		return normalizeCSVWriteError(err)
 	}
 	cw := csv.NewWriter(limited)
-	if err := cw.Write(cols); err != nil {
+	safeCols := make([]string, len(cols))
+	for i, c := range cols {
+		safeCols[i] = csvFormulaSafe(c)
+	}
+	if err := cw.Write(safeCols); err != nil {
 		return normalizeCSVWriteError(err)
 	}
 
@@ -227,6 +236,20 @@ func valueToCSV(v any, dbTypeName string) string {
 			return "true"
 		}
 		return "false"
+	case float32:
+		return strconv.FormatFloat(float64(val), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(val, 'g', -1, 64)
+	case *big.Int:
+		if val == nil {
+			return ""
+		}
+		return val.String()
+	case *big.Float:
+		if val == nil {
+			return ""
+		}
+		return val.Text('g', -1)
 	case []byte:
 		// 文本列（含 MySQL TEXT 以 []byte 返回）按字符串导出
 		if isTextualDBType(dbTypeName) || (!isBinaryDBType(dbTypeName) && isLikelyUTF8Text(val)) {

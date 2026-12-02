@@ -364,7 +364,7 @@ func (a *api) fetchReleaseRecord(cl *agentClient, op, appID, releaseID string) (
 	if cl == nil || releaseID == "" {
 		return "", "", false
 	}
-	status, body, err := cl.get("/api/apps/" + appID + "/release?op=" + op + "&releaseId=" + url.QueryEscape(releaseID))
+	status, body, err := cl.get("/api/apps/" + url.PathEscape(appID) + "/release?op=" + op + "&releaseId=" + url.QueryEscape(releaseID))
 	if err != nil || status != http.StatusOK {
 		return "", "", false
 	}
@@ -466,7 +466,7 @@ func (a *api) agentListBackups(w http.ResponseWriter, r *http.Request) {
 	if a.unknownAgent(w, cl) {
 		return
 	}
-	path := "/api/apps/" + id + "/backups"
+	path := "/api/apps/" + url.PathEscape(id) + "/backups"
 	if raw, ok := a.store.getEntity("app", id); ok {
 		var app appConfig
 		json.Unmarshal(raw, &app)
@@ -475,7 +475,7 @@ func (a *api) agentListBackups(w http.ResponseWriter, r *http.Request) {
 			if f := strings.Fields(app.Path); len(f) > 0 {
 				binPath = f[0]
 			}
-			path = "/api/apps/" + id + "/releases?binPath=" + url.QueryEscape(binPath)
+			path = "/api/apps/" + url.PathEscape(id) + "/releases?binPath=" + url.QueryEscape(binPath)
 		}
 	}
 	status, body, err := cl.get(path)
@@ -501,7 +501,7 @@ func (a *api) agentLogStream(w http.ResponseWriter, r *http.Request) {
 	}
 	q := url.Values{"tail": {tail}}
 	a.addRunnerQuery(q, id, runner)
-	resp, err := cl.getStream(r.Context(), "/api/apps/"+id+"/logs/stream?"+q.Encode())
+	resp, err := cl.getStream(r.Context(), "/api/apps/"+url.PathEscape(id)+"/logs/stream?"+q.Encode())
 	a.streamAgentResp(w, resp, err)
 }
 
@@ -531,7 +531,7 @@ func (a *api) agentLogDownload(w http.ResponseWriter, r *http.Request) {
 		q.Set("runner", "nohup")
 		q.Set("binPath", a.appBinPathOf(id))
 	}
-	resp, err := cl.getStream(r.Context(), "/api/apps/"+id+"/logs/download?"+q.Encode())
+	resp, err := cl.getStream(r.Context(), "/api/apps/"+url.PathEscape(id)+"/logs/download?"+q.Encode())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Agent 不可达", "detail": err.Error()})
 		return
@@ -567,7 +567,7 @@ func (a *api) agentLogFileStream(w http.ResponseWriter, r *http.Request) {
 	if a.unknownAgent(w, cl) {
 		return
 	}
-	path := "/api/apps/" + id + "/logs/file/stream?path=" + url.QueryEscape(reqPath)
+	path := "/api/apps/" + url.PathEscape(id) + "/logs/file/stream?path=" + url.QueryEscape(reqPath)
 	if t := r.URL.Query().Get("tail"); t != "" {
 		path += "&tail=" + url.QueryEscape(t)
 	}
@@ -605,7 +605,7 @@ func (a *api) agentAppStatus(w http.ResponseWriter, r *http.Request) {
 // appStatusPath 构造向 Agent 查应用运行态的路径(按 runner 透传 pm2Name/binPath 以定位无状态 Agent 的进程)。
 // 供 status 代理端点与健康巡检共用。
 func (a *api) appStatusPath(id, runner string) string {
-	path := "/api/apps/" + id + "/status"
+	path := "/api/apps/" + url.PathEscape(id) + "/status"
 	switch runner {
 	case "pm2":
 		path += "?runner=pm2"
@@ -639,7 +639,7 @@ func (a *api) agentLifecycle(w http.ResponseWriter, r *http.Request) {
 	if a.unknownAgent(w, cl) {
 		return
 	}
-	path := "/api/apps/" + id + "/lifecycle?action=" + action
+	path := "/api/apps/" + url.PathEscape(id) + "/lifecycle?action=" + action
 	if runner == "pm2" {
 		path += "&runner=pm2"
 		if n := a.appPm2Name(id); n != "" {
@@ -721,10 +721,11 @@ func (a *api) addRunnerQuery(q url.Values, id, runner string) {
 func (a *api) undeployPath(id, runner string) string {
 	q := url.Values{}
 	a.addRunnerQuery(q, id, runner)
+	base := "/api/apps/" + url.PathEscape(id)
 	if e := q.Encode(); e != "" {
-		return "/api/apps/" + id + "?" + e
+		return base + "?" + e
 	}
-	return "/api/apps/" + id
+	return base
 }
 
 func (a *api) agentUndeploy(w http.ResponseWriter, r *http.Request) {
@@ -750,11 +751,18 @@ func (a *api) agentUndeploy(w http.ResponseWriter, r *http.Request) {
 // 成功后才删 Console 元数据并审计。前端不能走通用 /api/data 删除(那里禁止删 app,只会"前端假删、刷新复现")。
 func (a *api) appDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !validAppID(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "应用 id 非法"})
+		return
+	}
 	if !a.tryBeginOp(id) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停新操作,请稍后重试"})
 		return
 	}
 	defer a.unmarkBusy(id)
+	a.appConfigMu.Lock()
+	defer a.appConfigMu.Unlock()
+	defer a.lockAppEntity(id)()
 	cl, runner, ok := a.requireAppRouting(w, id)
 	if !ok {
 		return

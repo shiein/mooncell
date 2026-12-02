@@ -211,6 +211,11 @@ func (s *Service) ImportPreviewHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, "FILE_TOO_LARGE", "文件过大或格式错误")
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -417,6 +422,9 @@ func (s *Service) parseXLSXPreview(session *ImportSession) (*ImportPreviewResult
 		row, err := iter.Columns()
 		if err != nil {
 			return nil, fmt.Errorf("读取 XLSX 行失败: %w", err)
+		}
+		if len(row) > importMaxFieldsPerRow {
+			return nil, fmt.Errorf("单行字段数超过上限 %d", importMaxFieldsPerRow)
 		}
 		// Columns 返回底层缓冲复用风险：拷贝一份
 		preview = append(preview, append([]string(nil), row...))
@@ -752,7 +760,7 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 	// 整单独立事务；任一行失败则全部回滚（不支持部分成功）
 	tx, err := adapter.Begin(ctx, false)
 	if err != nil {
-		result.Error = fmt.Sprintf("开启事务失败: %v", err)
+		result.Error = fmt.Sprintf("开启事务失败: %s", sanitizeErrMsg(err.Error()))
 		return result, nil
 	}
 	committed := false
@@ -800,7 +808,12 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 			result.ErrorRow = re.row
 			return result, nil
 		}
-		result.Error = err.Error()
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			result.Error = "读取导入文件失败"
+			return result, nil
+		}
+		result.Error = sanitizeErrMsg(err.Error())
 		return result, nil
 	}
 
@@ -816,7 +829,7 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 		err = commit()
 	}
 	if err != nil {
-		result.Error = fmt.Sprintf("提交失败: %v", err)
+		result.Error = fmt.Sprintf("提交失败: %s", sanitizeErrMsg(err.Error()))
 		return result, nil
 	}
 	committed = true
@@ -844,11 +857,18 @@ func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema
 	if len(structure.Columns) == 0 {
 		return nil, nil, fmt.Errorf("目标表不存在或无字段: %s", tableName)
 	}
-	exact := map[string]string{} // lower -> actual
+	exact := map[string]string{}
+	lower := map[string]string{}
+	ambiguous := map[string]bool{}
 	nullable := map[string]bool{}
 	for _, c := range structure.Columns {
 		exact[c.Name] = c.Name
-		exact[strings.ToLower(c.Name)] = c.Name
+		lc := strings.ToLower(c.Name)
+		if prev, exists := lower[lc]; exists && prev != c.Name {
+			ambiguous[lc] = true
+		} else {
+			lower[lc] = c.Name
+		}
 		nullable[c.Name] = c.IsNullable
 	}
 	resolved := make([]string, 0, len(targetCols))
@@ -857,7 +877,11 @@ func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema
 			resolved = append(resolved, actual)
 			continue
 		}
-		if actual, ok := exact[strings.ToLower(col)]; ok {
+		lc := strings.ToLower(col)
+		if ambiguous[lc] {
+			return nil, nil, fmt.Errorf("目标表列名大小写不明确: %s", col)
+		}
+		if actual, ok := lower[lc]; ok {
 			resolved = append(resolved, actual)
 			continue
 		}
@@ -936,6 +960,9 @@ func streamXLSXRows(path, sheet string, opts excelize.Options, fn func(row []str
 		row, err := iter.Columns()
 		if err != nil {
 			return err
+		}
+		if len(row) > importMaxFieldsPerRow {
+			return fmt.Errorf("单行字段数超过上限 %d", importMaxFieldsPerRow)
 		}
 		// 拷贝行，避免迭代器复用缓冲被回调侧持有时脏读
 		cp := append([]string(nil), row...)

@@ -19,10 +19,12 @@
 #   MC_ADMIN_PASSWORD    管理员密码(默认随机生成并打印)
 #   MC_DEPLOY_ROOTS      Agent 允许部署的根目录,逗号分隔(默认 /srv/apps,/data/web)
 set -euo pipefail
+umask 077
 
 PREFIX="${MC_PREFIX:-/opt/mooncell}"
 CONSOLE_PORT="${MC_CONSOLE_PORT:-8787}"
 AGENT_PORT="${MC_AGENT_PORT:-9100}"
+AGENT_ADDR="${MC_AGENT_ADDR:-127.0.0.1}"
 ADMIN_USER="${MC_ADMIN_USER:-admin}"
 DEPLOY_ROOTS="${MC_DEPLOY_ROOTS:-/srv/apps,/data/web}"
 
@@ -46,13 +48,73 @@ gen_token() {
   fi
 }
 
+# toml_escape 对 TOML 基本字符串值转义反斜杠、双引号与换行。
+toml_escape() {
+  local s="$1"
+  s="${s//$'\n'/}"
+  s="${s//$'\r'/}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+# toml_get 从 TOML 文件的 [section] 中读取 key 的值(忽略注释与其它 section)。
+toml_get() {
+  local file="$1" section="$2" key="$3"
+  [ -f "$file" ] || return 0
+  awk -v sec="$section" -v k="$key" '
+    function ltrim(s){ sub(/^[ \t]+/, "", s); return s }
+    function rtrim(s){ sub(/[ \t\r]+$/, "", s); return s }
+    {
+      line = ltrim($0)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (substr(line, 1, 1) == "[") {
+        sub(/^\[[ \t]*/, "", line)
+        sub(/[ \t]*\].*$/, "", line)
+        in_sec = (line == sec)
+        next
+      }
+      if (!in_sec) next
+      eq = index(line, "=")
+      if (eq == 0) next
+      lk = rtrim(substr(line, 1, eq - 1))
+      if (lk != k) next
+      val = ltrim(substr(line, eq + 1))
+      if (substr(val, 1, 1) == "\"") {
+        sub(/^"/, "", val)
+        out = ""
+        esc = 0
+        for (i = 1; i <= length(val); i++) {
+          c = substr(val, i, 1)
+          if (esc) {
+            if (c == "n") out = out "\n"
+            else out = out c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            print out
+            exit
+          } else {
+            out = out c
+          }
+        }
+      } else {
+        sub(/[ \t]*#.*$/, "", val)
+        print rtrim(val)
+        exit
+      }
+    }
+  ' "$file"
+}
+
 # toml_roots 把逗号分隔的根目录转成 TOML 数组字面量:a,b → "a", "b"
 toml_roots() {
   local out="" r
   IFS=',' read -ra arr <<< "$1"
   for r in "${arr[@]}"; do
     r="$(echo "$r" | xargs)" # trim
-    [ -n "$r" ] && out="$out\"$r\", "
+    [ -n "$r" ] && out="$out\"$(toml_escape "$r")\", "
   done
   echo "${out%, }"
 }
@@ -75,6 +137,7 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 0644 "/etc/systemd/system/${name}.service"
 }
 
 do_install() {
@@ -83,14 +146,17 @@ do_install() {
   [ -f "$SRC_DIR/mooncell-console" ] || die "找不到 mooncell-console(应与本脚本同目录)"
 
   log "安装到 $PREFIX"
-  mkdir -p "$AGENT_DIR/backups" "$CONSOLE_DIR"
+  mkdir -p "$AGENT_DIR/backups" "$CONSOLE_DIR" "$PREFIX/backups"
+  chmod 0755 "$PREFIX" "$AGENT_DIR" "$CONSOLE_DIR"
+  chmod 0700 "$AGENT_DIR/backups" "$PREFIX/backups"
   install -m 0755 "$SRC_DIR/mooncell-agent"   "$AGENT_DIR/mc-agent"
   install -m 0755 "$SRC_DIR/mooncell-console" "$CONSOLE_DIR/mc-console"
 
   # 首装才生成 token / 写配置;已存在则保留(支持重复运行 install 不覆盖配置)。
   local token
   if [ -f "$AGENT_DIR/config.toml" ]; then
-    token="$(grep -oP 'token\s*=\s*"\K[^"]+' "$AGENT_DIR/config.toml" | head -1)"
+    token="$(toml_get "$AGENT_DIR/config.toml" security token)"
+    [ -n "$token" ] || die "无法从 $AGENT_DIR/config.toml 读取 [security].token"
     log "复用已有共享 token(配置已存在,不覆盖)"
   else
     token="$(gen_token)"
@@ -98,16 +164,16 @@ do_install() {
     cat > "$AGENT_DIR/config.toml" <<EOF
 # Mooncell Agent 配置(由 install.sh 生成)
 [server]
-addr = "0.0.0.0"
+addr = "$(toml_escape "$AGENT_ADDR")"
 port = ${AGENT_PORT}
 
 [security]
-token = "${token}"
+token = "$(toml_escape "$token")"
 
 [paths]
 deploy_roots = [$(toml_roots "$DEPLOY_ROOTS")]
 log_roots    = [$(toml_roots "$DEPLOY_ROOTS"), "/var/log"]
-backup_dir   = "${AGENT_DIR}/backups"
+backup_dir   = "$(toml_escape "${AGENT_DIR}/backups")"
 EOF
   fi
 
@@ -123,18 +189,18 @@ addr = "0.0.0.0"
 port = ${CONSOLE_PORT}
 
 [database]
-path = "${CONSOLE_DIR}/mooncell.db"
+path = "$(toml_escape "${CONSOLE_DIR}/mooncell.db")"
 
 [session]
-ttl_hours = 168
+ttl_hours = 1
 
 [admin]
-username = "${ADMIN_USER}"
-password = "${admin_pw}"
+username = "$(toml_escape "${ADMIN_USER}")"
+password = "$(toml_escape "${admin_pw}")"
 
 [agent]
 addr  = "127.0.0.1:${AGENT_PORT}"
-token = "${token}"
+token = "$(toml_escape "${token}")"
 EOF
   fi
   chmod 0600 "$AGENT_DIR/config.toml" "$CONSOLE_DIR/config.toml"
@@ -144,22 +210,21 @@ EOF
   systemctl daemon-reload
   systemctl enable --now mooncell-agent mooncell-console >/dev/null 2>&1
 
-  sleep 2
-  _health_check
+  _health_check || die "服务已安装但健康检查未通过，请查看 systemctl status / journalctl"
   _print_summary "${GENERATED_PW:-}"
 }
 
 # console_db_path 从 [database].path 读库文件位置,缺省 $CONSOLE_DIR/mooncell.db。
 console_db_path() {
   local custom
-  custom="$(grep -oP '^\s*path\s*=\s*"\K[^"]+' "$CONSOLE_DIR/config.toml" 2>/dev/null | head -1)"
+  custom="$(toml_get "$CONSOLE_DIR/config.toml" database path)"
   if [ -n "$custom" ]; then echo "$custom"; else echo "$CONSOLE_DIR/mooncell.db"; fi
 }
 
 # etl_key_path 定位数据集成凭据密钥文件:[etl].key_file 可自定义,缺省与数据库同目录。
 etl_key_path() {
   local custom
-  custom="$(grep -oP '^\s*key_file\s*=\s*"\K[^"]+' "$CONSOLE_DIR/config.toml" 2>/dev/null | head -1)"
+  custom="$(toml_get "$CONSOLE_DIR/config.toml" etl key_file)"
   if [ -n "$custom" ]; then echo "$custom"; else echo "$(dirname "$(console_db_path)")/mooncell-etl.key"; fi
 }
 
@@ -176,14 +241,17 @@ backup_console_data() {
     return 1
   fi
   mkdir -p "$dest" || { warn "无法创建备份目录:$dest"; return 1; }
+  chmod 0700 "$dest" || { warn "无法收紧备份目录权限:$dest"; return 1; }
   local f
   for f in "$db" "$db-wal" "$db-shm"; do
     if [ -f "$f" ]; then
       cp -p "$f" "$dest/" || { warn "拷贝失败:$f → $dest(磁盘空间/权限?)"; return 1; }
+      chmod 0600 "$dest/$(basename "$f")" || { warn "无法收紧库副本权限:$dest/$(basename "$f")"; return 1; }
     fi
   done
   if [ -f "$CONSOLE_DIR/config.toml" ]; then
     cp -p "$CONSOLE_DIR/config.toml" "$dest/" || { warn "拷贝失败:$CONSOLE_DIR/config.toml → $dest"; return 1; }
+    chmod 0600 "$dest/config.toml" || { warn "无法收紧配置副本权限:$dest/config.toml"; return 1; }
   fi
   if [ -f "$key_file" ]; then
     cp -p "$key_file" "$dest/mooncell-etl.key" || { warn "拷贝凭据密钥失败:$key_file → $dest"; return 1; }
@@ -203,29 +271,79 @@ do_backup() {
   log "备份完成:$dest —— mooncell-etl.key 丢失则库内连接密码无法解密,请随库一同保管"
 }
 
-do_upgrade() {
+do_upgrade() (
   require_root; require_systemd
   [ -f "$AGENT_DIR/config.toml" ] || die "未发现已安装实例($PREFIX),请先 install"
   [ -f "$SRC_DIR/mooncell-agent" ] && [ -f "$SRC_DIR/mooncell-console" ] || die "找不到新版二进制"
+
+  agent_bin="$AGENT_DIR/mc-agent"
+  console_bin="$CONSOLE_DIR/mc-console"
+  [ -f "$agent_bin" ] && [ -f "$console_bin" ] || die "缺少旧版二进制，无法准备升级回滚"
+  agent_stage="" console_stage="" snap=""
+  trap 'if [ -n "$agent_stage" ]; then rm -rf -- "$agent_stage"; fi
+        if [ -n "$console_stage" ]; then rm -rf -- "$console_stage"; fi' EXIT
+
+  # 暂存目录与对应的安装路径在同一文件系统。写盘失败在停服前暴露，切换与回滚只需重命名。
+  agent_stage="$(mktemp -d "$AGENT_DIR/.upgrade.XXXXXX")" || die "无法暂存新版 Agent"
+  console_stage="$(mktemp -d "$CONSOLE_DIR/.upgrade.XXXXXX")" || die "无法暂存新版 Console"
+  install -m 0755 "$SRC_DIR/mooncell-agent" "$agent_stage/new" || die "写入新版 Agent 失败，升级中止"
+  install -m 0755 "$SRC_DIR/mooncell-console" "$console_stage/new" || die "写入新版 Console 失败，升级中止"
+
+  log "停服前预检新版二进制(--selftest)"
+  (cd "$AGENT_DIR" && "$agent_stage/new" --selftest >/dev/null) || die "新版 mooncell-agent --selftest 未通过，升级中止"
+  (cd "$CONSOLE_DIR" && "$console_stage/new" --selftest >/dev/null) || die "新版 mooncell-console --selftest 未通过，升级中止"
+  mkdir -p "$PREFIX/backups" || die "无法创建备份目录"
+
+  restart_old() {
+    if systemctl start mooncell-agent mooncell-console && _health_check; then
+      die "$1，旧版服务已恢复"
+    fi
+    die "$1，旧版服务启动或健康检查失败，请查看 systemctl status / journalctl"
+  }
+
   log "升级二进制(保留配置与数据库)"
-  systemctl stop mooncell-agent mooncell-console || true
-  local snap="$PREFIX/backups/pre-upgrade-$(date +%Y%m%d-%H%M%S)"
-  if ! backup_console_data "$snap"; then
-    # 快照失败不继续升级:删掉本次新建的残缺快照(避免被误当成可用备份,磁盘写满时也顺带释放空间),
-    # 恢复已停掉的服务再退出,避免停机离场
-    warn "升级前快照失败,清理残缺快照并恢复服务后中止升级"
-    rm -rf "$snap"
-    systemctl start mooncell-agent mooncell-console || true
-    exit 1
+  if ! systemctl stop mooncell-agent mooncell-console; then
+    restart_old "停服失败，升级中止"
+  fi
+  if ! snap="$(mktemp -d "$PREFIX/backups/pre-upgrade-$(date +%Y%m%d-%H%M%S)-XXXXXX")" ||
+     ! backup_console_data "$snap" ||
+     ! ln -- "$agent_bin" "$agent_stage/old" ||
+     ! ln -- "$console_bin" "$console_stage/old" ||
+     ! cp -p "$agent_stage/old" "$snap/mc-agent" ||
+     ! cp -p "$console_stage/old" "$snap/mc-console"; then
+    if [ -n "$snap" ] && ! rm -rf -- "$snap"; then
+      warn "无法删除不完整的升级快照:$snap"
+    fi
+    restart_old "升级前备份失败，升级中止"
   fi
   log "升级前快照:$snap"
-  install -m 0755 "$SRC_DIR/mooncell-agent"   "$AGENT_DIR/mc-agent"
-  install -m 0755 "$SRC_DIR/mooncell-console" "$CONSOLE_DIR/mc-console"
-  systemctl start mooncell-agent mooncell-console
-  sleep 2
-  _health_check
-  log "升级完成"
-}
+
+  agent_swapped=0 console_swapped=0
+  if mv -fT -- "$agent_stage/new" "$agent_bin"; then
+    agent_swapped=1
+    if mv -fT -- "$console_stage/new" "$console_bin"; then
+      console_swapped=1
+      if systemctl start mooncell-agent mooncell-console && _health_check; then
+        log "升级完成"
+        return 0
+      fi
+    fi
+  fi
+
+  warn "切换或启动新版失败，正在恢复旧版二进制"
+  systemctl stop mooncell-agent mooncell-console || die "回滚前停服失败，请从快照手工恢复:$snap"
+  restore_failed=0
+  if [ "$agent_swapped" = 1 ] && ! mv -fT -- "$agent_stage/old" "$agent_bin"; then
+    warn "恢复旧 Agent 二进制失败"
+    restore_failed=1
+  fi
+  if [ "$console_swapped" = 1 ] && ! mv -fT -- "$console_stage/old" "$console_bin"; then
+    warn "恢复旧 Console 二进制失败"
+    restore_failed=1
+  fi
+  [ "$restore_failed" = 0 ] || die "二进制回滚失败，请从快照手工恢复:$snap"
+  restart_old "升级失败，已回滚二进制（快照 ${snap}）"
+)
 
 do_uninstall() {
   require_root
@@ -247,18 +365,40 @@ do_status() {
 }
 
 _health_check() {
-  local token; token="$(grep -oP 'token\s*=\s*"\K[^"]+' "$AGENT_DIR/config.toml" | head -1)"
-  if curl -fsS -m 5 -H "Authorization: Bearer $token" "http://127.0.0.1:${AGENT_PORT}/api/ping" >/dev/null 2>&1; then
-    log "Agent 健康(:${AGENT_PORT})"
+  local token agent_port console_port agent_ok=0 console_ok=0 i code
+  token="$(toml_get "$AGENT_DIR/config.toml" security token)"
+  agent_port="$(toml_get "$AGENT_DIR/config.toml" server port)"
+  [ -n "$agent_port" ] || agent_port="$AGENT_PORT"
+  console_port="$(toml_get "$CONSOLE_DIR/config.toml" server port)"
+  [ -n "$console_port" ] || console_port="$CONSOLE_PORT"
+
+  for i in 1 2 3 4 5; do
+    if [ "$agent_ok" = "0" ]; then
+      if [ -n "$token" ] && printf 'header = "Authorization: Bearer %s"\n' "$(toml_escape "$token")" | curl -fsS -m 5 -K - "http://127.0.0.1:${agent_port}/api/ping" >/dev/null 2>&1; then
+        agent_ok=1
+      fi
+    fi
+    if [ "$console_ok" = "0" ]; then
+      code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${console_port}/api/session" 2>/dev/null || true)"
+      if [ "$code" = "200" ] || [ "$code" = "401" ]; then
+        console_ok=1
+      fi
+    fi
+    [ "$agent_ok" = "1" ] && [ "$console_ok" = "1" ] && break
+    sleep 1
+  done
+
+  if [ "$agent_ok" = "1" ]; then
+    log "Agent 健康(:${agent_port})"
   else
     warn "Agent 未通过健康检查,查看:journalctl -u mooncell-agent -n 50"
   fi
-  if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:${CONSOLE_PORT}/api/session" 2>/dev/null \
-     || [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${CONSOLE_PORT}/api/session" 2>/dev/null)" = "401" ]; then
-    log "Console 健康(:${CONSOLE_PORT})"
+  if [ "$console_ok" = "1" ]; then
+    log "Console 健康(:${console_port})"
   else
     warn "Console 未通过健康检查,查看:journalctl -u mooncell-console -n 50"
   fi
+  [ "$agent_ok" = "1" ] && [ "$console_ok" = "1" ]
 }
 
 _print_summary() {

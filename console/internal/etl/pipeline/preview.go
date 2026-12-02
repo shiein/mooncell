@@ -31,6 +31,7 @@ func Preview(ctx context.Context, def *Definition, nodeID string, limit int, opt
 		limit = 100
 	}
 	sub := upstream(def, nodeID)
+	opts.PreviewNode = nodeID
 	plan := Compile(ctx, sub, opts)
 	res := PreviewResult{NodeID: nodeID, Ports: map[string]PreviewPort{}, Problems: plan.Problems}
 	if plan.Problems.HasErrors() {
@@ -111,18 +112,21 @@ type capture struct {
 	limit  int
 	done   func()
 
-	mu    sync.Mutex
-	ports map[string]*capPort
-	chans []chan core.Batch
-	wg    sync.WaitGroup
+	mu        sync.Mutex
+	ports     map[string]*capPort
+	chans     []chan core.Batch
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
-// close 在目标节点结束后由运行器调用：关闭收集通道并等待收集协程排空。
+// close 在目标节点结束后由运行器调用：关闭收集通道并等待收集协程排空（幂等）。
 func (c *capture) close() {
-	for _, ch := range c.chans {
-		close(ch)
-	}
-	c.wg.Wait()
+	c.closeOnce.Do(func() {
+		for _, ch := range c.chans {
+			close(ch)
+		}
+		c.wg.Wait()
+	})
 }
 
 type capPort struct {

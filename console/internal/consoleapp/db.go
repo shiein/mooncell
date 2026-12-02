@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -120,6 +121,17 @@ func openDB(cfg *Config) *Store {
 	// 数据集成表无条件迁移（[etl].enabled 只控制服务与路由）。
 	if err := etl.Migrate(db); err != nil {
 		log.Fatalf("[db] 数据集成迁移失败: %v", err)
+	}
+	rawPath := cfg.Database.Path
+	if rawPath == "" {
+		rawPath = "mooncell.db"
+	}
+	if rawPath != ":memory:" && !strings.HasPrefix(rawPath, "file:") {
+		for _, p := range []string{rawPath, rawPath + "-wal", rawPath + "-shm"} {
+			if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+				log.Printf("[db] 收紧数据库文件权限失败 %s: %v", p, err)
+			}
+		}
 	}
 	return store
 }

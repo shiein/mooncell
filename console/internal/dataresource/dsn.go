@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -83,15 +84,11 @@ func dmSchema(r DataResource) string {
 
 // quoteDMSchemaIdent 为达梦 SET SCHEMA 生成安全标识符。
 // 官方驱动实现为：exec("set schema " + schema) 无自动加引号，
-// ADMIN 等保留字会报 -2007 语法分析错误，必须双引号包裹。
+// ADMIN 等保留字会报 -2007 语法分析错误，必须始终双引号包裹并转义内部双引号。
 func quoteDMSchemaIdent(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
-	}
-	// 已是双引号标识符则不再包一层
-	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
-		return name
 	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
@@ -110,10 +107,14 @@ func dmDSN(r DataResource, password string) string {
 	addr := net.JoinHostPort(strings.Trim(r.Host, "[]"), strconv.Itoa(r.Port))
 	base := fmt.Sprintf("dm://%s:%s@%s", r.Username, password, addr)
 	schema := quoteDMSchemaIdent(dmSchema(r))
-	if schema == "" {
-		return base
+	timeoutSec := int(testTimeout / time.Second)
+	if timeoutSec <= 0 {
+		timeoutSec = 10
 	}
-	return base + "?schema=" + schema
+	if schema == "" {
+		return fmt.Sprintf("%s?socketTimeout=%d", base, timeoutSec)
+	}
+	return fmt.Sprintf("%s?schema=%s&socketTimeout=%d", base, schema, timeoutSec)
 }
 
 // DriverName 返回 dbType 对应的 database/sql 驱动注册名。

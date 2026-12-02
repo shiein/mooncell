@@ -157,9 +157,12 @@ type Scheduler struct {
 	tick   time.Duration
 	paused atomic.Bool
 
+	scanMu   sync.Mutex
 	stopOnce sync.Once
 	stop     chan struct{}
 	done     chan struct{}
+	ctxMu    sync.Mutex
+	loopCtx  context.Context
 }
 
 // New 创建调度器。
@@ -167,12 +170,33 @@ func New(st *store.Store, fire FireFunc) *Scheduler {
 	return &Scheduler{st: st, fire: fire, tick: 5 * time.Second, stop: make(chan struct{}), done: make(chan struct{})}
 }
 
-// Pause / Resume 用于 Console 自更新 draining：暂停期间到期的调度在恢复后按错过策略处理。
-func (s *Scheduler) Pause()  { s.paused.Store(true) }
-func (s *Scheduler) Resume() { s.paused.Store(false) }
+// Pause / Resume 用于 Console 自更新 draining：Pause 等待进行中的扫描退出，Resume 恢复后补查期间错过触发。
+func (s *Scheduler) Pause() {
+	s.scanMu.Lock()
+	s.paused.Store(true)
+	s.scanMu.Unlock()
+}
+
+func (s *Scheduler) Resume() {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if !s.paused.Swap(false) {
+		return
+	}
+	s.ctxMu.Lock()
+	ctx := s.loopCtx
+	s.ctxMu.Unlock()
+	if ctx != nil && ctx.Err() == nil {
+		// 补跑完成前，普通扫描不得抢先处理暂停期间到期的记录。
+		s.recoverMisfiresLocked(ctx)
+	}
+}
 
 // Start 启动循环：先处理停机期间错过的触发，再周期扫描。
 func (s *Scheduler) Start(ctx context.Context) {
+	s.ctxMu.Lock()
+	s.loopCtx = ctx
+	s.ctxMu.Unlock()
 	go func() {
 		defer close(s.done)
 		s.recoverMisfires(ctx)
@@ -201,6 +225,15 @@ func (s *Scheduler) Stop() {
 
 // recoverMisfires：Console 停机期间错过的触发——run_once 补跑一次，skip 直接跳到下一次。
 func (s *Scheduler) recoverMisfires(ctx context.Context) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	s.recoverMisfiresLocked(ctx)
+}
+
+func (s *Scheduler) recoverMisfiresLocked(ctx context.Context) {
+	if s.paused.Load() {
+		return
+	}
 	list, err := s.st.ListSchedules("")
 	if err != nil {
 		log.Printf("[etl] 读取调度失败：%v", err)
@@ -208,7 +241,7 @@ func (s *Scheduler) recoverMisfires(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, sc := range list {
-		if !sc.Enabled {
+		if !sc.Enabled || s.paused.Load() {
 			continue
 		}
 		next, err := Next(sc.Cron, sc.Timezone, now)
@@ -217,7 +250,14 @@ func (s *Scheduler) recoverMisfires(ctx context.Context) {
 			continue
 		}
 		missed := sc.NextFireAt > 0 && sc.NextFireAt < now.UnixMilli()
-		if ok, _ := s.st.MarkFired(sc.ID, sc.NextFireAt, sc.LastFireAt, next); !ok {
+		firedAt := sc.LastFireAt
+		if missed && sc.Misfire == "run_once" {
+			firedAt = now.UnixMilli()
+		}
+		if s.paused.Load() {
+			return
+		}
+		if ok, _ := s.st.MarkFired(sc.ID, sc.NextFireAt, firedAt, next); !ok {
 			continue
 		}
 		if missed && sc.Misfire == "run_once" {
@@ -230,18 +270,29 @@ func (s *Scheduler) recoverMisfires(ctx context.Context) {
 }
 
 func (s *Scheduler) scan(ctx context.Context, now time.Time) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if s.paused.Load() {
+		return
+	}
 	list, err := s.st.ListSchedules("")
 	if err != nil {
 		log.Printf("[etl] 读取调度失败：%v", err)
 		return
 	}
 	for _, sc := range list {
+		if s.paused.Load() {
+			return
+		}
 		if !sc.Enabled || sc.NextFireAt == 0 || sc.NextFireAt > now.UnixMilli() {
 			continue
 		}
 		next, err := Next(sc.Cron, sc.Timezone, now)
 		if err != nil {
 			continue
+		}
+		if s.paused.Load() {
+			return
 		}
 		ok, err := s.st.MarkFired(sc.ID, sc.NextFireAt, now.UnixMilli(), next)
 		if err != nil || !ok {

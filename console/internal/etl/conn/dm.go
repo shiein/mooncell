@@ -66,6 +66,9 @@ func (d dm) DSN(c Config, password string) (string, error) {
 	if strings.Contains(c.Username, ":") {
 		return "", fmt.Errorf("达梦用户名不能包含冒号")
 	}
+	if strings.ContainsAny(c.Host, "@?&\r\n\x00") {
+		return "", fmt.Errorf("达梦主机名包含非法字符")
+	}
 	addr := net.JoinHostPort(strings.Trim(c.Host, "[]"), strconv.Itoa(c.Port))
 	dsn := fmt.Sprintf("dm://%s:%s@%s", c.Username, password, addr)
 	schema := c.DefaultSchema
@@ -75,13 +78,18 @@ func (d dm) DSN(c Config, password string) (string, error) {
 	if schema == "" {
 		schema = c.Username
 	}
-	if strings.ContainsAny(schema, "?&") {
-		return "", fmt.Errorf("模式名不能包含 ? 或 &")
+	if strings.ContainsAny(schema, "?&\r\n\x00") {
+		return "", fmt.Errorf("模式名不能包含 ?、& 或控制字符")
 	}
 	var params []string
 	if schema != "" {
 		params = append(params, "schema="+d.Quote(d.FoldIdent(schema)))
 	}
+	timeoutSec := int(c.Options.connectTimeout() / time.Second)
+	if timeoutSec < 1 {
+		timeoutSec = 1
+	}
+	params = append(params, fmt.Sprintf("socketTimeout=%d", timeoutSec))
 	// 驱动的 localTimezone 决定时间值的绑定/扫描区（默认进程本地时区）。
 	// 显式配置连接时区时写进 DSN，保证「无时区时间=连接时区墙上时钟」成立。
 	if c.Options.TimeZone != "" {
@@ -206,7 +214,7 @@ func (dm) Indexes(ctx context.Context, q Querier, t TableRef) ([]IndexMeta, erro
 func (d dm) TruncateSQL(t TableRef) string { return "TRUNCATE TABLE " + d.Qualified(t) }
 
 func (dm) ProbeSQL(query string) string {
-	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + ") mc_probe WHERE 1=0"
+	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + "\n) mc_probe WHERE 1=0"
 }
 
 // UpsertSQL 不支持：达梦没有冲突子句 upsert（MERGE 需要源查询形态复杂且

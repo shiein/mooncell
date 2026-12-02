@@ -64,7 +64,17 @@ func planKeys(ic *core.InferContext, h *conn.Handle, ref conn.TableRef, in *core
 	p := &keyPlan{keys: kb}
 	ok2 := true
 	if op == keyOpUpdate {
-		p.set, _, ok2 = bindColumns(ic, h, ref, in, fields, "fields")
+		var rawSet []boundColumn
+		rawSet, _, ok2 = bindColumns(ic, h, ref, in, fields, "fields")
+		keyCols := map[string]bool{}
+		for _, k := range kb {
+			keyCols[k.column.Name] = true
+		}
+		for _, f := range rawSet {
+			if !keyCols[f.column.Name] {
+				p.set = append(p.set, f)
+			}
+		}
 	}
 	if !ok1 || !ok2 {
 		return nil, false
@@ -129,7 +139,7 @@ func (w *keyWriter) flush(ctx context.Context, out *core.OutPort) error {
 	}
 	// 每个输入行只进一个端口：命中键的行（含同键重复行）→ 主输出「已处理」；
 	// 未命中键的行全部 → 错误输出（未连接时跳过），不能再出现在「已处理」里。
-	var processed []core.Row
+	var processed, rejected []core.Row
 	canErr := w.rc.HasOutput(core.PortError)
 	var skipped int
 	for i, r := range rows {
@@ -138,9 +148,7 @@ func (w *keyWriter) flush(ctx context.Context, out *core.OutPort) error {
 			continue
 		}
 		if canErr {
-			if err := w.rc.Reject(ctx, r.src, errors.New("关键字在目标表未匹配到记录"), ""); err != nil {
-				return err
-			}
+			rejected = append(rejected, r.src)
 		} else {
 			skipped++
 		}
@@ -158,6 +166,12 @@ func (w *keyWriter) flush(ctx context.Context, out *core.OutPort) error {
 		return fmt.Errorf("提交失败：%w", err)
 	}
 	committed = true
+	// 必须在 tx.Commit() 释放连接后再发错误输出，避免单连接池下下游步骤读库死锁。
+	for _, rr := range rejected {
+		if err := w.rc.Reject(ctx, rr, errors.New("关键字在目标表未匹配到记录"), ""); err != nil {
+			return err
+		}
+	}
 	w.rc.Metrics.Updated.Add(int64(len(matched)))
 	if skipped > 0 {
 		w.rc.Log.Info("%d 行关键字在 %s 未匹配，已跳过", skipped, w.table)
@@ -250,7 +264,7 @@ func (w *keyWriter) lookupBatch(ctx context.Context, tx conn.Querier, batch []ke
 
 // updateBatch 与 insert_update 同形态：派生行集 + 连接更新，按键命中行更新 set 列。
 func (w *keyWriter) updateBatch(ctx context.Context, tx conn.Querier, rows []keyRow) error {
-	if len(rows) == 0 {
+	if len(rows) == 0 || len(w.plan.set) == 0 {
 		return nil
 	}
 	d := w.h.Dialect
@@ -263,7 +277,7 @@ func (w *keyWriter) updateBatch(ctx context.Context, tx conn.Querier, rows []key
 		set[i] = conn.DerivedCol{Name: c.column.Name, Cast: d.ParamCast(c.target)}
 	}
 	perRow := len(keys) + len(set)
-	per := min(w.commitSize, max(1, d.MaxParams()/perRow))
+	per := conn.UpdateRowsPerStatement(d, perRow, w.commitSize)
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
 		args := make([]any, 0, (end-start)*perRow)

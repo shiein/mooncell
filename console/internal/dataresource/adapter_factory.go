@@ -20,3 +20,16 @@ func NewAdapter(db *sql.DB, dbType, defaultSchema string) (DataSourceAdapter, er
 		return nil, fmt.Errorf("不支持的数据库类型: %s", dbType)
 	}
 }
+
+func dbTypeOfAdapter(a DataSourceAdapter) string {
+	switch a.(type) {
+	case *pgAdapter:
+		return DriverPostgreSQL
+	case *mysqlAdapter:
+		return DriverMySQL
+	case *dmAdapter:
+		return DriverDM
+	default:
+		return ""
+	}
+}

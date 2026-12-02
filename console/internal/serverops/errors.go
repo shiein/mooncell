@@ -100,7 +100,7 @@ func httpStatusForCode(code string) int {
 		return http.StatusForbidden
 	case CodeBadRequest, CodeValidation:
 		return http.StatusBadRequest
-	case CodeNotFound:
+	case CodeNotFound, CodeSessionClosed:
 		return http.StatusNotFound
 	case CodeNameDuplicate, CodeResourceChanged, CodeChunkOffsetMismatch, CodeRemoteTargetExists:
 		return http.StatusConflict

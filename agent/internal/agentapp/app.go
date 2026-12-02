@@ -1,14 +1,18 @@
 package agentapp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -90,16 +94,31 @@ func Run(version string, args []string) {
 	mux.HandleFunc("POST /api/self-update", a.tokenAuth(a.selfUpdate))
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Addr, cfg.Server.Port)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-sigCtx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			log.Printf("[server] 优雅退出超时/失败: %v", err)
+		}
+	}()
 	if cfg.Security.tlsEnabled() {
 		// HTTPS:加密传输中的 Bearer token。cert/key 由运维签发(自签或内网 CA),Console 侧登记 https://。
 		log.Printf("Mooncell Agent %s 运行于 https://%s (TLS)", agentVersion, addr)
-		if err := http.ListenAndServeTLS(addr, cfg.Security.TLSCert, cfg.Security.TLSKey, mux); err != nil {
+		if err := srv.ListenAndServeTLS(cfg.Security.TLSCert, cfg.Security.TLSKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[server] %v", err)
 		}
 		return
 	}
 	log.Printf("Mooncell Agent %s 运行于 http://%s", agentVersion, addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[server] %v", err)
 	}
 }

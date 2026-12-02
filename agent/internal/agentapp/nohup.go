@@ -31,10 +31,15 @@ type nohupSpec struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+func isSymlinkPath(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
+}
+
 // nohupLogPath 解析 stdout/stderr 重定向目标:Console 下发的 LogPath 在 log_roots 白名单内则用之,
 // 否则退回 <binPath>.nohup.log(始终在 deploy_roots 内,因 binPath 已校验过)。
 func (a *agent) nohupLogPath(cfg DeployConfig) string {
-	if p := strings.TrimSpace(cfg.LogPath); p != "" && withinRoots(p, a.cfg.Paths.LogRoots) {
+	if p := strings.TrimSpace(cfg.LogPath); p != "" && withinRoots(p, a.cfg.Paths.LogRoots) && !isSymlinkPath(p) {
 		return p
 	}
 	return cfg.BinPath + ".nohup.log"
@@ -143,12 +148,19 @@ func (a *agent) nohupStart(cfg DeployConfig) (string, error) {
 	if wd == "" {
 		wd = filepath.Dir(cfg.BinPath)
 	}
-	spec := nohupSpec{Cmd: cmdStr, Workdir: wd, LogPath: a.nohupLogPath(cfg), PidFile: nohupPidFile(cfg), Env: cfg.Env}
+	logPath := a.nohupLogPath(cfg)
+	allowedLogRoots := make([]string, 0, len(a.cfg.Paths.LogRoots)+len(a.cfg.Paths.DeployRoots))
+	allowedLogRoots = append(allowedLogRoots, a.cfg.Paths.LogRoots...)
+	allowedLogRoots = append(allowedLogRoots, a.cfg.Paths.DeployRoots...)
+	if !withinRoots(logPath, allowedLogRoots) || isSymlinkPath(logPath) {
+		return "", fmt.Errorf("nohup 日志路径非法或为符号链接: %s", logPath)
+	}
+	spec := nohupSpec{Cmd: cmdStr, Workdir: wd, LogPath: logPath, PidFile: nohupPidFile(cfg), Env: cfg.Env}
 	b, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("序列化启动规格失败: %w", err)
 	}
-	if err := atomicWrite(nohupSpecPath(cfg.BinPath), b, 0644); err != nil {
+	if err := atomicWrite(nohupSpecPath(cfg.BinPath), b, 0o600); err != nil {
 		return "", fmt.Errorf("写启动规格失败: %w", err)
 	}
 	return nohupLaunch(spec)
@@ -210,6 +222,9 @@ func nohupStartFromSpec(binPath string) (string, error) {
 // $! 先落临时文件,Go 读出后补 starttime 原子写 pidfile——纯 PID 不足以判活(PID 会被复用)。
 // nohup 进程脱离 SIGHUP,Agent 退出/自更新重启都不影响它。
 func nohupLaunch(spec nohupSpec) (string, error) {
+	if isSymlinkPath(spec.LogPath) {
+		return "", fmt.Errorf("nohup 日志路径不能为符号链接: %s", spec.LogPath)
+	}
 	if err := os.MkdirAll(filepath.Dir(spec.LogPath), 0755); err != nil {
 		return "", fmt.Errorf("创建日志目录失败: %w", err)
 	}
@@ -449,7 +464,7 @@ func (a *agent) rollbackNohup(cfg DeployConfig, bkDir string) ([]string, bool) {
 	}
 	// 连启动规格一起还原(env/args 等),否则旧制品会跑在本次失败部署改过的配置下;有备份规格则据它拉起。
 	if sp := filepath.Join(bkDir, "nohup.json"); fileExists(sp) {
-		if err := copyFile(sp, nohupSpecPath(cfg.BinPath), 0644); err != nil {
+		if err := copyFile(sp, nohupSpecPath(cfg.BinPath), 0o600); err != nil {
 			return append(rlog, "还原启动规格失败: "+err.Error()), false
 		}
 		rlog = append(rlog, "还原启动规格")

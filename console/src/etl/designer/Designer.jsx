@@ -5,7 +5,7 @@ import {
   ReactFlow, ReactFlowProvider, Background, MiniMap, MarkerType, applyNodeChanges, useReactFlow, SelectionMode,
 } from '@xyflow/react';
 import '@xyflow/react/dist/base.css';
-import { Icon, Btn, Spinner, Dialog, Field, toast, confirmDialog } from '../../components/primitives.jsx';
+import { Icon, Btn, Spinner, Dialog, Field, Select, toast, confirmDialog } from '../../components/primitives.jsx';
 import { etlApi, subscribeRun } from '../api.js';
 import { useCatalog, clone, fmtAgo, fmtDateTime, KIND_LABEL, makeValue, uid, matches } from '../util.js';
 import {
@@ -15,7 +15,17 @@ import { DesignerContext, nodeTypes, edgeTypes } from './nodes.jsx';
 import { Palette, DND_TYPE } from './Palette.jsx';
 import { Inspector } from './Inspector.jsx';
 import { Drawer } from './Drawer.jsx';
-import { MenuItem } from '../components.jsx';
+import { MenuItem, ReadOnlyContext } from '../components.jsx';
+
+function stripNotifySecrets(type, cfg) {
+  const copy = clone(cfg || {});
+  if (type === 'notify') {
+    delete copy.secret;
+    delete copy.secretCipher;
+    delete copy.aadSuffix;
+  }
+  return copy;
+}
 
 const HISTORY_LIMIT = 80;
 const isTyping = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable || (el.closest && el.closest('.cm-editor')));
@@ -161,10 +171,10 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
     setDirty(true);
   };
 
-  // ---- 自动校验（防抖）
+  // ---- 自动校验（防抖）；只读授权无权调 /validate，跳过以免刷 403 报错
   const seq = React.useRef(0);
   React.useEffect(() => {
-    if (!doc || !meta) return undefined;
+    if (!doc || !meta || readOnly) { setValidating(false); return undefined; }
     const my = ++seq.current;
     setValidating(true);
     const t = setTimeout(() => {
@@ -178,7 +188,24 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
       }).finally(() => { if (my === seq.current) setValidating(false); });
     }, 550);
     return () => clearTimeout(t);
-  }, [doc, kind, meta && meta.id]);
+  }, [doc, kind, meta && meta.id, readOnly]);
+
+  const applySavedNotifySecrets = (saved) => {
+    if (!saved || !saved.doc || !Array.isArray(saved.doc.nodes)) return;
+    const byId = new Map(saved.doc.nodes.map((n) => [n.id, n]));
+    setDocState((cur) => {
+      if (!cur) return cur;
+      let changed = false;
+      const nodes = (cur.nodes || []).map((n) => {
+        if (n.type !== 'notify') return n;
+        const srv = byId.get(n.id);
+        if (!srv || !srv.config) return n;
+        changed = true;
+        return { ...n, config: clone(srv.config) };
+      });
+      return changed ? { ...cur, nodes } : cur;
+    });
+  };
 
   // ---- 保存
   const save = React.useCallback(async (opts) => {
@@ -187,6 +214,7 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
     try {
       const d = await etlApi.updateDefinition(meta.id, { name: meta.name, description: meta.description, folder: meta.folder, doc, revision: meta.revision });
       setMetaState((m) => ({ ...m, revision: d.revision, updatedAt: d.updatedAt, updatedBy: d.updatedBy }));
+      applySavedNotifySecrets(d);
       setDirty(false);
       if (!(opts && opts.quiet)) toast(`已保存 · 版本 ${d.revision}`);
       return d;
@@ -200,6 +228,7 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
           const cur = await etlApi.definition(meta.id);
           const d = await etlApi.updateDefinition(meta.id, { name: meta.name, description: meta.description, folder: meta.folder, doc, revision: cur.revision });
           setMetaState((m) => ({ ...m, revision: d.revision, updatedAt: d.updatedAt }));
+          applySavedNotifySecrets(d);
           setDirty(false);
           toast(`已覆盖保存 · 版本 ${d.revision}`);
           return d;
@@ -400,7 +429,7 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
     const src = doc.nodes.find((n) => n.id === id);
     if (!src || src.type === 'start') return;
     const m = catalog.meta(kind, src.type);
-    const n = { ...newNode(m || { id: src.type, label: src.name }, { x: src.ui.x + 40, y: src.ui.y + 40 }, doc.nodes), config: clone(src.config), name: `${src.name} 副本` };
+    const n = { ...newNode(m || { id: src.type, label: src.name }, { x: src.ui.x + 40, y: src.ui.y + 40 }, doc.nodes), config: stripNotifySecrets(src.type, src.config), name: `${src.name} 副本` };
     updateDoc((d) => ({ ...d, nodes: [...d.nodes, n] }));
     setRfNodes((nds) => [...nds.map((x) => ({ ...x, selected: false })), { id: n.id, type: kind === 'workflow' ? 'action' : 'step', position: n.ui, data: {}, selected: true }]);
     setSelection({ type: 'node', id: n.id });
@@ -432,7 +461,7 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
     const set = new Set(ids);
     const payload = {
       app: 'mooncell-etl', kind,
-      nodes: doc.nodes.filter((n) => set.has(n.id)).map(clone),
+      nodes: doc.nodes.filter((n) => set.has(n.id)).map((n) => ({ ...clone(n), config: stripNotifySecrets(n.type, n.config) })),
       hops: doc.hops.filter((h) => set.has(h.from) && set.has(h.to)).map(clone),
     };
     const text = JSON.stringify(payload);
@@ -485,6 +514,7 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
       taken.add(name);
       return {
         ...nn, id, name,
+        config: stripNotifySecrets(nn.type, nn.config),
         version: meta ? meta.version || 1 : nn.version,
         ui: { ...(nn.ui || {}), x: (nn.ui ? nn.ui.x : 0) + dx, y: (nn.ui ? nn.ui.y : 0) + dy },
       };
@@ -728,7 +758,9 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
             </div>
             <Drawer d={d} />
           </div>
-          <Inspector d={d} />
+          <ReadOnlyContext.Provider value={readOnly}>
+            <Inspector d={d} />
+          </ReadOnlyContext.Provider>
         </div>
       </div>
       {runDialog ? <RunParamsDialog doc={doc} onClose={() => setRunDialog(false)} onRun={(p) => { setRunDialog(false); startRun(p); }} /> : null}
@@ -844,7 +876,18 @@ function RunParamsDialog({ doc, onClose, onRun }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {(doc.params || []).map((p) => (
           <Field key={p.name} label={`${p.name} · ${KIND_LABEL[p.kind]}`} hint={p.kind === 'timestamp' ? '如 2026-11-01 00:00:00' : p.description}>
-            <input className="input mono" value={vals[p.name]} onChange={(e) => setVals((s) => ({ ...s, [p.name]: e.target.value }))} />
+            {p.kind === 'boolean' ? (
+              <Select
+                value={vals[p.name] ?? ''}
+                options={[
+                  { value: '', label: p.default ? `默认（${p.default.value}）` : '使用默认 / 空' },
+                  { value: 'true', label: 'true（是）' },
+                  { value: 'false', label: 'false（否）' },
+                ]}
+                onChange={(v) => setVals((s) => ({ ...s, [p.name]: v }))} />
+            ) : (
+              <input className="input mono" value={vals[p.name]} onChange={(e) => setVals((s) => ({ ...s, [p.name]: e.target.value }))} />
+            )}
           </Field>
         ))}
       </div>

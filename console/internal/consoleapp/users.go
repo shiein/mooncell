@@ -152,14 +152,14 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(body.Password) != "" {
-		// 改密后撤销该账号全部登录，并清除所有会话绑定的内存凭据。
+		// 先删库内登录会话再清理工作台/SSH 会话与内存凭据，防在途重建。
+		a.store.deleteUserSessions(target)
 		if a.dataResSvc != nil {
 			a.dataResSvc.InvalidateAllForUser(target)
 		}
 		if a.serverOps != nil {
 			a.serverOps.InvalidateUser(target)
 		}
-		a.store.deleteUserSessions(target)
 	}
 	a.store.appendAudit(actor, "更新用户", target, "成功")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -178,14 +178,7 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除最后一个管理员"})
 		return
 	}
-	// 删除前先回滚并清理该用户全部数据资源工作台与 SSH 会话。
-	if a.dataResSvc != nil {
-		a.dataResSvc.InvalidateAllForUser(target)
-	}
-	if a.serverOps != nil {
-		a.serverOps.InvalidateUser(target)
-	}
-	// 原子删除:即便上面的预检因并发互删而失效,deleteUser 内末位 admin 守卫也会拦下。
+	// 先原子删除数据库用户及授权记录，再清理该用户全部数据资源工作台与 SSH 会话。
 	deleted, err := a.store.deleteUser(target)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "删除失败"})
@@ -194,6 +187,12 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "并发删除:已是最后一个管理员或用户不存在,拒绝删除"})
 		return
+	}
+	if a.dataResSvc != nil {
+		a.dataResSvc.InvalidateAllForUser(target)
+	}
+	if a.serverOps != nil {
+		a.serverOps.InvalidateUser(target)
 	}
 	a.store.appendAudit(me, "删除用户", target, "成功")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

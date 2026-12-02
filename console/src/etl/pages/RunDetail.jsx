@@ -24,29 +24,32 @@ export function RunDetailPage({ runId, go }) {
 
   React.useEffect(() => {
     setData(null); setLogs([]); lastSeq.current = 0;
+    let alive = true;
     let unsub = null;
+    let endTimer = null;
     loadDetail().then((d) => {
+      if (!alive) return;
       loadLogs();
       if (d && d.live) {
         unsub = subscribeRun(runId, {
           node: (n) => setData((cur) => cur && ({ ...cur, nodes: upsertNode(cur.nodes, n) })),
-          metrics: ({ parent, metrics }) => setData((cur) => cur && ({ ...cur, nodes: cur.nodes.map((n) => (n.parentNode === parent && metrics[n.nodeId] ? { ...n, metrics: metrics[n.nodeId] } : n)) })),
+          metrics: ({ parent, metrics }) => setData((cur) => cur && ({ ...cur, nodes: cur.nodes.map((n) => ((n.parentNode || '') === (parent || '') && metrics[n.nodeId] ? { ...n, metrics: metrics[n.nodeId] } : n)) })),
           status: (r) => setData((cur) => cur && ({ ...cur, run: { ...cur.run, ...r } })),
           log: (e) => {
             if (e.seq > lastSeq.current) { lastSeq.current = e.seq; setLogs((cur) => [...cur.slice(-20000), e]); }
           },
-          end: () => { setTimeout(() => { loadDetail(); loadLogs(); }, 300); },
+          end: () => { endTimer = setTimeout(() => { if (alive) { loadDetail(); loadLogs(); } }, 300); },
         });
       }
     });
-    return () => { if (unsub) unsub(); };
+    return () => { alive = false; clearTimeout(endTimer); if (unsub) unsub(); };
   }, [runId, loadDetail, loadLogs]);
 
   if (err) return <div className="card etl-list-empty" style={{ padding: 40 }}>{err} <Btn variant="ghost" size="sm" onClick={() => go.back('runs')}>返回</Btn></div>;
   if (!data) return <div className="etl-list-empty" style={{ padding: 60 }}><Spinner /></div>;
   const { run, nodes } = data;
   const top = nodes.filter((n) => !n.parentNode);
-  const children = (parent) => nodes.filter((n) => n.parentNode === parent);
+  const children = (parent) => nodes.filter((n) => (n.parentNode || '') === (parent || ''));
   const live = run.status === 'running' || run.status === 'queued';
   const canResume = run.kind === 'workflow' && ['failed', 'interrupted', 'canceled'].includes(run.status);
 

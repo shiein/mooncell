@@ -205,6 +205,10 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 		nodes = append(nodes, n)
 	}
 
+	if opts.capture != nil {
+		defer opts.capture.close()
+	}
+
 	// ---- 打开（任何一个副本失败都不启动）
 	for _, n := range nodes {
 		for _, rep := range n.reps {

@@ -59,36 +59,38 @@ func DetectEditableSelect(sqlText string) (EditableTarget, bool) {
 	if strings.HasSuffix(s, ";") {
 		s = strings.TrimSpace(s[:len(s)-1])
 	}
-	upperScan := stripSQLLiteralsForKeywordScan(s)
-	// 多表 / 集合操作 / CTE
-	for _, kw := range []string{" JOIN ", " UNION ", " INTERSECT ", " EXCEPT ", " CROSS JOIN "} {
-		if strings.Contains(upperScan, kw) {
+	origRunes := []rune(s)
+	upperRunes := stripSQLLiteralsForKeywordScanRunes(origRunes)
+	// 多表 / 集合操作 / CTE（基于词边界，兼容换行与制表符）
+	for _, kw := range []string{"JOIN", "UNION", "INTERSECT", "EXCEPT"} {
+		if indexKeywordRunes(upperRunes, kw) >= 0 {
 			return EditableTarget{}, false
 		}
 	}
-	if strings.HasPrefix(strings.TrimLeftFunc(upperScan, unicode.IsSpace), "WITH ") {
+	if strings.HasPrefix(strings.TrimLeftFunc(string(upperRunes), unicode.IsSpace), "WITH") &&
+		indexKeywordRunes(upperRunes, "WITH") == len(origRunes)-len([]rune(strings.TrimLeftFunc(string(upperRunes), unicode.IsSpace))) {
 		return EditableTarget{}, false
 	}
 	// 仅允许 SELECT * 或 SELECT alias.*
-	if !isSelectStarProjection(upperScan) {
+	if !isSelectStarProjectionRunes(upperRunes) {
 		return EditableTarget{}, false
 	}
 
-	fromIdx := indexKeyword(upperScan, "FROM")
+	fromIdx := indexKeywordRunes(upperRunes, "FROM")
 	if fromIdx < 0 {
 		return EditableTarget{}, false
 	}
-	// FROM 之后到 WHERE/GROUP/ORDER/LIMIT/HAVING/WINDOW/OFFSET/FETCH 之前
-	rest := s[fromIdx+4:]
-	restUpper := upperScan[fromIdx+4:]
+	// FROM 之后到 WHERE/GROUP/ORDER/LIMIT/HAVING/WINDOW/OFFSET/FETCH/FOR 之前（全按 rune 下标切片）
+	rest := origRunes[fromIdx+4:]
+	restUpper := upperRunes[fromIdx+4:]
 	endRel := len(restUpper)
-	for _, kw := range []string{" WHERE ", " GROUP ", " HAVING ", " ORDER ", " LIMIT ", " OFFSET ", " FETCH ", " WINDOW ", " FOR "} {
-		if i := strings.Index(restUpper, kw); i >= 0 && i < endRel {
+	for _, kw := range []string{"WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "WINDOW", "FOR"} {
+		if i := indexKeywordRunes(restUpper, kw); i >= 0 && i < endRel {
 			endRel = i
 		}
 	}
-	fromClause := strings.TrimSpace(rest[:endRel])
-	fromUpper := strings.TrimSpace(restUpper[:endRel])
+	fromClause := strings.TrimSpace(string(rest[:endRel]))
+	fromUpper := strings.TrimSpace(string(restUpper[:endRel]))
 	if strings.Contains(fromUpper, ",") {
 		return EditableTarget{}, false
 	}
@@ -96,7 +98,7 @@ func DetectEditableSelect(sqlText string) (EditableTarget, bool) {
 		return EditableTarget{}, false
 	}
 	// 有 GROUP BY 的 * 仍是聚合场景，禁止
-	if strings.Contains(upperScan, " GROUP ") {
+	if indexKeywordRunes(upperRunes, "GROUP") >= 0 {
 		return EditableTarget{}, false
 	}
 	tablePart := firstTableRef(fromClause)
@@ -116,20 +118,22 @@ func DetectEditableSelect(sqlText string) (EditableTarget, bool) {
 	return EditableTarget{}, false
 }
 
-// isSelectStarProjection 要求 SELECT 与 FROM 之间仅为 * 或 ident.*（可有 DISTINCT）。
-func isSelectStarProjection(upperScan string) bool {
-	fromIdx := indexKeyword(upperScan, "FROM")
+func isSelectStarProjectionRunes(upperRunes []rune) bool {
+	fromIdx := indexKeywordRunes(upperRunes, "FROM")
 	if fromIdx < 0 {
 		return false
 	}
-	head := strings.TrimSpace(upperScan[:fromIdx])
+	head := strings.TrimSpace(string(upperRunes[:fromIdx]))
 	if !strings.HasPrefix(head, "SELECT") {
 		return false
 	}
+	if len(head) > len("SELECT") && isIdentRune(rune(head[len("SELECT")])) {
+		return false
+	}
 	proj := strings.TrimSpace(head[len("SELECT"):])
-	if strings.HasPrefix(proj, "DISTINCT") {
+	if strings.HasPrefix(proj, "DISTINCT") && (len(proj) == len("DISTINCT") || !isIdentRune(rune(proj[len("DISTINCT")]))) {
 		proj = strings.TrimSpace(proj[len("DISTINCT"):])
-	} else if strings.HasPrefix(proj, "ALL") {
+	} else if strings.HasPrefix(proj, "ALL") && (len(proj) == len("ALL") || !isIdentRune(rune(proj[len("ALL")]))) {
 		proj = strings.TrimSpace(proj[len("ALL"):])
 	}
 	if proj == "*" {
@@ -142,11 +146,16 @@ func isSelectStarProjection(upperScan string) bool {
 	return false
 }
 
-// stripSQLLiteralsForKeywordScan 将字符串/注释替换为空格，便于大写关键字扫描；保留长度对齐。
-func stripSQLLiteralsForKeywordScan(sql string) string {
-	r := []rune(sql)
+// stripSQLLiteralsForKeywordScanRunes 将字符串/注释/引号标识符替换为空格，保留与输入切片严格的 1:1 rune 对齐。
+func stripSQLLiteralsForKeywordScanRunes(r []rune) []rune {
 	out := make([]rune, len(r))
-	copy(out, r)
+	for idx, ch := range r {
+		if ch >= 'a' && ch <= 'z' {
+			out[idx] = ch - 'a' + 'A'
+		} else {
+			out[idx] = ch
+		}
+	}
 	i := 0
 	for i < len(r) {
 		switch {
@@ -193,18 +202,34 @@ func stripSQLLiteralsForKeywordScan(sql string) string {
 			i++
 		}
 	}
-	return strings.ToUpper(string(out))
+	return out
 }
 
-func indexKeyword(upperSQL, kw string) int {
-	// 找独立关键字
-	kw = strings.ToUpper(kw)
-	padded := " " + upperSQL + " "
-	idx := strings.Index(padded, " "+kw+" ")
-	if idx < 0 {
+func indexKeywordRunes(upperRunes []rune, kw string) int {
+	kwRunes := []rune(strings.ToUpper(kw))
+	klen := len(kwRunes)
+	if klen == 0 || klen > len(upperRunes) {
 		return -1
 	}
-	return idx // padded 多一个前导空格，刚好对应 upperSQL 下标
+	for i := 0; i <= len(upperRunes)-klen; i++ {
+		if i > 0 && isIdentRune(upperRunes[i-1]) {
+			continue
+		}
+		if i+klen < len(upperRunes) && isIdentRune(upperRunes[i+klen]) {
+			continue
+		}
+		match := true
+		for t := 0; t < klen; t++ {
+			if upperRunes[i+t] != kwRunes[t] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 // firstTableRef 取 FROM 子句第一个表引用，去掉 AS alias。
@@ -223,19 +248,25 @@ func firstTableRef(fromClause string) string {
 		switch r[i] {
 		case '"':
 			j := skipDoubleQuote(r, i)
+			if j >= len(r) {
+				return "", len(r)
+			}
 			return string(r[i : j+1]), j + 1
 		case '`':
 			j := skipBacktick(r, i)
+			if j >= len(r) {
+				return "", len(r)
+			}
 			return string(r[i : j+1]), j + 1
 		case '[':
 			j := i + 1
 			for j < len(r) && r[j] != ']' {
 				j++
 			}
-			if j < len(r) {
-				j++
+			if j >= len(r) {
+				return "", len(r)
 			}
-			return string(r[i:j]), j
+			return string(r[i : j+1]), j + 1
 		default:
 			j := i
 			for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_' || r[j] == '$') {
@@ -257,25 +288,7 @@ func firstTableRef(fromClause string) string {
 		for i < len(r) && unicode.IsSpace(r[i]) {
 			i++
 		}
-		part2, nj := func() (string, int) {
-			if i >= len(r) {
-				return "", i
-			}
-			switch r[i] {
-			case '"':
-				j := skipDoubleQuote(r, i)
-				return string(r[i : j+1]), j + 1
-			case '`':
-				j := skipBacktick(r, i)
-				return string(r[i : j+1]), j + 1
-			default:
-				j := i
-				for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_' || r[j] == '$') {
-					j++
-				}
-				return string(r[i:j]), j
-			}
-		}()
+		part2, nj := readIdent()
 		if part2 == "" || strings.HasPrefix(strings.TrimSpace(string(r[nj:])), ".") {
 			return ""
 		}
@@ -302,10 +315,16 @@ func splitIdentParts(ref string) []string {
 		switch r[i] {
 		case '"':
 			j := skipDoubleQuote(r, i)
+			if j >= len(r) {
+				return nil
+			}
 			parts = append(parts, string(r[i:j+1]))
 			i = j + 1
 		case '`':
 			j := skipBacktick(r, i)
+			if j >= len(r) {
+				return nil
+			}
 			parts = append(parts, string(r[i:j+1]))
 			i = j + 1
 		default:

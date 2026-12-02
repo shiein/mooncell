@@ -15,15 +15,31 @@ import (
 // 运行环境没有 file_root 时文件步骤拒绝运行（fail closed，防误配置放开任意路径）。
 type fileRootKey struct{}
 
-// FileRootEntry 返回注入 Env 的键值对；root 为目录路径（内部规范化为绝对路径并解析符号链接）。
+// FileRootEntry 返回注入 Env 的键值对；root 为目录路径（内部规范化为绝对路径并解析已存在祖先的符号链接）。
 func FileRootEntry(root string) (any, any) {
 	if abs, err := filepath.Abs(root); err == nil {
-		if res, err2 := filepath.EvalSymlinks(abs); err2 == nil {
-			abs = res
-		}
-		root = abs
+		root = evalExistingAncestor(abs)
 	}
 	return fileRootKey{}, root
+}
+
+func evalExistingAncestor(path string) string {
+	var tail []string
+	cur := path
+	for {
+		if res, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return res
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func fileRootOf(env core.Env) (string, bool) {
@@ -48,6 +64,9 @@ func cleanRel(p string) (string, bool) {
 
 // withinRoot 报告 resolved（已规范化）是否位于 root（已规范化绝对路径）之内。
 func withinRoot(root, resolved string) bool {
+	if root == string(filepath.Separator) {
+		return strings.HasPrefix(resolved, root)
+	}
 	return resolved == root || strings.HasPrefix(resolved, root+string(filepath.Separator))
 }
 

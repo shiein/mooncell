@@ -266,13 +266,17 @@ export function SqlEditor({ value, onChange, height = 160, vars }) {
 // ---------------------------------------------------------------- 选择器
 
 let connCache = null;
+export const ReadOnlyContext = React.createContext(false);
+
 export function useConnections() {
+  const readOnly = React.useContext(ReadOnlyContext);
   const [list, setList] = React.useState(connCache);
   React.useEffect(() => {
+    if (readOnly) { setList((cur) => cur || []); return undefined; }
     let alive = true;
     etlApi.connections().then((l) => { connCache = l; if (alive) setList(l); }).catch(() => { if (alive) setList([]); });
     return () => { alive = false; };
-  }, []);
+  }, [readOnly]);
   return list;
 }
 export function forgetConnections() { connCache = null; }
@@ -293,22 +297,26 @@ export function dialectShort(t) {
 
 // TablePicker：schema + 表（来自连接元数据）；可手输。
 export function TablePicker({ connection, schema, table, onChange }) {
+  const readOnly = React.useContext(ReadOnlyContext);
   const [schemas, setSchemas] = React.useState(null);
   const [tables, setTables] = React.useState(null);
   const [err, setErr] = React.useState('');
   React.useEffect(() => {
     setSchemas(null); setErr('');
-    if (!connection) return;
+    if (!connection || readOnly) return;
     etlApi.schemas(connection).then((d) => setSchemas(d)).catch((e) => setErr(e.message));
-  }, [connection]);
+  }, [connection, readOnly]);
   React.useEffect(() => {
     setTables(null);
-    if (!connection) return;
+    if (!connection || readOnly) return;
     etlApi.tables(connection, schema).then((d) => setTables(d.tables || [])).catch((e) => setErr(e.message));
-  }, [connection, schema]);
+  }, [connection, schema, readOnly]);
   if (!connection) return <div className="field-hint">先选择连接</div>;
-  const schemaOpts = [{ value: '', label: schemas ? `默认（${schemas.default || '—'}）` : '加载中…' },
+  const schemaOpts = [{ value: '', label: readOnly ? (schema || '默认') : (schemas ? `默认（${schemas.default || '—'}）` : '加载中…') },
     ...((schemas && schemas.schemas) || []).map((s) => ({ value: s, label: s }))];
+  if (readOnly && schema && !schemaOpts.some((o) => o.value === schema)) {
+    schemaOpts.push({ value: schema, label: schema });
+  }
   return (
     <div className="etl-row2">
       <div>
@@ -317,7 +325,7 @@ export function TablePicker({ connection, schema, table, onChange }) {
       </div>
       <div>
         <label className="field-label">表</label>
-        <input className="input" list={`etl-tables-${connection}-${schema}`} value={table || ''} placeholder={tables ? `${tables.length} 张表` : '加载中…'}
+        <input className="input" list={`etl-tables-${connection}-${schema}`} value={table || ''} placeholder={readOnly ? '' : (tables ? `${tables.length} 张表` : '加载中…')}
           onChange={(e) => onChange({ schema, table: e.target.value })} />
         <datalist id={`etl-tables-${connection}-${schema}`}>
           {(tables || []).map((t) => <option key={t.name} value={t.name}>{t.kind === 'view' ? '视图' : '表'}</option>)}
@@ -329,9 +337,10 @@ export function TablePicker({ connection, schema, table, onChange }) {
 }
 
 export function useColumns(connection, schema, table) {
+  const readOnly = React.useContext(ReadOnlyContext);
   const [state, setState] = React.useState({ cols: null, indexes: [], error: '' });
   React.useEffect(() => {
-    if (!connection || !table) { setState({ cols: null, indexes: [], error: '' }); return; }
+    if (!connection || !table || readOnly) { setState({ cols: null, indexes: [], error: '' }); return; }
     let alive = true;
     const t = setTimeout(() => {
       etlApi.columns(connection, schema, table)
@@ -339,7 +348,7 @@ export function useColumns(connection, schema, table) {
         .catch((e) => { if (alive) setState({ cols: null, indexes: [], error: e.message }); });
     }, 300);
     return () => { alive = false; clearTimeout(t); };
-  }, [connection, schema, table]);
+  }, [connection, schema, table, readOnly]);
   return state;
 }
 

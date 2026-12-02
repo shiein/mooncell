@@ -57,8 +57,10 @@ type Workspace struct {
 	mu     sync.Mutex // 串行化同一工作台的请求（执行/提交/回滚）
 	// stmtMu/stmtCancel：当前语句取消函数，与 mu 分离。
 	// Cancel 接口不得获取 mu，否则与正在执行的 Execute 死锁。
-	stmtMu     sync.Mutex
-	stmtCancel context.CancelFunc
+	stmtMu        sync.Mutex
+	stmtCancel    context.CancelFunc
+	exportNextID  uint64
+	exportCancels map[uint64]context.CancelFunc
 }
 
 // setStmtCancel 登记当前语句的 cancel（调用方持有或不持有 ws.mu 均可）。
@@ -75,16 +77,43 @@ func (ws *Workspace) clearStmtCancel() {
 	ws.stmtMu.Unlock()
 }
 
-// cancelRunningStmt 取消当前正在执行的语句。不获取 ws.mu，可被 cancel API 安全调用。
+func (ws *Workspace) registerExportCancel(cancel context.CancelFunc) uint64 {
+	ws.stmtMu.Lock()
+	ws.exportNextID++
+	id := ws.exportNextID
+	if ws.exportCancels == nil {
+		ws.exportCancels = map[uint64]context.CancelFunc{}
+	}
+	ws.exportCancels[id] = cancel
+	ws.stmtMu.Unlock()
+	return id
+}
+
+func (ws *Workspace) unregisterExportCancel(id uint64) {
+	ws.stmtMu.Lock()
+	delete(ws.exportCancels, id)
+	ws.stmtMu.Unlock()
+}
+
+// cancelRunningStmt 取消当前正在执行的语句及在途导出。不获取 ws.mu，可被 cancel API 安全调用。
 // 返回是否确实触发了 cancel（false 表示当前无执行中的语句）。
 func (ws *Workspace) cancelRunningStmt() bool {
 	ws.stmtMu.Lock()
 	cancel := ws.stmtCancel
+	var ex []context.CancelFunc
+	for _, fn := range ws.exportCancels {
+		ex = append(ex, fn)
+	}
 	ws.stmtMu.Unlock()
-	if cancel == nil {
+	if cancel == nil && len(ex) == 0 {
 		return false
 	}
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
+	for _, fn := range ex {
+		fn()
+	}
 	return true
 }
 
@@ -433,14 +462,27 @@ func (wm *WorkspaceManager) ExecuteInWorkspace(ctx context.Context, ws *Workspac
 		ws.clearStmtCancel()
 		cancel()
 	}()
+	// 登记 cancel 后复核 closed，防与 Delete/Invalidate 竞态漏取消。
+	if err := ws.ensureOpenLocked(); err != nil {
+		return nil, &APIError{Code: "WORKSPACE_CLOSED", Message: err.Error()}
+	}
 	ctx = qctx
 
+	if !ws.AutoCommit && ws.TxState == TxFailed {
+		return nil, &APIError{
+			Code:    "TX_FAILED",
+			TxState: string(ws.TxState),
+			Message: "当前事务已失败，请先回滚后再执行",
+		}
+	}
+
+	dbType := dbTypeOfAdapter(ws.Adapter)
 	// 校验单语句
-	if err := ValidateSingleStatement(sqlText); err != nil {
+	if err := ValidateSingleStatementFor(dbType, sqlText); err != nil {
 		return nil, err
 	}
 
-	stmtType := ClassifySQL(sqlText)
+	stmtType := ClassifySQLFor(dbType, sqlText)
 	if stmtType.IsTransactionControl() {
 		return nil, fmt.Errorf("显式事务控制语句不允许，请使用工作台按钮")
 	}
@@ -705,6 +747,9 @@ func (wm *WorkspaceManager) CommitWorkspace(ws *Workspace) (workspaceStateSnapsh
 	ws.LastActivity = time.Now()
 	if ws.Tx == nil {
 		return snap, fmt.Errorf("无活动事务可提交")
+	}
+	if ws.TxState != TxActive {
+		return snap, fmt.Errorf("当前事务已失败，只能回滚，不能提交")
 	}
 	err := ws.Tx.Commit()
 	// database/sql：Commit 返回后事务已结束（成功或失败），必须释放计数与 cancel

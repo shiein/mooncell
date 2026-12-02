@@ -56,8 +56,16 @@ const testTimeout = 10 * time.Second
 // TestConnection 测试给定资源配置的连接。password 为明文密码。
 // 不使用连接池：临时打开 *sql.DB，测试后关闭。
 func TestConnection(r DataResource, password string) TestResult {
+	return TestConnectionContext(context.Background(), r, password)
+}
+
+// TestConnectionContext 支持请求级取消的连接测试。
+func TestConnectionContext(parentCtx context.Context, r DataResource, password string) TestResult {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, testTimeout)
 	defer cancel()
 
 	driverName := DriverName(r.DBType)
@@ -74,7 +82,7 @@ func TestConnection(r DataResource, password string) TestResult {
 		code := "OPEN_FAILED"
 		return TestResult{
 			ErrorCode: code,
-			Error:     formatConnError(code, err),
+			Error:     formatConnErrorWithSecret(code, err, password),
 			LatencyMs: time.Since(start).Milliseconds(),
 		}
 	}
@@ -89,7 +97,7 @@ func TestConnection(r DataResource, password string) TestResult {
 		return TestResult{
 			LatencyMs: time.Since(start).Milliseconds(),
 			ErrorCode: code,
-			Error:     formatConnError(code, err),
+			Error:     formatConnErrorWithSecret(code, err, password),
 		}
 	}
 
@@ -143,6 +151,21 @@ func serverInfoSQL(dbType string) (versionSQL, currentDBSQL string) {
 // testReadOnlyTx 测试数据库是否真正进入只读事务/会话。
 // 不使用 DDL/DML 探针：权限错误、语法错误不能证明只读生效，且部分数据库 DDL 可能隐式提交。
 func testReadOnlyTx(ctx context.Context, db *sql.DB, dbType string) bool {
+	if dbType == DriverDM {
+		// 达梦适配器在 Begin 中验证 RDONLY。顺序探测两次，验证单连接复用后依然为只读。
+		adapter := newDMAdapter(db, "")
+		for i := 0; i < 2; i++ {
+			tx, err := adapter.Begin(ctx, true)
+			if err != nil {
+				return false
+			}
+			if err := tx.Rollback(); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return false
@@ -164,14 +187,6 @@ func testReadOnlyTx(ctx context.Context, db *sql.DB, dbType string) bool {
 			err = tx.QueryRowContext(ctx, "SELECT @@tx_read_only").Scan(&state)
 		}
 		return err == nil && isReadOnlyState(state)
-	case DriverDM:
-		// DM 官方 V$SESSIONS.RDONLY 表示当前会话是否只读；SESSID() 返回当前连接 ID。
-		var state string
-		if err := tx.QueryRowContext(ctx,
-			"SELECT RDONLY FROM V$SESSIONS WHERE SESS_ID = SESSID()").Scan(&state); err != nil {
-			return false
-		}
-		return isReadOnlyState(state)
 	default:
 		return false
 	}
@@ -254,11 +269,19 @@ func ErrorDescription(code string) string {
 
 // formatConnError 组合稳定描述与脱敏驱动细节，便于用户排查（尤其达梦等中文错误）。
 func formatConnError(code string, err error) string {
+	return formatConnErrorWithSecret(code, err, "")
+}
+
+func formatConnErrorWithSecret(code string, err error, secret string) string {
 	base := ErrorDescription(code)
 	if err == nil {
 		return base
 	}
-	detail := sanitizeErrMsg(err.Error())
+	msg := err.Error()
+	if len(secret) >= 4 {
+		msg = strings.ReplaceAll(msg, secret, "***")
+	}
+	detail := sanitizeErrMsg(msg)
 	detail = strings.TrimSpace(detail)
 	if detail == "" {
 		return base

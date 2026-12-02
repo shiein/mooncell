@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pkg/sftp"
 )
 
 // InitUpload POST .../sessions/{sid}/uploads
@@ -39,6 +42,7 @@ func (s *Service) InitUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var body struct {
 		Directory string `json:"directory"`
 		Filename  string `json:"filename"`
@@ -49,7 +53,11 @@ func (s *Service) InitUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, "请求格式错误", false)
 		return
 	}
-	if body.Size <= 0 || body.Size > s.cfg.maxUploadBytes() {
+	if body.Size < 0 {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "文件大小无效", false)
+		return
+	}
+	if body.Size > s.cfg.maxUploadBytes() {
 		writeErr(w, http.StatusRequestEntityTooLarge, CodeTransferTooLarge, "文件大小超出上传上限", false)
 		return
 	}
@@ -82,8 +90,17 @@ func (s *Service) InitUpload(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	remotePath := joinRemote(dir, body.Filename)
-	if st, err := sc.Stat(remotePath); err == nil && st != nil && !body.Overwrite {
-		writeErr(w, http.StatusConflict, CodeRemoteTargetExists, "目标文件已存在", false)
+	if st, err := sc.Lstat(remotePath); err == nil && st != nil {
+		if !body.Overwrite {
+			writeErr(w, http.StatusConflict, CodeRemoteTargetExists, "目标文件已存在", false)
+			return
+		}
+		if !st.Mode().IsRegular() {
+			writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "覆盖仅支持普通文件，已保留原目标", false)
+			return
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "无法检查远端目标路径", true)
 		return
 	}
 
@@ -92,7 +109,7 @@ func (s *Service) InitUpload(w http.ResponseWriter, r *http.Request) {
 	tempName := uploadTempName(body.Filename, hex.EncodeToString(randB))
 	tempPath := path.Join(dir, tempName)
 
-	f, err := sc.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	f, err := sc.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "创建远端临时文件失败", true)
 		return
@@ -162,33 +179,30 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lock := s.uploadLock(tid)
-	lock.Lock()
-	defer lock.Unlock()
-
-	tr, found, err := getTransfer(s.db, tid)
-	if err != nil {
+	// 先快速校验归属、状态、有效期与 offset，再在锁外读取/校验分块请求体，避免慢请求长期占锁。
+	preTr, preFound, preErr := getTransfer(s.db, tid)
+	if preErr != nil {
 		writeErr(w, http.StatusInternalServerError, CodeDBError, "读取传输失败", true)
 		return
 	}
-	if !found || tr.Username != user || tr.ResourceID != resourceID {
+	if !preFound || preTr.Username != user || preTr.ResourceID != resourceID {
 		writeErr(w, http.StatusNotFound, CodeNotFound, "传输不存在", false)
 		return
 	}
-	if tr.State != TransferUploading {
+	if preTr.State != TransferUploading {
 		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输状态不可写入", false)
 		return
 	}
-	if offset != tr.TransferredSize {
-		if offset < tr.TransferredSize {
-			writeOK(w, map[string]any{"nextOffset": tr.TransferredSize, "transferredSize": tr.TransferredSize})
-			return
-		}
-		writeErrOffset(w, http.StatusConflict, CodeChunkOffsetMismatch, "分块 offset 不一致", tr.TransferredSize)
+	if preTr.ExpiresAt > 0 && preTr.ExpiresAt <= time.Now().UnixMilli() {
+		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输已过期，请丢弃后重新上传", false)
 		return
 	}
-	if _, err := s.reserveTransfer(tid, user); err != nil {
-		writeAPIError(w, err)
+	if offset != preTr.TransferredSize {
+		if offset < preTr.TransferredSize {
+			writeOK(w, map[string]any{"nextOffset": preTr.TransferredSize, "transferredSize": preTr.TransferredSize})
+			return
+		}
+		writeErrOffset(w, http.StatusConflict, CodeChunkOffsetMismatch, "分块 offset 不一致", preTr.TransferredSize)
 		return
 	}
 
@@ -206,10 +220,6 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, CodeValidation, "空分块", false)
 		return
 	}
-	if tr.TransferredSize+int64(len(buf)) > tr.ExpectedSize {
-		writeErr(w, http.StatusBadRequest, CodeValidation, "分块超出声明大小", false)
-		return
-	}
 
 	// 块校验：要求 X-Chunk-SHA256，防止静默损坏推进 offset。
 	want := strings.TrimSpace(r.Header.Get("X-Chunk-SHA256"))
@@ -224,6 +234,44 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lock := s.uploadLock(tid)
+	lock.Lock()
+	defer lock.Unlock()
+
+	tr, found, err := getTransfer(s.db, tid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, CodeDBError, "读取传输失败", true)
+		return
+	}
+	if !found || tr.Username != user || tr.ResourceID != resourceID {
+		writeErr(w, http.StatusNotFound, CodeNotFound, "传输不存在", false)
+		return
+	}
+	if tr.State != TransferUploading {
+		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输状态不可写入", false)
+		return
+	}
+	if tr.ExpiresAt > 0 && tr.ExpiresAt <= time.Now().UnixMilli() {
+		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输已过期，请丢弃后重新上传", false)
+		return
+	}
+	if offset != tr.TransferredSize {
+		if offset < tr.TransferredSize {
+			writeOK(w, map[string]any{"nextOffset": tr.TransferredSize, "transferredSize": tr.TransferredSize})
+			return
+		}
+		writeErrOffset(w, http.StatusConflict, CodeChunkOffsetMismatch, "分块 offset 不一致", tr.TransferredSize)
+		return
+	}
+	if tr.TransferredSize+int64(len(buf)) > tr.ExpectedSize {
+		writeErr(w, http.StatusBadRequest, CodeValidation, "分块超出声明大小", false)
+		return
+	}
+	if _, err := s.reserveTransfer(tid, user); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+
 	sc, err := sess.SFTP()
 	if err != nil {
 		writeAPIError(w, err)
@@ -235,6 +283,17 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+
+	// 写入前校验远端 part 文件未被外部截断/替换，防止 Seek 产生全 NUL 稀疏空洞。
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "读取远端临时文件状态失败", true)
+		return
+	}
+	if !st.Mode().IsRegular() || st.Size() != offset {
+		writeErr(w, http.StatusUnprocessableEntity, CodeRemotePartChanged, "远端临时文件状态或大小异常", false)
+		return
+	}
 
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "定位远端临时文件失败", true)
@@ -481,6 +540,10 @@ func (s *Service) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输状态不可完成", false)
 		return
 	}
+	if tr.ExpiresAt > 0 && tr.ExpiresAt <= time.Now().UnixMilli() {
+		writeErr(w, http.StatusConflict, CodeResourceChanged, "传输已过期，请丢弃后重新上传", false)
+		return
+	}
 	if tr.TransferredSize != tr.ExpectedSize {
 		writeErr(w, http.StatusBadRequest, CodeValidation, "上传未完成", false)
 		return
@@ -491,9 +554,9 @@ func (s *Service) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	st, err := sc.Stat(tr.RemoteTempPath)
-	if err != nil || st.Size() != tr.ExpectedSize {
-		writeErr(w, http.StatusUnprocessableEntity, CodeRemotePartChanged, "远端临时文件大小不一致", false)
+	st, err := sc.Lstat(tr.RemoteTempPath)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != tr.ExpectedSize {
+		writeErr(w, http.StatusUnprocessableEntity, CodeRemotePartChanged, "远端临时文件大小或类型异常", false)
 		return
 	}
 
@@ -525,35 +588,81 @@ func (s *Service) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	revertUploading := func() bool {
+		if stateErr := updateTransferState(s.db, tid, TransferUploading, now); stateErr != nil {
+			writeErr(w, http.StatusInternalServerError, CodeDBError, "恢复传输状态失败", true)
+			return false
+		}
+		return true
+	}
+	writeRenamePermissionDenied := func() {
+		if revertUploading() {
+			writeErr(w, http.StatusForbidden, CodeForbidden, "远端拒绝重命名，请检查目标目录和文件权限", false)
+		}
+	}
+	writeOverwriteError := func(err error) {
+		if !sftpRenameRejected(err) {
+			// 传输中断可能发生在服务器完成操作之后，留给重连恢复核对。
+			s.releaseTransfer(tid)
+			writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "覆盖重命名状态未明，请重新连接核对结果", true)
+			return
+		}
+		if errors.Is(err, os.ErrPermission) {
+			writeRenamePermissionDenied()
+			return
+		}
+		if revertUploading() {
+			writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "远端拒绝原子覆盖，已保留原文件", false)
+		}
+	}
+
 	if targetExists {
 		if err := sc.PosixRename(tr.RemoteTempPath, tr.RemotePath); err != nil {
-			if stateErr := updateTransferState(s.db, tid, TransferUploading, now); stateErr != nil {
-				writeErr(w, http.StatusInternalServerError, CodeDBError, "恢复传输状态失败", true)
-				return
-			}
-			writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp,
-				"远端不支持安全覆盖，已保留原文件", false)
+			writeOverwriteError(err)
 			return
 		}
 	} else {
-		// 非覆盖：仅用非原子 Rename。失败后必须重新 Stat，禁止降级 PosixRename
-		//（POSIX rename 有覆盖语义，会踩中 Stat→rename 竞态新建的同名文件）。
+		// 非覆盖：仅用非原子 Rename。允许覆盖且期间目标并发新建时再经 Lstat + Chmod + PosixRename 覆盖。
 		if err := sc.Rename(tr.RemoteTempPath, tr.RemotePath); err != nil {
-			if _, againErr := sc.Stat(tr.RemotePath); againErr == nil {
-				if stateErr := updateTransferState(s.db, tid, TransferUploading, now); stateErr != nil {
-					writeErr(w, http.StatusInternalServerError, CodeDBError, "恢复传输状态失败", true)
+			if !sftpRenameRejected(err) {
+				s.releaseTransfer(tid)
+				writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "重命名状态未明，请重新连接核对结果", true)
+				return
+			}
+			if errors.Is(err, os.ErrPermission) {
+				writeRenamePermissionDenied()
+				return
+			}
+			if again, againErr := sc.Lstat(tr.RemotePath); againErr == nil && again != nil {
+				if tr.Overwrite {
+					if !again.Mode().IsRegular() {
+						if revertUploading() {
+							writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "覆盖仅支持普通文件，已保留原目标", false)
+						}
+						return
+					}
+					if cerr := sc.Chmod(tr.RemoteTempPath, again.Mode().Perm()); cerr != nil {
+						if revertUploading() {
+							writeErr(w, http.StatusUnprocessableEntity, CodeAtomicReplaceUnsupp, "无法保留目标文件权限，已保留原文件", true)
+						}
+						return
+					}
+					if perr := sc.PosixRename(tr.RemoteTempPath, tr.RemotePath); perr != nil {
+						writeOverwriteError(perr)
+						return
+					}
+				} else {
+					if revertUploading() {
+						writeErr(w, http.StatusConflict, CodeRemoteTargetExists, "目标文件已存在且未允许覆盖", false)
+					}
 					return
 				}
-				writeErr(w, http.StatusConflict, CodeRemoteTargetExists,
-					"目标文件已存在且未允许覆盖", false)
+			} else {
+				if revertUploading() {
+					writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "重命名完成失败", true)
+				}
 				return
 			}
-			if stateErr := updateTransferState(s.db, tid, TransferUploading, now); stateErr != nil {
-				writeErr(w, http.StatusInternalServerError, CodeDBError, "恢复传输状态失败", true)
-				return
-			}
-			writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "重命名完成失败", true)
-			return
 		}
 	}
 
@@ -586,14 +695,24 @@ func (s *Service) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func sftpRenameRejected(err error) bool {
+	// pkg/sftp 将权限拒绝和路径不存在两种状态转换为 os 错误。
+	var statusErr *sftp.StatusError
+	return errors.As(err, &statusErr) || errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist)
+}
+
 // CancelUpload DELETE .../uploads/{tid}
 func (s *Service) CancelUpload(w http.ResponseWriter, r *http.Request) {
-	user, _, ok := userFromCtx(r)
+	user, role, ok := userFromCtx(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, CodeUnauthorized, "未登录", false)
 		return
 	}
 	resourceID := r.PathValue("id")
+	if _, err := RequireAccess(s.db, user, role, resourceID); err != nil {
+		writeAPIError(w, err)
+		return
+	}
 	sessionID := r.PathValue("sid")
 	tid := r.PathValue("tid")
 	sess := s.sessionFromRequest(r, sessionID, user, resourceID)
@@ -715,14 +834,10 @@ func (s *Service) releaseTransfer(tid string) {
 }
 
 func (s *Service) uploadLock(tid string) *sync.Mutex {
-	s.transferMu.Lock()
-	defer s.transferMu.Unlock()
-	// mutex 一旦发布便在 Service 生命周期内保持同一对象；删除后重建会让
-	// 仍持有旧指针的请求与新请求失去互斥。条目体积很小，随服务重启回收。
-	if s.uploadLocks[tid] == nil {
-		s.uploadLocks[tid] = &sync.Mutex{}
-	}
-	return s.uploadLocks[tid]
+	// 固定大小分段锁数组：保持 O(1) 有界内存且指针在 Service 生命周期内稳定。
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(tid))
+	return &s.uploadLocks[h.Sum32()%uint32(len(s.uploadLocks))]
 }
 
 func validSHA256Hex(s string) bool {

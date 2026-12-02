@@ -113,6 +113,23 @@ func (h *handlers) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// requireEditor 允许管理员或持有任一「编辑」授权的数据集成开发者。
+func (h *handlers) requireEditor(w http.ResponseWriter, r *http.Request) bool {
+	if isAdmin(r) {
+		return true
+	}
+	ok, err := h.s.st.HasAnyGrant(userOf(r), store.ModeEdit)
+	if err != nil {
+		failErr(w, err)
+		return false
+	}
+	if !ok {
+		fail(w, http.StatusForbidden, "forbidden", "该操作需要任一定义的编辑授权")
+		return false
+	}
+	return true
+}
+
 // grantScope 返回非管理员的授权映射 definition_id→mode；admin 返回 nil（不过滤）。
 func (h *handlers) grantScope(r *http.Request) map[string]string {
 	if isAdmin(r) {
@@ -267,6 +284,9 @@ func (in connInput) validate() error {
 }
 
 func (h *handlers) listConnections(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	list, err := h.s.st.ListConnections()
 	if err != nil {
 		failErr(w, err)
@@ -276,6 +296,9 @@ func (h *handlers) listConnections(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) getConnection(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	c, err := h.s.st.GetConnection(r.PathValue("id"))
 	if err != nil {
 		failErr(w, err)
@@ -418,11 +441,16 @@ func (h *handlers) handle(w http.ResponseWriter, r *http.Request) (*conn.Handle,
 }
 
 func (h *handlers) listSchemas(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	hd, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
-	list, err := hd.Dialect.ListSchemas(r.Context(), hd.DB, hd.Config)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	list, err := hd.Dialect.ListSchemas(ctx, hd.DB, hd.Config)
 	if err != nil {
 		fail(w, http.StatusBadGateway, "metadata", err.Error())
 		return
@@ -431,12 +459,17 @@ func (h *handlers) listSchemas(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) listTables(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	hd, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
 	schema := conn.EffectiveSchema(hd.Config, r.URL.Query().Get("schema"))
-	list, err := hd.Dialect.ListTables(r.Context(), hd.DB, schema)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	list, err := hd.Dialect.ListTables(ctx, hd.DB, schema)
 	if err != nil {
 		fail(w, http.StatusBadGateway, "metadata", err.Error())
 		return
@@ -445,12 +478,17 @@ func (h *handlers) listTables(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) listColumns(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	hd, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
 	t := conn.TableRef{Schema: conn.EffectiveSchema(hd.Config, r.URL.Query().Get("schema")), Name: r.URL.Query().Get("table")}
-	cols, err := hd.Dialect.Columns(r.Context(), hd.DB, t)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	cols, err := hd.Dialect.Columns(ctx, hd.DB, t)
 	if err != nil {
 		fail(w, http.StatusBadGateway, "metadata", err.Error())
 		return
@@ -463,7 +501,7 @@ func (h *handlers) listColumns(w http.ResponseWriter, r *http.Request) {
 	for i, c := range cols {
 		out[i] = colOut{ColumnMeta: c, Kind: hd.Dialect.FieldFor(c).Kind}
 	}
-	idx, _ := hd.Dialect.Indexes(r.Context(), hd.DB, t)
+	idx, _ := hd.Dialect.Indexes(ctx, hd.DB, t)
 	writeJSON(w, http.StatusOK, map[string]any{"table": t, "columns": out, "indexes": idx})
 }
 
@@ -712,7 +750,7 @@ func (h *handlers) updateDefinition(w http.ResponseWriter, r *http.Request) {
 	if in.Doc == nil {
 		in.Doc = cur.Doc
 	}
-	if in.Name == "" {
+	if strings.TrimSpace(in.Name) == "" {
 		in.Name = cur.Name
 	}
 	if err := checkDoc(cur.Kind, in.Doc); err != nil {
@@ -897,6 +935,9 @@ func (h *handlers) restoreVersion(w http.ResponseWriter, r *http.Request) {
 
 // validate 编译定义：问题 + 每条连线的字段 + 可见变量（设计器实时调用）。
 func (h *handlers) validate(w http.ResponseWriter, r *http.Request) {
+	if !h.requireEditor(w, r) {
+		return
+	}
 	var in struct {
 		Kind string          `json:"kind"`
 		Doc  json.RawMessage `json:"doc"`
@@ -937,7 +978,12 @@ func (h *handlers) validate(w http.ResponseWriter, r *http.Request) {
 			failErr(w, err)
 			return
 		}
-		host := &pipelineHost{s: h.s}
+		host := &pipelineHost{
+			s: h.s,
+			allowRef: func(id string) bool {
+				return modeRank(h.defMode(r, id)) >= modeRank(store.ModeUse)
+			},
+		}
 		plan := workflow.Compile(ctx, def, workflow.CompileOptions{Env: h.s.env(host)})
 		writeJSON(w, http.StatusOK, map[string]any{"problems": nonNil(plan.Problems), "vars": plan.VarKinds})
 	default:
@@ -1038,7 +1084,7 @@ func (h *handlers) listRuns(w http.ResponseWriter, r *http.Request) {
 // runDefID 取运行所属定义 ID（供授权校验）。
 func (h *handlers) runDefID(id string) (string, error) {
 	if a := h.s.runs.get(id); a != nil {
-		return a.run.DefinitionID, nil
+		return a.runSnapshot().DefinitionID, nil
 	}
 	run, err := h.s.st.GetRun(id)
 	if err != nil {
@@ -1067,21 +1113,39 @@ func (h *handlers) getRun(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
-	// 在途运行：用内存中的实时度量覆盖
-	if a := h.s.runs.get(id); a != nil {
+	// 在途运行：用内存中的实时度量覆盖，并补齐尚未落库的内存节点
+	a := h.s.runs.get(id)
+	if a != nil {
+		run = a.runSnapshot()
 		a.mu.Lock()
-		live := map[string]store.RunNode{}
+		live := make(map[string]store.RunNode, len(a.nodes))
 		for k, n := range a.nodes {
 			live[k] = n
 		}
 		a.mu.Unlock()
+		seen := make(map[string]bool, len(nodes))
 		for i, n := range nodes {
-			if l, ok := live[nodeKey(n.ParentNode, n.NodeID)]; ok {
+			k := nodeKey(n.ParentNode, n.NodeID)
+			seen[k] = true
+			if l, ok := live[k]; ok {
 				nodes[i] = l
 			}
 		}
+		var extra []store.RunNode
+		for k, l := range live {
+			if !seen[k] {
+				extra = append(extra, l)
+			}
+		}
+		sort.Slice(extra, func(i, j int) bool {
+			if extra[i].ParentNode != extra[j].ParentNode {
+				return extra[i].ParentNode < extra[j].ParentNode
+			}
+			return extra[i].NodeID < extra[j].NodeID
+		})
+		nodes = append(nodes, extra...)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run": run, "nodes": nodes, "live": h.s.runs.get(id) != nil})
+	writeJSON(w, http.StatusOK, map[string]any{"run": run, "nodes": nodes, "live": a != nil})
 }
 
 func (h *handlers) runLogs(w http.ResponseWriter, r *http.Request) {

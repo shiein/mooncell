@@ -136,6 +136,7 @@ function findStatementRange(source, cursor) {
   let start = 0;
   let state = 'normal';
   let dollarTag = '';
+  let blockDepth = 0;
   for (let i = 0; i < source.length; i += 1) {
     const c = source[i];
     const next = source[i + 1];
@@ -144,10 +145,19 @@ function findStatementRange(source, cursor) {
       continue;
     }
     if (state === 'block') {
-      if (c === '*' && next === '/') { state = 'normal'; i += 1; }
+      if (c === '/' && next === '*') { blockDepth += 1; i += 1; continue; }
+      if (c === '*' && next === '/') {
+        blockDepth -= 1;
+        i += 1;
+        if (blockDepth <= 0) {
+          blockDepth = 0;
+          state = 'normal';
+        }
+      }
       continue;
     }
     if (state === 'single') {
+      if (c === '\\' && next !== undefined) { i += 1; continue; }
       if (c === "'" && next === "'") { i += 1; continue; }
       if (c === "'") state = 'normal';
       continue;
@@ -169,8 +179,12 @@ function findStatementRange(source, cursor) {
       }
       continue;
     }
-    if (c === '-' && next === '-') { state = 'line'; i += 1; continue; }
-    if (c === '/' && next === '*') { state = 'block'; i += 1; continue; }
+    if ((c === '-' && next === '-') || c === '#') {
+      state = 'line';
+      if (c === '-') i += 1;
+      continue;
+    }
+    if (c === '/' && next === '*') { state = 'block'; blockDepth = 1; i += 1; continue; }
     if (c === "'") { state = 'single'; continue; }
     if (c === '"') { state = 'double'; continue; }
     if (c === '`') { state = 'backtick'; continue; }
@@ -244,6 +258,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
   const [structureState, setStructureState] = React.useState(null);
   const [importState, setImportState] = React.useState(null);
   const [exportState, setExportState] = React.useState(null);
+  const [exporting, setExporting] = React.useState(false);
   const [caps, setCaps] = React.useState({ ddlSupported: true, importSupported: true });
   const [treeCollapsed, setTreeCollapsed] = React.useState(false);
   const [treeWidth, setTreeWidth] = React.useState(() => Number(localStorage.getItem('mc_dr_tree_width')) || 280);
@@ -450,8 +465,10 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     if (!wsId) return;
     try {
       const d = await patchAutoCommit(resource.id, wsId, !autoCommit);
-      setAutoCommit(!!d.autoCommit);
+      const nextAC = !!d.autoCommit;
+      setAutoCommit(nextAC);
       setTxState(d.txState || 'none');
+      if (!nextAC) cancelAllEdits();
     } catch (e) {
       toast(e.message || '切换失败', { tone: 'error' });
     }
@@ -795,7 +812,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     try {
       const [structure, ddl] = await Promise.all([
         metadataStructure(resource.id, node.id),
-        fetchDDL(node).catch(() => ''),
+        caps.ddlSupported ? fetchDDL(node).catch(() => '') : Promise.resolve(''),
       ]);
       setStructureState({ node, structure, ddl, loading: false });
     } catch (e) {
@@ -901,7 +918,8 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
   };
 
   const doExport = async () => {
-    if (!wsId || !exportState) return;
+    if (!wsId || !exportState || exporting) return;
+    setExporting(true);
     try {
       const current = exportState.scope === 'current';
       if (current) {
@@ -928,6 +946,8 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
       setExportState(null);
     } catch (e) {
       toast(e.message || '导出失败', { tone: 'error' });
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -1135,7 +1155,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
               {canGridEdit && !hasPendingEdits ? (
                 <span style={{ fontSize: 11, color: 'var(--muted-fg)' }} title="双击行或点「编辑」">点行编辑 · 双击亦可</span>
               ) : null}
-              {hasPendingEdits ? (
+              {canGridEdit && hasPendingEdits ? (
                 <React.Fragment>
                   <span style={{ fontSize: 11, color: 'var(--muted-fg)' }}>
                     编辑中 {editingRows.size} 行{deletedRows.size ? ` · 删除 ${deletedRows.size}` : ''}
@@ -1313,22 +1333,24 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
         )}
       </Dialog>
 
-      <Dialog open={!!exportState} onClose={() => setExportState(null)} width={420} title="导出查询结果"
+      <Dialog open={!!exportState} onClose={() => { if (!exporting) setExportState(null); }} width={420} title="导出查询结果"
         desc="全量导出会重新执行最近一次成功的查询"
         foot={<React.Fragment>
-          <Btn variant="ghost" onClick={() => setExportState(null)}>取消</Btn>
-          <Btn variant="primary" icon="download" onClick={doExport}>导出</Btn>
+          <Btn variant="ghost" disabled={exporting} onClick={() => setExportState(null)}>取消</Btn>
+          <Btn variant="primary" icon="download" disabled={exporting} onClick={doExport}>
+            {exporting ? <Spinner size={13} /> : '导出'}
+          </Btn>
         </React.Fragment>}>
         {exportState ? <div className="dr-dialog-grid">
           <Field label="范围">
-            <select className="input" value={exportState.scope}
+            <select className="input" value={exportState.scope} disabled={exporting}
               onChange={(e) => setExportState((current) => ({ ...current, scope: e.target.value }))}>
               <option value="current">当前 {result?.returnedRows || 0} 行</option>
               <option value="all">全部结果</option>
             </select>
           </Field>
           <Field label="格式">
-            <select className="input" value={exportState.format}
+            <select className="input" value={exportState.format} disabled={exporting}
               onChange={(e) => setExportState((current) => ({ ...current, format: e.target.value }))}>
               <option value="csv">CSV</option>
               <option value="xlsx">XLSX</option>

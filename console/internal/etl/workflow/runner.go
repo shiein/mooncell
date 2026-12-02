@@ -163,7 +163,7 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 		}
 		st.ev.Status, st.ev.StartedAt = NodeRunning, time.Now().UnixMilli()
 		emit(st.ev)
-		go func() { done <- execute(ctx, st.pn, opts) }()
+		go func() { done <- execute(ctx, st.pn, opts, plan.VarKinds) }()
 	}
 
 	for len(ready) > 0 || running > 0 {
@@ -199,6 +199,9 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 				handled = false
 			}
 			if handled {
+				for k, v := range ev.Vars {
+					opts.Vars.Set(k, v)
+				}
 				opts.Log.Warn("「%s」失败，已按失败分支继续：%s", st.pn.Node.Name, ev.Error)
 				propagate(d.id, core.PortFailure, true)
 			} else {
@@ -233,10 +236,11 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 }
 
 // execute 运行单个作业项（含超时与重试）。
-func execute(ctx context.Context, pn *PlanNode, opts RunOptions) nodeDone {
+func execute(ctx context.Context, pn *PlanNode, opts RunOptions, varKinds map[string]core.Kind) nodeDone {
 	log := opts.Log.For(pn.Node.ID)
 	attempts := 1 + pn.Node.Retry.Max
 	var lastErr error
+	var lastOut Outcome
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
 			wait := time.Duration(pn.Node.Retry.BackoffSec) * time.Second
@@ -252,7 +256,7 @@ func execute(ctx context.Context, pn *PlanNode, opts RunOptions) nodeDone {
 		if pn.Node.TimeoutSec > 0 {
 			actx, cancel = context.WithTimeout(ctx, time.Duration(pn.Node.TimeoutSec)*time.Second)
 		}
-		ec := &ExecContext{RunID: opts.RunID, NodeID: pn.Node.ID, NodeName: pn.Node.Name, Attempt: attempt, Vars: opts.Vars, Log: log, Env: opts.Env}
+		ec := &ExecContext{RunID: opts.RunID, NodeID: pn.Node.ID, NodeName: pn.Node.Name, Attempt: attempt, Vars: opts.Vars, VarKinds: varKinds, Log: log, Env: opts.Env}
 		out, err := safeExecute(actx, pn, ec)
 		timedOut := actx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 		cancel()
@@ -266,6 +270,7 @@ func execute(ctx context.Context, pn *PlanNode, opts RunOptions) nodeDone {
 			}
 			return nodeDone{id: pn.Node.ID, ev: NodeEvent{Status: NodeSucceeded, Port: port, Attempt: attempt, Message: out.Message, Vars: out.Vars}}
 		}
+		lastOut = out
 		if timedOut {
 			err = fmt.Errorf("超时（%ds）：%w", pn.Node.TimeoutSec, err)
 		}
@@ -278,7 +283,7 @@ func execute(ctx context.Context, pn *PlanNode, opts RunOptions) nodeDone {
 			break
 		}
 	}
-	return nodeDone{id: pn.Node.ID, ev: NodeEvent{Status: NodeFailed, Port: core.PortFailure, Attempt: attempts, Error: lastErr.Error()}, err: lastErr}
+	return nodeDone{id: pn.Node.ID, ev: NodeEvent{Status: NodeFailed, Port: core.PortFailure, Attempt: attempts, Error: lastErr.Error(), Vars: lastOut.Vars}, err: lastErr}
 }
 
 func safeExecute(ctx context.Context, pn *PlanNode, ec *ExecContext) (out Outcome, err error) {

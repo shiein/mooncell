@@ -658,20 +658,7 @@ registerForm('pipeline', 'http_input', ({ cfg, set, ctx }) => {
         <Field label="超时（秒）"><input className="input" type="number" min="1" value={cfg.timeout || 60} onChange={(e) => set({ timeout: num(e.target.value, 60) })} /></Field>
       </div>
       <Field label="URL" hint="可用 ${变量}"><input className="input mono" value={cfg.url || ''} placeholder="https://…" onChange={(e) => set({ url: e.target.value })} /></Field>
-      <Section title="请求头">
-        <ListEditor
-          columns={[{ label: '名称' }, { label: '值' }]}
-          rows={Object.entries(cfg.headers || {}).map(([k, v]) => ({ k, v }))}
-          onChange={(rs) => set({ headers: Object.fromEntries(rs.filter((r) => r.k).map((r) => [r.k, r.v])) })}
-          onAdd={() => set({ headers: { ...(cfg.headers || {}), '': '' } })}
-          empty="无请求头"
-          renderRow={(r, up) => (
-            <React.Fragment>
-              <input className="input mono" value={r.k} placeholder="Authorization" onChange={(e) => up({ k: e.target.value })} />
-              <input className="input mono" value={r.v} placeholder="Bearer ${token}" onChange={(e) => up({ v: e.target.value })} />
-            </React.Fragment>
-          )} />
-      </Section>
+      <HeadersEditor map={cfg.headers || {}} onChange={(headers) => set({ headers })} />
       {cfg.method === 'POST' ? <Field label="正文（JSON）"><textarea className="input mono" rows={3} value={cfg.body || ''} onChange={(e) => set({ body: e.target.value })} /></Field> : null}
       <Field label="数据路径" hint="响应 JSON 中数组的点路径，如 data.rows；留空 = 根"><input className="input mono" value={cfg.dataPath || ''} onChange={(e) => set({ dataPath: e.target.value })} /></Field>
       <Section title="分页" hint="页码参数按页递增，返回不足页大小时停止；留空参数名 = 不分页">
@@ -699,15 +686,32 @@ registerForm('workflow', 'start', ({ ctx }) => (
   </div>
 ));
 
-// 请求头编辑器：map ↔ ListEditor 行。
+// 请求头编辑器：map ↔ 本地行状态（防止先填值或改名时因 key 暂时为空被滤掉）。
 function HeadersEditor({ map, onChange, title }) {
+  const toRows = (m) => Object.entries(m || {}).map(([k, v]) => ({ k, v: v ?? '' }));
+  const toMap = (rs) => Object.fromEntries(rs.filter((r) => r.k).map((r) => [r.k, r.v ?? '']));
+  const [rows, setRows] = React.useState(() => toRows(map));
+  const lastRef = React.useRef(JSON.stringify(map || {}));
+  React.useEffect(() => {
+    const raw = JSON.stringify(map || {});
+    if (raw !== lastRef.current) {
+      lastRef.current = raw;
+      setRows(toRows(map));
+    }
+  }, [map]);
+  const commit = (next) => {
+    setRows(next);
+    const obj = toMap(next);
+    lastRef.current = JSON.stringify(obj);
+    onChange(obj);
+  };
   return (
     <Section title={title || '请求头'}>
       <ListEditor
         columns={[{ label: '名称' }, { label: '值' }]}
-        rows={Object.entries(map || {}).map(([k, v]) => ({ k, v }))}
-        onChange={(rs) => onChange(Object.fromEntries(rs.filter((r) => r.k).map((r) => [r.k, r.v])))}
-        onAdd={() => onChange({ ...(map || {}), '': '' })}
+        rows={rows}
+        onChange={commit}
+        onAdd={() => setRows((cur) => [...cur, { k: '', v: '' }])}
         empty="无请求头"
         renderRow={(r, up) => (
           <React.Fragment>

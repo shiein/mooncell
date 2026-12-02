@@ -176,7 +176,7 @@ func (d *postgres) Indexes(ctx context.Context, q Querier, t TableRef) ([]IndexM
 func (d *postgres) TruncateSQL(t TableRef) string { return "TRUNCATE TABLE " + d.Qualified(t) }
 
 func (d *postgres) ProbeSQL(query string) string {
-	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + ") mc_probe WHERE 1=0"
+	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + "\n) mc_probe WHERE 1=0"
 }
 
 // UpsertSQL 生成 ON CONFLICT upsert（KingbaseES 同一语法，V008R003 真机验证）。

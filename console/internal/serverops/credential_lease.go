@@ -56,13 +56,18 @@ func (m *credentialLeaseManager) Store(username, loginSessionID, resourceID stri
 }
 
 func (m *credentialLeaseManager) Get(loginSessionID, resourceID string) ([]byte, bool) {
+	pw, _, ok := m.GetWithVersion(loginSessionID, resourceID)
+	return pw, ok
+}
+
+func (m *credentialLeaseManager) GetWithVersion(loginSessionID, resourceID string) ([]byte, uint64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	lease := m.leases[credentialLeaseKey(loginSessionID, resourceID)]
 	if lease == nil || len(lease.password) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
-	return cloneBytes(lease.password), true
+	return cloneBytes(lease.password), lease.version, true
 }
 
 func (m *credentialLeaseManager) deleteMatching(match func(*credentialLease) bool) {

@@ -210,6 +210,9 @@ func (w *tableWriter) flushRows(ctx context.Context, rows []core.Row, args []any
 	ncol := len(w.cols)
 	q := conn.InsertSQL(w.h.Dialect, w.table, w.names, 1)
 	written := make([]core.Row, 0, len(rows))
+	defer func() {
+		w.rc.Metrics.Output.Add(int64(len(written)))
+	}()
 	nonDataStreak := 0
 	for i, r := range rows {
 		tx, err := w.h.DB.BeginTx(ctx, nil)
@@ -223,6 +226,9 @@ func (w *tableWriter) flushRows(ctx context.Context, rows []core.Row, args []any
 			tx.Rollback()
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return written, ctx.Err()
+			}
 			if !conn.IsDataError(w.h.Dialect, err) {
 				nonDataStreak++
 				if nonDataStreak >= maxNonDataStreak {
@@ -239,7 +245,6 @@ func (w *tableWriter) flushRows(ctx context.Context, rows []core.Row, args []any
 		nonDataStreak = 0
 		written = append(written, r)
 	}
-	w.rc.Metrics.Output.Add(int64(len(written)))
 	w.rc.Log.Info("已提交 %d 行到 %s（%d 行被拒转错误输出）", len(written), w.table, len(rows)-len(written))
 	return written, nil
 }

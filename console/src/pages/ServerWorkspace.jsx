@@ -59,6 +59,13 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
+    setResource(null);
+    setSessionId(null);
+    setConnErr(null);
+    setShowPw(false);
+    setHostKeyBlock(null);
+    setTransfers([]);
+    autoConnectRef.current = null;
     getServerResource(resourceId)
       .then((r) => {
         if (!alive) return;
@@ -122,9 +129,12 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
     setHostKeyBlock(null);
   };
 
-  const onTransfer = React.useCallback((t) => {
+  const onTransfer = React.useCallback((t, replaceId) => {
     setTransfers((list) => {
-      const i = list.findIndex((x) => x.id === t.id);
+      let i = list.findIndex((x) => x.id === t.id);
+      if (i < 0 && replaceId) {
+        i = list.findIndex((x) => x.id === replaceId);
+      }
       if (i < 0) return [t, ...list].slice(0, 20);
       const next = list.slice();
       next[i] = t;
@@ -133,11 +143,16 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
   }, []);
 
   // 稳定回调：避免 TerminalPane 因父组件重渲染而重建 WebSocket/Shell
-  const onTerminalDisconnected = React.useCallback(() => {
+  const onTerminalDisconnected = React.useCallback((msg) => {
     setSessionId(null);
     setShowPw(false);
-    toast('会话已结束', { tone: 'warn' });
-  }, []);
+    if (msg && msg.code === 'MOONCELL_SESSION_EXPIRED') {
+      toast(msg.message || 'Mooncell 登录已过期，请重新登录', { tone: 'error' });
+      onLogout && onLogout();
+      return;
+    }
+    toast((msg && msg.message) || '会话已结束', { tone: msg && msg.type === 'error' ? 'error' : 'warn' });
+  }, [onLogout]);
 
   // 拖动分隔条
   const onDragStart = (e) => {

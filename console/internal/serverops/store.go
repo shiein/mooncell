@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode"
@@ -54,17 +55,20 @@ func validateHost(host string) error {
 	if len(host) > 253 {
 		return apiErr(CodeValidation, "主机地址过长", false)
 	}
-	// 拒绝 URL/路径/用户信息。
-	if strings.ContainsAny(host, "/\\@:?#") {
-		return apiErr(CodeValidation, "主机地址不能包含 URL 或路径字符", false)
-	}
 	if hasControl(host) {
 		return apiErr(CodeValidation, "主机地址含非法字符", false)
 	}
-	// IPv6 字面量允许方括号外的裸 IPv6（JoinHostPort 会处理）。
-	// 简单 hostname 规则：字母数字、点、连字符；或 IPv4/IPv6。
+	// 先尝试按 IP 字面量解析（支持裸 IPv6 与带 [] 的 IPv6）。
+	bare := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if addr, err := netip.ParseAddr(bare); err == nil && addr.Zone() == "" {
+		return nil
+	}
+	// 非 IP 字面量时：拒绝 URL/路径/userinfo/方括号/冒号，只允许 hostname 字符（字母、数字、点、连字符）。
+	if strings.ContainsAny(host, "/\\@:?#[]") {
+		return apiErr(CodeValidation, "主机地址不能包含 URL 或路径字符", false)
+	}
 	for _, r := range host {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == ':' || r == '[' || r == ']' {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r) {
 			continue
 		}
 		return apiErr(CodeValidation, "主机地址含非法字符", false)
@@ -183,6 +187,23 @@ func confirmHostKey(db *sql.DB, id, algo, sha256 string, expectedUpdatedAt, now 
 		return apiErr(CodeResourceChanged, "资源配置已变更，请重新探测后确认", true)
 	}
 	return nil
+}
+
+func listResourceTransferIDs(db *sql.DB, resourceID string) ([]string, error) {
+	rows, err := db.Query(`SELECT id FROM server_file_transfers WHERE resource_id = ?`, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func deleteResource(db *sql.DB, id string) error {

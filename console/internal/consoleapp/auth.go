@@ -40,6 +40,7 @@ type api struct {
 	draining         bool                  // 自更新 draining:置位后 tryBeginOp 拒绝新操作,等在飞清零再 self-exec 重启。busyMu 保护
 	requireTLSAgents bool                  // 开启后拒绝注册非 loopback 明文 Agent(security.require_tls_agents)
 	selfUpdateMu     sync.Mutex            // Console 自更新全局串行:固定临时路径 <exe>.new 不能被并发推送互相踩
+	agentBinMu       sync.Mutex            // 保护 Agent 升级包二进制与元数据 .json 的配对读写与原子替换
 	dataResSvc       *dataresource.Service // 数据资源模块服务（工作台事务回滚等）
 	serverOps        *serverops.Service    // 服务器运维（SSH/SFTP）；nil 表示未启用
 	etl              *etl.Service          // 数据集成；nil 表示未启用
@@ -55,6 +56,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 func (a *api) login(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +96,7 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -101,18 +107,22 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) logout(w http.ResponseWriter, r *http.Request) {
-	// 只清理当前浏览器登录会话的工作台、连接池、SSH 会话与凭据租约。
+	// 先删除数据库 session 再失效工作台/连接池/SSH 会话与凭据租约，防竞态重建。
+	var leaseID string
 	if sess, _, ok := a.currentSession(r); ok {
-		a.invalidateLoginSession(sess.LeaseID)
+		leaseID = sess.LeaseID
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		a.store.deleteSession(c.Value)
 	}
+	a.invalidateLoginSession(leaseID)
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0),
 	})

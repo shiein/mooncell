@@ -78,8 +78,12 @@ func walk(sql string, opts Options, onRef func(Ref) (string, error)) (string, er
 	for i < n {
 		c := sql[i]
 		switch {
+		case opts.DollarQuotes && (c == 'e' || c == 'E') && i+1 < n && sql[i+1] == '\'' && (i == 0 || (!isAlnum(sql[i-1]) && sql[i-1] != '_')):
+			j := skipQuoted(sql, i+1, '\'', true)
+			b.WriteString(sql[i:j])
+			i = j
 		case c == '\'' || c == '"' || c == '`':
-			j := skipQuoted(sql, i, c, opts.BackslashEscapes && c != '`')
+			j := skipQuoted(sql, i, c, opts.BackslashEscapes && c == '\'')
 			b.WriteString(sql[i:j])
 			i = j
 		case c == '-' && i+1 < n && sql[i+1] == '-':
@@ -90,13 +94,18 @@ func walk(sql string, opts Options, onRef func(Ref) (string, error)) (string, er
 			b.WriteString(sql[i : i+j])
 			i += j
 		case c == '/' && i+1 < n && sql[i+1] == '*':
-			j := strings.Index(sql[i+2:], "*/")
-			end := n
-			if j >= 0 {
-				end = i + 2 + j + 2
-			}
+			end := skipBlockComment(sql, i, opts.DollarQuotes)
 			b.WriteString(sql[i:end])
 			i = end
+		case c == '$' && opts.DollarQuotes && i+2 < n && sql[i+1] == '$' && sql[i+2] == '{' && strings.Contains(sql[i+2:], "$$"):
+			j, ok := skipDollarQuote(sql, i)
+			if ok {
+				b.WriteString(sql[i:j])
+				i = j
+				continue
+			}
+			b.WriteByte(c)
+			i++
 		case (c == '$' || c == '#') && i+2 < n && sql[i+1] == c && sql[i+2] == '{':
 			// 转义：$${ → ${，##{ → #{
 			b.WriteByte(c)
@@ -185,4 +194,115 @@ func skipDollarQuote(s string, i int) (int, bool) {
 
 func isAlnum(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func skipBlockComment(s string, i int, nested bool) int {
+	n := len(s)
+	if !nested {
+		if j := strings.Index(s[i+2:], "*/"); j >= 0 {
+			return i + 2 + j + 2
+		}
+		return n
+	}
+	depth := 1
+	j := i + 2
+	for j < n && depth > 0 {
+		if s[j] == '/' && j+1 < n && s[j+1] == '*' {
+			depth++
+			j += 2
+			continue
+		}
+		if s[j] == '*' && j+1 < n && s[j+1] == '/' {
+			depth--
+			j += 2
+			continue
+		}
+		j++
+	}
+	return j
+}
+
+// ValidateSingleStatement 校验 SQL 至多包含一条语句（忽略字符串、标识符与注释中的分号），
+// 并剔除末尾顶层分号，防止堆叠语句注入子查询探测。
+func ValidateSingleStatement(sql string, opts Options) (string, error) {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	hasCode := false
+	seenSemi := false
+	for i := 0; i < n; {
+		c := sql[i]
+		switch {
+		case opts.DollarQuotes && (c == 'e' || c == 'E') && i+1 < n && sql[i+1] == '\'' && (i == 0 || (!isAlnum(sql[i-1]) && sql[i-1] != '_')):
+			if seenSemi {
+				return "", fmt.Errorf("仅支持单条 SQL 语句")
+			}
+			hasCode = true
+			j := skipQuoted(sql, i+1, '\'', true)
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '\'' || c == '"' || c == '`':
+			if seenSemi {
+				return "", fmt.Errorf("仅支持单条 SQL 语句")
+			}
+			hasCode = true
+			j := skipQuoted(sql, i, c, opts.BackslashEscapes && c == '\'')
+			b.WriteString(sql[i:j])
+			i = j
+		case c == '-' && i+1 < n && sql[i+1] == '-':
+			j := strings.IndexByte(sql[i:], '\n')
+			if j < 0 {
+				j = n - i
+			}
+			b.WriteString(sql[i : i+j])
+			i += j
+		case c == '#' && opts.HashComments:
+			j := strings.IndexByte(sql[i:], '\n')
+			if j < 0 {
+				j = n - i
+			}
+			b.WriteString(sql[i : i+j])
+			i += j
+		case c == '/' && i+1 < n && sql[i+1] == '*':
+			end := skipBlockComment(sql, i, opts.DollarQuotes)
+			b.WriteString(sql[i:end])
+			i = end
+		case c == '$' && opts.DollarQuotes:
+			if j, ok := skipDollarQuote(sql, i); ok {
+				if seenSemi {
+					return "", fmt.Errorf("仅支持单条 SQL 语句")
+				}
+				hasCode = true
+				b.WriteString(sql[i:j])
+				i = j
+				continue
+			}
+			if seenSemi {
+				return "", fmt.Errorf("仅支持单条 SQL 语句")
+			}
+			hasCode = true
+			b.WriteByte(c)
+			i++
+		case c == ';':
+			if !hasCode || seenSemi {
+				return "", fmt.Errorf("仅支持单条有效 SQL 语句")
+			}
+			seenSemi = true
+			i++
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			b.WriteByte(c)
+			i++
+		default:
+			if seenSemi {
+				return "", fmt.Errorf("仅支持单条 SQL 语句")
+			}
+			hasCode = true
+			b.WriteByte(c)
+			i++
+		}
+	}
+	if !hasCode {
+		return "", fmt.Errorf("SQL 不能为空")
+	}
+	return strings.TrimSpace(b.String()), nil
 }

@@ -195,6 +195,7 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer release()
 		time.Sleep(500 * time.Millisecond)
+		// Exec 失败时当前进程仍要继续服务，因此保持数据库和子服务可用直到映像替换。
 		argv := append([]string{exe}, os.Args[1:]...)
 		log.Printf("[self-update] Console %s → %s,exec 新二进制就地重启", consoleVersion, version)
 		if err := syscall.Exec(exe, argv, os.Environ()); err != nil {

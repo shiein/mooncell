@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 
 	"mooncell/console/internal/etl/core"
@@ -236,11 +237,23 @@ func (s *Store) ListRunNodes(runID string) ([]RunNode, error) {
 			&n.Port, &n.Error, &smp, &n.StartedAt, &n.FinishedAt); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(m), &n.Metrics)
-		_ = json.Unmarshal([]byte(v), &n.OutputVars)
-		var es ErrorSample
-		if err := json.Unmarshal([]byte(smp), &es); err == nil && len(es.Rows) > 0 {
-			n.Samples = &es
+		if m != "" && m != "{}" && m != "null" {
+			if err := json.Unmarshal([]byte(m), &n.Metrics); err != nil {
+				log.Printf("[etl] 反序列化节点度量失败（run=%s node=%s）：%v", runID, n.NodeID, err)
+			}
+		}
+		if v != "" && v != "{}" && v != "null" {
+			if err := json.Unmarshal([]byte(v), &n.OutputVars); err != nil {
+				log.Printf("[etl] 反序列化节点输出变量失败（run=%s node=%s）：%v", runID, n.NodeID, err)
+			}
+		}
+		if smp != "" && smp != "{}" && smp != "null" {
+			var es ErrorSample
+			if err := json.Unmarshal([]byte(smp), &es); err != nil {
+				log.Printf("[etl] 反序列化节点错误样本失败（run=%s node=%s）：%v", runID, n.NodeID, err)
+			} else if len(es.Rows) > 0 {
+				n.Samples = &es
+			}
 		}
 		out = append(out, n)
 	}

@@ -2,10 +2,12 @@ package core
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,12 @@ func (v Value) MarshalJSON() ([]byte, error) {
 	out := valueJSON{Kind: v.Kind}
 	switch x := v.V.(type) {
 	case nil:
+	case int64:
+		if x < -9007199254740991 || x > 9007199254740991 {
+			out.Value = strconv.FormatInt(x, 10)
+		} else {
+			out.Value = x
+		}
 	case time.Time:
 		out.Value = x.Format(time.RFC3339Nano)
 	case decimal.Decimal:
@@ -63,7 +71,16 @@ func (v *Value) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	if in.Kind == KindBinary {
-		return fmt.Errorf("二进制变量不支持 JSON 传入")
+		var s string
+		if err := json.Unmarshal(in.Value, &s); err != nil {
+			return fmt.Errorf("二进制变量值格式错误：%w", err)
+		}
+		raw, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			return fmt.Errorf("二进制变量 Base64 解码失败：%w", err)
+		}
+		v.V = raw
+		return nil
 	}
 	// UseNumber：整数/精确小数从原始数字文本转换，避免经 float64 丢精度。
 	dec := json.NewDecoder(bytes.NewReader(in.Value))

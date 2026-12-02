@@ -1,11 +1,13 @@
 package agentapp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,8 +19,16 @@ import (
 func pm2EcoPath(binPath string) string { return binPath + ".pm2.json" }
 
 func pm2(args ...string) (string, error) {
-	out, err := exec.Command("pm2", args...).CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("pm2", args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	if err != nil && out == "" {
+		return strings.TrimSpace(stderr.String()), err
+	}
+	return out, err
 }
 
 // pm2Adopt 判断是否为「接管已有进程」模式:配置带 pm2Name 即接管(只 restart 用户已有进程,不写 ecosystem)。
@@ -170,7 +180,16 @@ func writePm2Eco(cfg DeployConfig) (string, error) {
 		return "", err
 	}
 	path := pm2EcoPath(cfg.BinPath)
-	return path, os.WriteFile(path, b, 0644)
+	return path, atomicWrite(path, b, 0o600)
+}
+
+func parsePm2PidOnline(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if pid, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && pid > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // pm2Online 查进程是否在 pm2 中运行(pid 非空且非 0)。name 为已解析的 pm2 进程名(托管名或接管名)。
@@ -179,8 +198,7 @@ func pm2Online(name string) bool {
 	if err != nil {
 		return false
 	}
-	p := strings.TrimSpace(out)
-	return p != "" && p != "0"
+	return parsePm2PidOnline(out)
 }
 
 // 进程态轮询预算:pm2 托管的慢启动进程(尤其 Java/JVM;接管模式 restart 时旧实例端口可能未及时释放,
@@ -364,7 +382,11 @@ func (a *agent) rollbackPm2(cfg DeployConfig, bkDir string) ([]string, bool) {
 	} else {
 		ecoBak := filepath.Join(bkDir, "ecosystem.json")
 		if fileExists(ecoBak) {
-			if err := copyFile(ecoBak, pm2EcoPath(cfg.BinPath), 0644); err != nil {
+			rawEco, rerr := os.ReadFile(ecoBak)
+			if rerr != nil {
+				return append(rlog, "读取 ecosystem 备份失败: "+rerr.Error()), false
+			}
+			if err := atomicWrite(pm2EcoPath(cfg.BinPath), rawEco, 0o600); err != nil {
 				return append(rlog, "还原 ecosystem 失败: "+err.Error()), false
 			}
 			rlog = append(rlog, "还原 ecosystem 配置")

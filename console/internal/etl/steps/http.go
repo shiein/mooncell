@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,8 +60,8 @@ func init() {
 		Infer: func(ic *core.InferContext, c *HTTPInputConfig) error {
 			if strings.TrimSpace(c.URL) == "" {
 				ic.Errorf("url", "url_required", "请填写 URL")
-			} else if u, err := url.ParseRequestURI(expandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" {
-				ic.Errorf("url", "url", "URL 无效")
+			} else if u, err := url.ParseRequestURI(expandVars(c.URL, func(string) (any, bool) { return "x", true })); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				ic.Errorf("url", "url", "URL 无效（仅支持 http/https）")
 			}
 			for _, v := range httpVars(c) {
 				if _, ok := ic.VarKinds[v]; !ok {
@@ -97,15 +98,19 @@ func init() {
 			if timeout <= 0 {
 				timeout = 60
 			}
-			cli := core.GuardedHTTPClient(rc.Env, time.Duration(timeout)*time.Second)
 			resolve := func(name string) (any, bool) {
 				v, ok := rc.Vars.Get(name)
 				if !ok {
 					return nil, false
 				}
+				if v.V == nil {
+					return "", true
+				}
 				return core.FormatValue(v.V), true
 			}
 			return core.RunnerFunc(func(ctx context.Context) error {
+				cli := core.GuardedHTTPClient(rc.Env, time.Duration(timeout)*time.Second)
+				defer cli.CloseIdleConnections()
 				em := rc.Emitter(core.PortMain)
 				page, start, maxPages := 1, 1, 1
 				var pg *HTTPPage
@@ -129,7 +134,12 @@ func init() {
 					for _, e := range elems {
 						row, rerr := httpRow(e, s, paths, opts)
 						if rerr != nil {
-							if err := rc.Reject(ctx, padRow(row, s.Len()), rerr, ""); err != nil {
+							field := ""
+							var re *core.RowError
+							if errors.As(rerr, &re) {
+								field = re.Field
+							}
+							if err := rc.Reject(ctx, padRow(row, s.Len()), rerr, field); err != nil {
 								return err
 							}
 							continue
@@ -139,7 +149,7 @@ func init() {
 							return err
 						}
 					}
-					if pg == nil || (pg.Size > 0 && len(elems) < pg.Size) {
+					if len(elems) == 0 || pg == nil || (pg.Size > 0 && len(elems) < pg.Size) {
 						break
 					}
 				}
@@ -168,7 +178,48 @@ func splitPath(p string) []string {
 	if p == "" || p == "$" {
 		return nil
 	}
-	return strings.Split(strings.TrimPrefix(p, "$."), ".")
+	p = strings.TrimPrefix(p, "$.")
+	p = strings.TrimPrefix(p, "$")
+	var segs []string
+	for _, part := range strings.Split(p, ".") {
+		if part == "" {
+			continue
+		}
+		for len(part) > 0 {
+			i := strings.IndexByte(part, '[')
+			if i < 0 {
+				segs = append(segs, part)
+				break
+			}
+			if i > 0 {
+				segs = append(segs, part[:i])
+			}
+			j := strings.IndexByte(part[i:], ']')
+			if j < 0 {
+				segs = append(segs, part[i:])
+				break
+			}
+			segs = append(segs, part[i+1:i+j])
+			part = part[i+j+1:]
+		}
+	}
+	return segs
+}
+
+func redactHTTPURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return oneLine(raw)
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			q.Set(k, "***")
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 // jsonPath 按点路径取值：map 段取键、数组段取数字下标；取不到返回 (nil,false)。
@@ -211,8 +262,12 @@ func fetch(ctx context.Context, rc *core.RunContext, cli *http.Client, c *HTTPIn
 			var obj map[string]any
 			if body == "" {
 				obj = map[string]any{}
-			} else if err := json.Unmarshal([]byte(body), &obj); err != nil {
-				return nil, fmt.Errorf("POST 正文不是 JSON 对象，无法注入分页参数：%w", err)
+			} else {
+				dec := json.NewDecoder(strings.NewReader(body))
+				dec.UseNumber()
+				if err := dec.Decode(&obj); err != nil {
+					return nil, fmt.Errorf("POST 正文不是 JSON 对象，无法注入分页参数：%w", err)
+				}
 			}
 			obj[pg.Param] = page
 			if pg.SizeParam != "" {
@@ -232,15 +287,19 @@ func fetch(ctx context.Context, rc *core.RunContext, cli *http.Client, c *HTTPIn
 	if method == "POST" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	rc.Log.Detail("请求 %s %s", method, oneLine(u))
+	rc.Log.Detail("请求 %s %s", method, redactHTTPURL(u))
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求失败：%w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	const maxHTTPBody = 64 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody+1))
 	if err != nil {
 		return nil, fmt.Errorf("读响应失败：%w", err)
+	}
+	if len(data) > maxHTTPBody {
+		return nil, fmt.Errorf("响应体超过 %d MiB 上限", maxHTTPBody>>20)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d：%s", resp.StatusCode, oneLine(string(data)))

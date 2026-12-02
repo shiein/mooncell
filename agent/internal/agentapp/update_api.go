@@ -89,7 +89,18 @@ func (a *agent) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有自更新进行中,请稍后重试"})
 		return
 	}
-	defer a.selfUpdateMu.Unlock()
+	draining, restartScheduled := false, false
+	release := func() {
+		if draining {
+			a.endDrain()
+		}
+		a.selfUpdateMu.Unlock()
+	}
+	defer func() {
+		if !restartScheduled {
+			release()
+		}
+	}()
 
 	// drain 门禁:进入 draining 拒绝新的部署/还原/启停/下线,再等在飞操作清零——
 	// self-exec 替换二进制并重启会中断在飞部署,留半完成状态。selfUpdateMu 与 lockApp 各管一摊,
@@ -98,7 +109,7 @@ func (a *agent) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有自更新进行中,请稍后重试"})
 		return
 	}
-	defer a.endDrain() // 失败/未重启时恢复;成功 self-exec 不返回,draining 随进程消失
+	draining = true
 	if !a.waitDrained(selfUpdateDrainTimeout) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "有部署/还原/启停/下线在进行中,请稍后再自更新"})
 		return
@@ -194,7 +205,10 @@ func (a *agent) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 延迟 self-exec:先让 200 回到 Console,再用新二进制就地重启(同 PID,端口在新映像启动时重新 bind)。
+	// 这段时间仍持有 selfUpdateMu 与 draining 门禁，直到 exec 失败并回滚后才释放。
+	restartScheduled = true
 	go func() {
+		defer release()
 		time.Sleep(500 * time.Millisecond)
 		argv := append([]string{exe}, os.Args[1:]...)
 		log.Printf("[self-update] %s → %s,exec 新二进制就地重启", agentVersion, version)

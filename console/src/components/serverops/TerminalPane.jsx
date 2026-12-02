@@ -93,23 +93,28 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
-      // 键盘输入：直达 ws.send，不经 Promise 链（低延迟关键路径）。
+      // 键盘输入：直达 ws.send，不经 Promise 链（低延迟关键路径）；大粘贴切片分帧防超 WS 上限。
       // ZMODEM 大块发送：串行 + 背压，避免撑爆 bufferedAmount。
       const textEnc = new TextEncoder();
+      const WS_CHUNK_BYTES = 16 * 1024;
       let binarySendChain = Promise.resolve();
       const sendBinaryBackpressured = (u8) => {
         const data = u8.slice();
         const send = async () => {
-          while (!disposed && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 512 * 1024) {
-            await new Promise((resolve) => setTimeout(resolve, 8));
+          for (let off = 0; off < data.length; off += WS_CHUNK_BYTES) {
+            while (!disposed && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > 512 * 1024) {
+              await new Promise((resolve) => setTimeout(resolve, 8));
+            }
+            if (disposed || ws.readyState !== WebSocket.OPEN) {
+              throw new Error('终端连接已关闭');
+            }
+            const end = Math.min(off + WS_CHUNK_BYTES, data.length);
+            ws.send(off === 0 && end === data.length ? data : data.subarray(off, end));
           }
-          if (disposed || ws.readyState !== WebSocket.OPEN) {
-            throw new Error('终端连接已关闭');
-          }
-          ws.send(data);
         };
-        binarySendChain = binarySendChain.then(send);
-        return binarySendChain;
+        const p = binarySendChain.then(send);
+        binarySendChain = p.catch(() => {});
+        return p;
       };
       const sendBinary = sendBinaryBackpressured;
 
@@ -192,13 +197,14 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
 
       term.onData((data) => {
         if (ws.readyState !== WebSocket.OPEN) return;
-        // ZMODEM 进行中也允许 Ctrl+C 等；大流量时仍走背压路径
-        if (zmBridge && zmBridge.isBusy()) {
-          sendBinaryBackpressured(textEnc.encode(data)).catch(() => {});
+        const encoded = textEnc.encode(data);
+        // ZMODEM 进行中或大段粘贴：切片分帧并走背压队列，防止超过 WS 帧上限或阻塞。
+        if ((zmBridge && zmBridge.isBusy()) || encoded.length > WS_CHUNK_BYTES) {
+          sendBinaryBackpressured(encoded).catch(() => {});
           return;
         }
         try {
-          ws.send(textEnc.encode(data));
+          ws.send(encoded);
         } catch (_) { /* ignore */ }
       });
 

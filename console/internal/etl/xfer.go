@@ -55,6 +55,14 @@ type exportRef struct {
 // docRefs 扫描 doc.nodes[].config 的引用字段（connection / pipeline / workflow），
 // 返回去重后的连接 ID 与定义 ID（保持出现顺序）。
 func docRefs(doc json.RawMessage) (connIDs, defIDs []string) {
+	cIDs, refs := docRefKinds(doc)
+	for _, r := range refs {
+		defIDs = append(defIDs, r.ID)
+	}
+	return cIDs, defIDs
+}
+
+func docRefKinds(doc json.RawMessage) (connIDs []string, defRefs []exportRef) {
 	var d struct {
 		Nodes []struct {
 			Config map[string]json.RawMessage `json:"config"`
@@ -73,13 +81,13 @@ func docRefs(doc json.RawMessage) (connIDs, defIDs []string) {
 			connIDs = append(connIDs, id)
 		}
 		for _, k := range []string{"pipeline", "workflow"} {
-			if id := str(n.Config[k]); id != "" && !seen["d:"+id] {
-				seen["d:"+id] = true
-				defIDs = append(defIDs, id)
+			if id := str(n.Config[k]); id != "" && !seen["d:"+k+":"+id] {
+				seen["d:"+k+":"+id] = true
+				defRefs = append(defRefs, exportRef{ID: id, Kind: k})
 			}
 		}
 	}
-	return connIDs, defIDs
+	return connIDs, defRefs
 }
 
 // stripExportSecrets 移除 notify 凭据密文：密文 AAD 绑定原定义 ID，
@@ -126,6 +134,9 @@ func parseExport(raw json.RawMessage) (exportDoc, error) {
 	}
 	if ex.Definition.Kind != "pipeline" && ex.Definition.Kind != "workflow" {
 		return ex, fmt.Errorf("未知定义类型 %q", ex.Definition.Kind)
+	}
+	if strings.TrimSpace(ex.Definition.Name) == "" {
+		return ex, errors.New("定义名称不能为空")
 	}
 	if err := checkDoc(ex.Definition.Kind, ex.Definition.Doc); err != nil {
 		return ex, fmt.Errorf("文档校验失败：%w", err)
@@ -280,9 +291,19 @@ func (h *handlers) analyzeImport(ex exportDoc) (map[string]any, error) {
 	for _, d := range defs {
 		defByKey[d.Kind+"/"+strings.ToLower(d.Name)] = d
 	}
-	connItems := []importItem{}
+	connMeta := map[string]exportConn{}
 	for _, c := range ex.References.Connections {
-		it := importItem{ID: c.ID, Name: c.Name, DBType: c.DBType}
+		connMeta[c.ID] = c
+	}
+	defMeta := map[string]exportRef{}
+	for _, dr := range ex.References.Definitions {
+		defMeta[dr.ID] = dr
+	}
+	authConnIDs, authDefRefs := docRefKinds(ex.Definition.Doc)
+	connItems := []importItem{}
+	for _, cid := range authConnIDs {
+		c := connMeta[cid]
+		it := importItem{ID: cid, Name: c.Name, DBType: c.DBType}
 		if c.Name != "" {
 			if m, ok := connByName[strings.ToLower(c.Name)]; ok {
 				it.Matched = &importMatch{ID: m.ID, Name: m.Name}
@@ -291,10 +312,11 @@ func (h *handlers) analyzeImport(ex exportDoc) (map[string]any, error) {
 		connItems = append(connItems, it)
 	}
 	defItems := []importItem{}
-	for _, dr := range ex.References.Definitions {
-		it := importItem{ID: dr.ID, Name: dr.Name, Kind: dr.Kind}
-		if dr.Name != "" {
-			if m, ok := defByKey[dr.Kind+"/"+strings.ToLower(dr.Name)]; ok {
+	for _, dr := range authDefRefs {
+		meta := defMeta[dr.ID]
+		it := importItem{ID: dr.ID, Name: meta.Name, Kind: dr.Kind}
+		if meta.Name != "" {
+			if m, ok := defByKey[dr.Kind+"/"+strings.ToLower(meta.Name)]; ok {
 				it.Matched = &importMatch{ID: m.ID, Name: m.Name}
 			}
 		}
@@ -377,11 +399,20 @@ func (h *handlers) importDefinition(w http.ResponseWriter, r *http.Request) {
 		connByID[c.ID] = c
 		connByName[strings.ToLower(c.Name)] = c
 	}
-	connMap := map[string]string{}
+	connMeta := map[string]exportConn{}
 	for _, c := range ex.References.Connections {
-		if c.Name != "" {
+		connMeta[c.ID] = c
+	}
+	defMeta := map[string]exportRef{}
+	for _, dr := range ex.References.Definitions {
+		defMeta[dr.ID] = dr
+	}
+	authConnIDs, authDefRefs := docRefKinds(ex.Definition.Doc)
+	connMap := map[string]string{}
+	for _, cid := range authConnIDs {
+		if c, ok := connMeta[cid]; ok && c.Name != "" {
 			if m, ok := connByName[strings.ToLower(c.Name)]; ok {
-				connMap[c.ID] = m.ID
+				connMap[cid] = m.ID
 			}
 		}
 	}
@@ -399,23 +430,30 @@ func (h *handlers) importDefinition(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
-	defByID := map[string]bool{}
+	defKindByID := map[string]string{}
 	defByKey := map[string]string{}
 	for _, d := range defs {
-		defByID[d.ID] = true
+		defKindByID[d.ID] = d.Kind
 		defByKey[d.Kind+"/"+strings.ToLower(d.Name)] = d.ID
 	}
+	authDefKind := map[string]string{}
 	defMap := map[string]string{}
-	for _, dr := range ex.References.Definitions {
-		if dr.Name != "" {
-			if id, ok := defByKey[dr.Kind+"/"+strings.ToLower(dr.Name)]; ok {
+	for _, dr := range authDefRefs {
+		authDefKind[dr.ID] = dr.Kind
+		if meta, ok := defMeta[dr.ID]; ok && meta.Name != "" {
+			if id, ok := defByKey[dr.Kind+"/"+strings.ToLower(meta.Name)]; ok {
 				defMap[dr.ID] = id
 			}
 		}
 	}
-	for _, to := range in.DefinitionMap {
-		if !defByID[to] {
+	for from, to := range in.DefinitionMap {
+		gotKind, ok := defKindByID[to]
+		if !ok {
 			failErr(w, fmt.Errorf("映射的目标定义不存在：%s", to))
+			return
+		}
+		if wantKind := authDefKind[from]; wantKind != "" && gotKind != wantKind {
+			failErr(w, fmt.Errorf("映射的目标定义类型不符（期望 %s，实际 %s）：%s", wantKind, gotKind, to))
 			return
 		}
 	}

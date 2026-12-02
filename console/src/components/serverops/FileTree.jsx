@@ -41,7 +41,6 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
   const fileInputRef = React.useRef(null);
   const resumeInputRef = React.useRef(null);
   const resumeTargetRef = React.useRef(null);
-  const abortRef = React.useRef(false);
 
   const load = React.useCallback(async (p) => {
     if (!sessionId) return;
@@ -102,14 +101,13 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
   };
 
   /** 从 offset 续传/上传公共循环；失败时保留远端 part（不自动 cancel）。 */
-  const runChunks = async (file, transferId, startOffset, chunkSize, transfer) => {
+  const runChunks = async (file, transferId, startOffset, chunkSize, transfer, ctrl) => {
     let offset = startOffset;
+    let mismatchCount = 0;
     while (offset < file.size) {
-      if (abortRef.current) {
-        // 用户明确取消才删远端 part
+      if (ctrl.aborted) {
         await cancelServerUpload(resourceId, sessionId, transferId);
-        transfer.state = 'cancelled';
-        onTransfer && onTransfer({ ...transfer });
+        onTransfer && onTransfer({ ...transfer, state: 'cancelled' });
         return false;
       }
       // 每次循环按当前权威 offset 重新切片，避免 OFFSET_MISMATCH 后复用旧 blob。
@@ -120,39 +118,58 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
       let tries = 0;
       let advanced = false;
       while (!advanced) {
+        if (ctrl.aborted) {
+          await cancelServerUpload(resourceId, sessionId, transferId);
+          onTransfer && onTransfer({ ...transfer, state: 'cancelled' });
+          return false;
+        }
         try {
           const res = await uploadServerChunk(resourceId, sessionId, transferId, offset, blob, hex);
           offset = res.nextOffset != null ? res.nextOffset : end;
-          transfer.transferred = offset;
-          onTransfer && onTransfer({ ...transfer });
+          mismatchCount = 0;
+          transfer = { ...transfer, transferred: offset };
+          onTransfer && onTransfer(transfer);
           advanced = true;
         } catch (err) {
           tries++;
           if (err.code === 'CHUNK_OFFSET_MISMATCH' && err.nextOffset != null) {
-            // 跳出内层，用新 offset 重新 slice
+            mismatchCount++;
+            if (mismatchCount > 5) throw err;
+            await new Promise((r) => setTimeout(r, 200 * mismatchCount));
             offset = err.nextOffset;
             break;
           }
-          if (tries >= 3) throw err;
+          if (err.retryable === false || (err.status >= 400 && err.status < 500 && !err.retryable) || tries >= 3) {
+            throw err;
+          }
           await new Promise((r) => setTimeout(r, 500 * tries));
         }
       }
     }
+    if (ctrl.aborted) {
+      await cancelServerUpload(resourceId, sessionId, transferId);
+      onTransfer && onTransfer({ ...transfer, state: 'cancelled' });
+      return false;
+    }
     await completeServerUpload(resourceId, sessionId, transferId);
-    transfer.state = 'completed';
-    transfer.transferred = file.size;
-    onTransfer && onTransfer({ ...transfer });
+    onTransfer && onTransfer({ ...transfer, state: 'completed', transferred: file.size });
     return true;
   };
 
-  const uploadOne = async (file, overwrite) => {
-    const transfer = {
-      id: 'local-' + Date.now(),
+  const uploadOne = async (file, overwrite, batchCtrl) => {
+    const ctrl = { aborted: false };
+    if (batchCtrl) batchCtrl.currentCtrl = ctrl;
+    const localId = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    let transfer = {
+      id: localId,
       name: file.name,
       size: file.size,
       transferred: 0,
       state: 'uploading',
-      cancel: () => { abortRef.current = true; },
+      cancel: () => {
+        ctrl.aborted = true;
+        if (batchCtrl) batchCtrl.aborted = true;
+      },
     };
     onTransfer && onTransfer(transfer);
 
@@ -165,13 +182,18 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
         overwrite: !!overwrite,
       });
       transferId = init.transferId;
-      transfer.id = transferId;
+      transfer = { ...transfer, id: transferId };
+      onTransfer && onTransfer(transfer, localId);
+      if (ctrl.aborted) {
+        await cancelServerUpload(resourceId, sessionId, transferId);
+        onTransfer && onTransfer({ ...transfer, state: 'cancelled' });
+        return;
+      }
       const chunkSize = init.chunkSize || (8 << 20);
-      const ok = await runChunks(file, transferId, init.nextOffset || 0, chunkSize, transfer);
+      const ok = await runChunks(file, transferId, init.nextOffset || 0, chunkSize, transfer, ctrl);
       if (ok) toast(`${file.name} 上传完成`);
     } catch (e) {
-      transfer.state = 'failed';
-      onTransfer && onTransfer({ ...transfer });
+      onTransfer && onTransfer({ ...transfer, state: 'failed' });
       // 未建立传输的错误不要误导「可续传」
       if (e.code === 'REMOTE_TARGET_EXISTS') {
         toast(e.message || '目标已存在，可勾选覆盖后重试', { tone: 'error' });
@@ -189,11 +211,11 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
   const uploadFiles = async (fileList) => {
     const files = Array.from(fileList || []);
     if (!files.length) return;
-    abortRef.current = false;
+    const batchCtrl = { aborted: false, currentCtrl: null };
     const ow = overwrite;
     for (const file of files) {
-      await uploadOne(file, ow);
-      if (abortRef.current) break;
+      if (batchCtrl.aborted) break;
+      await uploadOne(file, ow, batchCtrl);
     }
     load(cwd || '.');
     refreshPending();
@@ -217,14 +239,14 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
       toast(`请选择同名文件「${task.filename}」`, { tone: 'warn' });
       // 仍允许继续（用户可能重命名本地副本），仅警告
     }
-    abortRef.current = false;
-    const transfer = {
+    const ctrl = { aborted: false };
+    let transfer = {
       id: task.transferId,
       name: task.filename,
       size: task.expectedSize,
       transferred: task.transferredSize || 0,
       state: 'uploading',
-      cancel: () => { abortRef.current = true; },
+      cancel: () => { ctrl.aborted = true; },
     };
     onTransfer && onTransfer(transfer);
     try {
@@ -235,19 +257,25 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
       const prefixChunks = await buildPrefixProof(
         file, task.transferredSize || 0, proofChunkSize,
       );
+      if (ctrl.aborted) {
+        await cancelServerUpload(resourceId, sessionId, task.transferId);
+        onTransfer && onTransfer({ ...transfer, state: 'cancelled' });
+        load(cwd || '.');
+        refreshPending();
+        return;
+      }
       const r = await resumeServerUpload(resourceId, sessionId, task.transferId, {
         localSize: file.size,
         prefixChunks,
       });
       const chunkSize = r.chunkSize || (8 << 20);
       const offset = r.nextOffset || 0;
-      transfer.transferred = offset;
-      onTransfer && onTransfer({ ...transfer });
-      const ok = await runChunks(file, task.transferId, offset, chunkSize, transfer);
+      transfer = { ...transfer, transferred: offset };
+      onTransfer && onTransfer(transfer);
+      const ok = await runChunks(file, task.transferId, offset, chunkSize, transfer, ctrl);
       if (ok) toast(`${task.filename} 续传完成`);
     } catch (e) {
-      transfer.state = 'failed';
-      onTransfer && onTransfer({ ...transfer });
+      onTransfer && onTransfer({ ...transfer, state: 'failed' });
       toast(e.message || '续传失败 · 记录已保留', { tone: 'error' });
     }
     load(cwd || '.');

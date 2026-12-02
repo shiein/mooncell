@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -169,8 +170,8 @@ func runtimeBin(cfg DeployConfig, defaultName string) (string, error) {
 // 配置虽已由 Console 据已存应用生成,但 unit 渲染仍做硬校验,纵深防御。
 func validateUnitFields(cfg DeployConfig) error {
 	bad := func(name, v string) error {
-		if strings.ContainsAny(v, "\n\r\x00") {
-			return fmt.Errorf("配置字段 %s 含非法字符(换行/控制字符),拒绝写入 unit", name)
+		if strings.ContainsAny(v, "\n\r\x00") || strings.HasSuffix(v, `\`) {
+			return fmt.Errorf("配置字段 %s 含非法字符(换行/控制字符/行末反斜杠),拒绝写入 unit", name)
 		}
 		return nil
 	}
@@ -193,13 +194,24 @@ func validateUnitFields(cfg DeployConfig) error {
 	return nil
 }
 
+func systemdQuoteEnv(k, v string) string {
+	esc := func(s string) string {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `"`, `\"`)
+		s = strings.ReplaceAll(s, `%`, `%%`)
+		return s
+	}
+	return fmt.Sprintf(`Environment="%s=%s"`, esc(k), esc(v))
+}
+
 func writeUnit(cfg DeployConfig) error {
 	if err := validateUnitFields(cfg); err != nil {
 		return err
 	}
 	var env strings.Builder
 	for k, v := range cfg.Env {
-		fmt.Fprintf(&env, "Environment=%s=%s\n", k, v)
+		env.WriteString(systemdQuoteEnv(k, v))
+		env.WriteByte('\n')
 	}
 	es, err := execStart(cfg)
 	if err != nil {
@@ -228,7 +240,7 @@ User=%s
 [Install]
 WantedBy=multi-user.target
 `, cfg.Name, wd, es, env.String(), user)
-	return os.WriteFile(unitPath(cfg.ID), []byte(unit), 0644)
+	return atomicWrite(unitPath(cfg.ID), []byte(unit), 0o600)
 }
 
 func mainPID(id string) string {
@@ -257,8 +269,13 @@ func installPyRequirements(cfg DeployConfig) (bool, string, error) {
 	if py == "" {
 		py = "python3"
 	}
-	cmd := exec.Command(py, "-m", "pip", "install", "-r", req)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-m", "pip", "install", "-r", req)
 	cmd.Dir = dir
+	if err := setPipCommandCredentials(cmd, cfg.User); err != nil {
+		return true, "", err
+	}
 	out, err := cmd.CombinedOutput()
 	tail := strings.TrimSpace(string(out))
 	if i := strings.LastIndex(tail, "\n"); i >= 0 {
@@ -336,11 +353,32 @@ func copyFile(src, dst string, mode os.FileMode) error {
 
 // atomicReplace 先落到 tmp、校验后 rename,避免半成品状态。进程制品历史上按 0755 落盘。
 func atomicReplace(src, dst string) error {
-	tmp := dst + ".tmp"
-	if err := copyFile(src, tmp, 0755); err != nil {
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("目标文件不能是符号链接: %s", dst)
+	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	defer os.Remove(tmpPath)
+	if err := copyFile(src, tmpPath, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dst)
 }
 
 // atomicReplacePreserve 供容器读取型制品使用:首次部署用 defaultMode；覆盖既有文件时保留
@@ -500,13 +538,12 @@ func tarDir(src, dest string) error {
 	return nil
 }
 
-// swapDirFromArchive 失败安全地把压缩包解到应用目录:先解到独立 staging 目录(同父),
+// swapDirWithExtractor 失败安全地用自定义解包函数替换应用目录:先解到独立 staging 目录(同父),
 // 校验入口存在后才原子替换旧目录(旧目录始终保留到切换成功前);解包/校验失败旧目录不动。
-// entry 为必须存在的入口相对名(空则不校验)。
-func swapDirFromArchive(appDir, archive, format, entry string) error {
+func swapDirWithExtractor(appDir, entry string, extractor func(staging string) error) error {
 	staging := appDir + ".staging"
 	os.RemoveAll(staging)
-	if err := extractArchiveSmart(archive, staging, format); err != nil {
+	if err := extractor(staging); err != nil {
 		os.RemoveAll(staging)
 		return err
 	}
@@ -535,6 +572,13 @@ func swapDirFromArchive(appDir, archive, format, entry string) error {
 	}
 	os.RemoveAll(old)
 	return nil
+}
+
+// swapDirFromArchive 失败安全地把用户上传压缩包解到应用目录(拒绝所有符号链接)。
+func swapDirFromArchive(appDir, archive, format, entry string) error {
+	return swapDirWithExtractor(appDir, entry, func(staging string) error {
+		return extractArchiveSmart(archive, staging, format)
+	})
 }
 
 // dirEqualsRoot 判断 dir 解析真实路径后是否恰好等于某个部署根。多文件包部署/还原会整体替换
@@ -582,14 +626,22 @@ func (a *agent) placeArtifact(cfg DeployConfig, artifact string) (string, error)
 	return "tmp 落盘 → rename 原子替换 " + cfg.BinPath, nil
 }
 
-// restoreArtifactFrom 从备份还原制品:含 app.tar.gz → 解到 staging 后原子切换;否则单文件原子替换。
+// restoreArtifactFrom 从备份还原制品:含 app.tar.gz → 解到 staging 后原子切换(可信备份允许根内相对符号链接);否则单文件原子替换。
 func (a *agent) restoreArtifactFrom(cfg DeployConfig, bkDir string) error {
 	if tarPath := filepath.Join(bkDir, "app.tar.gz"); fileExists(tarPath) {
 		appDir := filepath.Dir(cfg.BinPath)
 		if dirEqualsRoot(appDir, a.cfg.Paths.DeployRoots) {
 			return fmt.Errorf("还原目标目录 %s 即部署根,拒绝整目录替换(会摧毁根下其它应用)", appDir)
 		}
-		return swapDirFromArchive(appDir, tarPath, "gzip", "")
+		return swapDirWithExtractor(appDir, "", func(staging string) error {
+			if err := os.MkdirAll(staging, 0o755); err != nil {
+				return err
+			}
+			if err := extractTarSafe(tarPath, staging, true, &extractLimits{}, true); err != nil {
+				return err
+			}
+			return flattenSingleTopDir(staging)
+		})
 	}
 	return atomicReplace(filepath.Join(bkDir, "app"), cfg.BinPath)
 }
@@ -604,10 +656,13 @@ func (a *agent) backupCurrent(cfg DeployConfig, archived bool) (string, error) {
 		}
 		return "", fmt.Errorf("检查当前制品失败 %s: %w", cfg.BinPath, err)
 	}
+	if err := os.MkdirAll(filepath.Join(a.cfg.Paths.BackupDir, cfg.ID), 0o700); err != nil {
+		return "", err
+	}
 	// 纳秒精度:避免同秒内连续部署/还原撞同一目录名而互相覆盖,丢失备份。字典序仍 = 时间序。
 	ts := time.Now().Format("20060102_150405.000000000")
 	dir := filepath.Join(a.cfg.Paths.BackupDir, cfg.ID, ts)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	complete := false
@@ -620,29 +675,30 @@ func (a *agent) backupCurrent(cfg DeployConfig, archived bool) (string, error) {
 		if err := tarDir(filepath.Dir(cfg.BinPath), filepath.Join(dir, "app.tar.gz")); err != nil {
 			return "", err
 		}
+		_ = os.Chmod(filepath.Join(dir, "app.tar.gz"), 0o600)
 	} else if err := copyFile(cfg.BinPath, filepath.Join(dir, "app"), 0755); err != nil {
 		return "", err
 	}
 	// 一并备份当前运行期配置(systemd unit 或 pm2 ecosystem):回滚要连配置一起还原,
 	// 否则旧制品会跑在新部署改过的配置下(如 env 变更),回滚后行为仍是错的。
 	if up := unitPath(cfg.ID); fileExists(up) {
-		if err := copyFile(up, filepath.Join(dir, "unit.service"), 0644); err != nil {
+		if err := copyFile(up, filepath.Join(dir, "unit.service"), 0o600); err != nil {
 			return "", fmt.Errorf("备份 systemd unit 失败: %w", err)
 		}
 	}
 	if eco := pm2EcoPath(cfg.BinPath); fileExists(eco) {
-		if err := copyFile(eco, filepath.Join(dir, "ecosystem.json"), 0644); err != nil {
+		if err := copyFile(eco, filepath.Join(dir, "ecosystem.json"), 0o600); err != nil {
 			return "", fmt.Errorf("备份 pm2 配置失败: %w", err)
 		}
 	}
 	if sp := nohupSpecPath(cfg.BinPath); fileExists(sp) {
-		if err := copyFile(sp, filepath.Join(dir, "nohup.json"), 0644); err != nil {
+		if err := copyFile(sp, filepath.Join(dir, "nohup.json"), 0o600); err != nil {
 			return "", fmt.Errorf("备份 nohup 配置失败: %w", err)
 		}
 	}
 	meta := fmt.Sprintf(`{"version":%q,"sha256":%q,"time":%d,"operator":"console"}`,
 		currentVersion(cfg.BinPath), sha256File(cfg.BinPath), time.Now().UnixMilli())
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o600); err != nil {
 		return "", fmt.Errorf("写备份元数据失败: %w", err)
 	}
 	complete = true
@@ -943,9 +999,9 @@ func (a *agent) releaseDone(op, appID, rid string) (DeployResult, string, bool) 
 
 func (a *agent) recordRelease(op, appID, rid, fp string, res DeployResult) {
 	p := a.releaseRecPath(op, appID, rid)
-	os.MkdirAll(filepath.Dir(p), 0755)
+	os.MkdirAll(filepath.Dir(p), 0o700)
 	b, _ := json.Marshal(releaseRecord{Fingerprint: fp, Result: res})
-	os.WriteFile(p, b, 0644)
+	_ = atomicWrite(p, b, 0o600)
 }
 
 func (a *agent) lockOperation(key string) func() {
@@ -977,6 +1033,19 @@ func (a *agent) lockDeployTarget(target string) func() {
 // 直接拒绝,既不返回旧结果也不执行,杜绝「换了制品却复用 releaseId 拿到旧成功」。
 // run 是实际流水线(部署/还原),由调用方注入。fpExtra 混入指纹(还原源标识,部署传空)。
 func (a *agent) runIdempotent(op string, cfg DeployConfig, fpExtra string, emit func(Step), run func(func(Step)) DeployResult) DeployResult {
+	return a.runIdempotentPrepared(op, cfg, fpExtra, emit, nil, func(_ DeployConfig, e func(Step)) DeployResult {
+		return run(e)
+	})
+}
+
+func (a *agent) runIdempotentPrepared(
+	op string,
+	cfg DeployConfig,
+	fpExtra string,
+	emit func(Step),
+	prepare func(DeployConfig) (DeployConfig, func(), []Step, error),
+	run func(DeployConfig, func(Step)) DeployResult,
+) DeployResult {
 	if emit == nil {
 		emit = func(Step) {}
 	}
@@ -988,9 +1057,19 @@ func (a *agent) runIdempotent(op string, cfg DeployConfig, fpExtra string, emit 
 		return DeployResult{Result: "failed", Version: cfg.Version, Steps: []Step{s}}
 	}
 	defer a.endOp()
-	defer a.lockApp(cfg.ID)() // 同应用串行,临界区内做幂等检查 + 执行 + 记录
+	defer a.lockApp(cfg.ID)() // 同应用串行,临界区内做准备 + 幂等检查 + 执行 + 记录
 	if cfg.Type == "tongweb-war" {
 		defer a.lockDeployTarget(cfg.BinPath)()
+	}
+	if prepare != nil {
+		nextCfg, cleanup, prepSteps, err := prepare(cfg)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		cfg = nextCfg
+		if err != nil {
+			return DeployResult{Result: "failed", Version: cfg.Version, Steps: prepSteps}
+		}
 	}
 	fp := releaseFingerprint(cfg, fpExtra)
 	if cfg.ReleaseID != "" {
@@ -1004,7 +1083,7 @@ func (a *agent) runIdempotent(op string, cfg DeployConfig, fpExtra string, emit 
 			return cached
 		}
 	}
-	res := run(emit)
+	res := run(cfg, emit)
 	if cfg.ReleaseID != "" && res.Result == "success" {
 		a.recordRelease(op, cfg.ID, cfg.ReleaseID, fp, res)
 	}
@@ -1178,7 +1257,7 @@ func (a *agent) rollbackSystemd(cfg DeployConfig, bkDir string) ([]string, bool)
 	}
 	// 连同 unit 一起还原(env/args 等),否则旧制品会跑在本次失败部署改过的配置下。
 	if bu := filepath.Join(bkDir, "unit.service"); fileExists(bu) {
-		if err := copyFile(bu, unitPath(cfg.ID), 0644); err != nil {
+		if err := copyFile(bu, unitPath(cfg.ID), 0o600); err != nil {
 			return append(rlog, "还原 unit 失败: "+err.Error()), false
 		}
 		sysctl("daemon-reload")
@@ -1277,13 +1356,14 @@ func extractArchive(archive, dest, format string) error {
 	case "zip":
 		return extractZipSafe(archive, dest, lim)
 	case "gzip", "tar":
-		return extractTarSafe(archive, dest, format == "gzip", lim)
+		return extractTarSafe(archive, dest, format == "gzip", lim, false)
 	default:
 		return fmt.Errorf("不支持的压缩格式")
 	}
 }
 
-func extractTarSafe(archive, dest string, gzipped bool, lim *extractLimits) error {
+func extractTarSafe(archive, dest string, gzipped bool, lim *extractLimits, allowIntraRootSymlinks bool) error {
+	cleanDest := filepath.Clean(dest)
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -1307,7 +1387,7 @@ func extractTarSafe(archive, dest string, gzipped bool, lim *extractLimits) erro
 		if err != nil {
 			return fmt.Errorf("解包失败: %w", err)
 		}
-		target, err := safeJoin(dest, h.Name)
+		target, err := safeJoin(cleanDest, h.Name)
 		if err != nil {
 			return err
 		}
@@ -1327,7 +1407,25 @@ func extractTarSafe(archive, dest string, gzipped bool, lim *extractLimits) erro
 			if err := lim.addBytes(n); err != nil {
 				return err
 			}
-		case tar.TypeSymlink, tar.TypeLink:
+		case tar.TypeSymlink:
+			if !allowIntraRootSymlinks {
+				return fmt.Errorf("拒绝压缩包内的链接条目(防穿越): %s", h.Name)
+			}
+			if h.Linkname == "" || filepath.IsAbs(h.Linkname) || strings.HasPrefix(h.Linkname, "/") || strings.HasPrefix(h.Linkname, "\\") {
+				return fmt.Errorf("拒绝越界或绝对符号链接: %s -> %s", h.Name, h.Linkname)
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(target), h.Linkname))
+			if resolved != cleanDest && !strings.HasPrefix(resolved, cleanDest+string(os.PathSeparator)) {
+				return fmt.Errorf("拒绝越界符号链接: %s -> %s", h.Name, h.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(h.Linkname, target); err != nil {
+				return err
+			}
+		case tar.TypeLink:
 			return fmt.Errorf("拒绝压缩包内的链接条目(防穿越): %s", h.Name)
 		default:
 			// 跳过 fifo/设备等非常规条目
@@ -1648,7 +1746,17 @@ func (a *agent) runDeployTomcat(cfg DeployConfig, artifact string, emit func(Ste
 		res.Steps = append(res.Steps, s)
 		emit(s)
 	}
+	if !strings.HasSuffix(cfg.BinPath, ".war") {
+		add("校验目标", false, "tomcat-war BinPath 必须以 .war 结尾: "+cfg.BinPath)
+		res.Result = "failed"
+		return res
+	}
 	exploded := strings.TrimSuffix(cfg.BinPath, ".war") // 容器展开目录
+	if exploded == cfg.BinPath || dirEqualsRoot(exploded, a.cfg.Paths.DeployRoots) || !withinRoots(exploded, a.cfg.Paths.DeployRoots) {
+		add("校验目标", false, "tomcat-war 展开目录非法(越界或等于 deploy_root): "+exploded)
+		res.Result = "failed"
+		return res
+	}
 
 	// 1. 校验制品
 	add("校验制品", true, "sha256 "+short(sha256File(artifact)), "WAR "+cfg.BinPath)

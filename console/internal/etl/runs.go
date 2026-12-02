@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"mooncell/console/internal/etl/actions"
 	"mooncell/console/internal/etl/core"
@@ -114,6 +116,12 @@ type activeRun struct {
 
 func nodeKey(parent, id string) string { return parent + "/" + id }
 
+func (a *activeRun) runSnapshot() store.Run {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.run
+}
+
 func (m *runManager) get(id string) *activeRun {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -131,7 +139,8 @@ func (m *runManager) activeSummaries() []activeSummary {
 	defer m.mu.Unlock()
 	out := make([]activeSummary, 0, len(m.active))
 	for _, a := range m.active {
-		out = append(out, activeSummary{a.run.DefinitionID, a.run.DefinitionName})
+		r := a.runSnapshot()
+		out = append(out, activeSummary{r.DefinitionID, r.DefinitionName})
 	}
 	return out
 }
@@ -224,6 +233,7 @@ func (s *Service) Trigger(defID string, opts TriggerOptions) (store.Run, error) 
 	if !opts.Serial {
 		leave = s.runs.enter(run.DefinitionID)
 	}
+	s.execWG.Add(1)
 	go s.execute(ctx, a, opts, leave)
 	return run, nil
 }
@@ -237,6 +247,7 @@ func orEmpty(m map[string]core.Value) map[string]core.Value {
 
 // execute 是一次运行的完整生命周期：排队 → 运行 → 落库终态 → 广播结束。
 func (s *Service) execute(ctx context.Context, a *activeRun, opts TriggerOptions, leave func()) {
+	defer s.execWG.Done()
 	if leave != nil {
 		defer leave()
 	}
@@ -277,17 +288,20 @@ func (s *Service) execute(ctx context.Context, a *activeRun, opts TriggerOptions
 		s.finish(a, store.RunFailed, err)
 		return
 	}
+	a.mu.Lock()
 	a.run.Status, a.run.StartedAt = store.RunRunning, time.Now().UnixMilli()
-	a.hub.publish(event{Type: "status", Data: a.run})
+	runSnap := a.run
+	a.mu.Unlock()
+	a.hub.publish(event{Type: "status", Data: runSnap})
 
-	logger := core.NewLogger(a.logs, levelOf(a.run))
+	logger := core.NewLogger(a.logs, levelOf(runSnap))
 	vars := core.NewVars(nil)
-	vars.Set("RUN_ID", core.NewValue(a.run.ID))
+	vars.Set("RUN_ID", core.NewValue(runSnap.ID))
 	vars.Set("RUN_START", core.NewValue(time.Now()))
-	vars.Set("TRIGGER", core.NewValue(a.run.Trigger))
+	vars.Set("TRIGGER", core.NewValue(runSnap.Trigger))
 
 	var err error
-	switch a.run.Kind {
+	switch runSnap.Kind {
 	case "pipeline":
 		err = s.executePipeline(ctx, a, vars, opts.Params, logger)
 	case "workflow":
@@ -538,15 +552,26 @@ func (s *Service) executeWorkflow(ctx context.Context, a *activeRun, vars *core.
 // pipelineHost 实现 actions.PipelineRunner：作业中运行转换，结果归入同一运行。
 // 被引定义优先取运行快照（defs）；快照没有（旧运行）时回落当前定义。
 type pipelineHost struct {
-	s     *Service
-	a     *activeRun
-	defs  map[string]runRef
-	mu    sync.Mutex
-	depth int // 子作业嵌套深度（并发分支各自计数取最大值）
+	s            *Service
+	a            *activeRun
+	defs         map[string]runRef
+	depth        int    // 子作业嵌套深度（不可变值，每层构造子 host 递增）
+	parentPrefix string // 累积的父节点路径前缀，避免并发/多层子作业节点 ID 冲突
+	allowRef     func(string) bool
+}
+
+func joinParent(prefix, nodeID string) string {
+	if prefix == "" {
+		return nodeID
+	}
+	return prefix + "/" + nodeID
 }
 
 // refDoc 取引用定义：快照优先，回落当前库（旧运行没有 refs）。
 func (h *pipelineHost) refDoc(id string) (runRef, error) {
+	if h.allowRef != nil && !h.allowRef(id) {
+		return runRef{}, fmt.Errorf("无权访问引用的定义 %q", id)
+	}
 	if r, ok := h.defs[id]; ok {
 		return r, nil
 	}
@@ -591,19 +616,18 @@ func (h *pipelineHost) WorkflowParams(ctx context.Context, id string) (string, [
 }
 
 func (h *pipelineHost) RunWorkflow(ctx context.Context, ec *workflow.ExecContext, id string, params map[string]core.Value) (actions.WorkflowSummary, error) {
-	h.mu.Lock()
-	h.depth++
-	depth := h.depth
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		h.depth--
-		h.mu.Unlock()
-	}()
-	if depth > maxSubWorkflowDepth {
+	child := &pipelineHost{
+		s:            h.s,
+		a:            h.a,
+		defs:         h.defs,
+		depth:        h.depth + 1,
+		parentPrefix: joinParent(h.parentPrefix, ec.NodeID),
+		allowRef:     h.allowRef,
+	}
+	if child.depth > maxSubWorkflowDepth {
 		return actions.WorkflowSummary{}, fmt.Errorf("子作业嵌套超过 %d 层（可能存在循环引用）", maxSubWorkflowDepth)
 	}
-	d, err := h.refDoc(id)
+	d, err := child.refDoc(id)
 	if err != nil {
 		return actions.WorkflowSummary{}, fmt.Errorf("读取作业失败：%w", err)
 	}
@@ -615,7 +639,7 @@ func (h *pipelineHost) RunWorkflow(ctx context.Context, ec *workflow.ExecContext
 		return actions.WorkflowSummary{}, err
 	}
 	ec.Log.Info("运行子作业「%s」（版本 %d）", d.Name, d.Revision)
-	e := h.s.env(h)
+	e := h.s.env(child)
 	dk, dv := actions.DefIDEntry(id) // 子作业内 notify 的 AAD 绑子作业自身 ID
 	e[dk] = dv
 	plan := workflow.Compile(ctx, def, workflow.CompileOptions{Env: e})
@@ -626,7 +650,7 @@ func (h *pipelineHost) RunWorkflow(ctx context.Context, ec *workflow.ExecContext
 	if err := applyParams(vars, def.Params, params); err != nil {
 		return actions.WorkflowSummary{}, err
 	}
-	parent := ec.NodeID
+	parent := child.parentPrefix
 	for _, pn := range plan.Nodes {
 		h.a.putNode(h.s, store.RunNode{RunID: h.a.run.ID, NodeID: pn.Node.ID, NodeName: pn.Node.Name, NodeType: pn.Node.Type, ParentNode: parent, Status: workflow.NodePending}, false)
 	}
@@ -671,7 +695,7 @@ func (h *pipelineHost) RunPipeline(ctx context.Context, ec *workflow.ExecContext
 	if err := applyParams(vars, def.Params, params); err != nil {
 		return actions.PipelineSummary{}, err
 	}
-	res, err := h.s.runPipeline(ctx, h.a, ec.NodeID, def, vars, ec.Log)
+	res, err := h.s.runPipeline(ctx, h.a, joinParent(h.parentPrefix, ec.NodeID), def, vars, ec.Log)
 	var sum actions.PipelineSummary
 	for _, m := range res.Metrics {
 		sum.Read += m.Input
@@ -726,7 +750,11 @@ func sampleValue(v any) any {
 	switch t := v.(type) {
 	case string:
 		if len(t) > maxSampleValueLen {
-			return t[:maxSampleValueLen] + "…"
+			cut := maxSampleValueLen
+			for cut > 0 && !utf8.RuneStart(t[cut]) {
+				cut--
+			}
+			return t[:cut] + "…"
 		}
 		return t
 	case []byte:
@@ -734,15 +762,30 @@ func sampleValue(v any) any {
 			return fmt.Sprintf("%x…(%d 字节)", t[:16], len(t))
 		}
 		return fmt.Sprintf("%x", t)
+	case int64:
+		if t < -9007199254740991 || t > 9007199254740991 {
+			return strconv.FormatInt(t, 10)
+		}
+		return t
 	default:
 		return v
 	}
 }
 
-// attachSamples 把已采集的拒绝行样本挂到节点上（调用方须持 a.mu）。
+// attachSamples 把已采集的拒绝行样本深拷贝后挂到节点上（调用方须持 a.mu）。
 func (a *activeRun) attachSamples(k string, n *store.RunNode) {
 	if es := a.samples[k]; es != nil {
-		n.Samples = es
+		cp := &store.ErrorSample{
+			Fields: append([]string(nil), es.Fields...),
+			Total:  es.Total,
+			Rows:   make([][]any, len(es.Rows)),
+		}
+		for i, row := range es.Rows {
+			rCopy := make([]any, len(row))
+			copy(rCopy, row)
+			cp.Rows[i] = rCopy
+		}
+		n.Samples = cp
 	}
 }
 
@@ -822,19 +865,23 @@ func (s *Service) finish(a *activeRun, status string, err error) {
 	if e := s.st.FinishRun(a.run.ID, status, msg, read, written, count, dropped); e != nil {
 		log.Printf("[etl] 保存运行终态失败：%v", e)
 	}
+	now := time.Now().UnixMilli()
+	a.mu.Lock()
 	a.run.Status, a.run.Error, a.run.RowsRead, a.run.RowsWritten = status, msg, read, written
-	a.run.FinishedAt = time.Now().UnixMilli()
-	a.hub.publish(event{Type: "status", Data: a.run})
+	a.run.FinishedAt = now
+	runSnap := a.run
+	a.mu.Unlock()
+	a.hub.publish(event{Type: "status", Data: runSnap})
 	a.hub.close()
 	s.runs.mu.Lock()
-	delete(s.runs.active, a.run.ID)
+	delete(s.runs.active, runSnap.ID)
 	s.runs.mu.Unlock()
 	a.cancel(nil)
 	result := "成功"
 	if status != store.RunSucceeded {
 		result = "失败：" + status
 	}
-	s.audit(a.run.TriggeredBy, "运行"+kindLabel(a.run.Kind), "数据集成·"+a.run.DefinitionName, result)
+	s.audit(runSnap.TriggeredBy, "运行"+kindLabel(runSnap.Kind), "数据集成·"+runSnap.DefinitionName, result)
 }
 
 func kindLabel(k string) string {

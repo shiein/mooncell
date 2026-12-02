@@ -124,7 +124,7 @@ func (sqliteDialect) Indexes(ctx context.Context, q Querier, t TableRef) ([]Inde
 func (d sqliteDialect) TruncateSQL(t TableRef) string { return "DELETE FROM " + d.Qualified(t) }
 
 func (sqliteDialect) ProbeSQL(query string) string {
-	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + ") mc_probe LIMIT 0"
+	return "SELECT * FROM (" + strings.TrimRight(strings.TrimSpace(query), ";") + "\n) mc_probe LIMIT 0"
 }
 
 // UpsertSQL 生成 ON CONFLICT upsert（SQLite ≥3.24 支持）。

@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"time"
@@ -141,7 +142,28 @@ func normalizeValue(v any, dbTypeName string) any {
 			return fmt.Sprintf("%d", val)
 		}
 		return val
-	case float32, float64:
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) {
+			return "NaN"
+		}
+		if math.IsInf(f, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(f, -1) {
+			return "-Infinity"
+		}
+		return val
+	case float64:
+		if math.IsNaN(val) {
+			return "NaN"
+		}
+		if math.IsInf(val, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(val, -1) {
+			return "-Infinity"
+		}
 		return val
 	case []byte:
 		// MySQL 等驱动常以 []byte 返回 TEXT/VARCHAR/DECIMAL
@@ -180,6 +202,15 @@ func normalizeValue(v any, dbTypeName string) any {
 		return nil
 	case sql.NullFloat64:
 		if val.Valid {
+			if math.IsNaN(val.Float64) {
+				return "NaN"
+			}
+			if math.IsInf(val.Float64, 1) {
+				return "Infinity"
+			}
+			if math.IsInf(val.Float64, -1) {
+				return "-Infinity"
+			}
 			return val.Float64
 		}
 		return nil

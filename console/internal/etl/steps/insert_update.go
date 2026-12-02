@@ -104,10 +104,11 @@ func init() {
 				if !ok {
 					return ic.Problems().First()
 				}
-				u := &upserter{rc: rc, h: h, table: ref, cfg: c, plan: plan}
-				if u.cfg.CommitSize <= 0 {
-					u.cfg.CommitSize = 1000
+				commitSize := c.CommitSize
+				if commitSize <= 0 {
+					commitSize = 1000
 				}
+				u := &upserter{rc: rc, h: h, table: ref, cfg: c, commitSize: commitSize, plan: plan}
 				// 关键字段有唯一索引且方言支持原生 upsert 时走快速路径；
 				// 元数据读取失败按无索引处理，语义不受影响。
 				if idx, err := h.Dialect.Indexes(ctx, h.DB, ref); err == nil && upsertSafe(h.Dialect, idx, columnNames(plan.keys)) {
@@ -119,7 +120,7 @@ func init() {
 						if err := u.add(ctx, r); err != nil {
 							return err
 						}
-						if len(u.pending) >= u.cfg.CommitSize {
+						if len(u.pending) >= u.commitSize {
 							if err := u.flush(ctx, out); err != nil {
 								return err
 							}
@@ -207,13 +208,14 @@ type iuRow struct {
 }
 
 type upserter struct {
-	rc      *core.RunContext
-	h       *conn.Handle
-	table   conn.TableRef
-	cfg     *InsertUpdateConfig
-	plan    *iuPlan
-	upsert  bool // 目标有唯一约束且方言支持原生 upsert
-	pending []iuRow
+	rc         *core.RunContext
+	h          *conn.Handle
+	table      conn.TableRef
+	cfg        *InsertUpdateConfig
+	commitSize int
+	plan       *iuPlan
+	upsert     bool // 目标有唯一约束且方言支持原生 upsert
+	pending    []iuRow
 }
 
 func convertCols(cols []boundColumn, r core.Row) ([]any, error) {
@@ -278,21 +280,29 @@ func (u *upserter) flush(ctx context.Context, out *core.OutPort) error {
 	rows := u.pending
 	u.pending = nil
 
-	// 批内去重：同键保留最后一次出现（最终状态与逐行处理一致）
-	last := map[string]int{}
+	doUpd := !u.cfg.NoUpdate && len(u.plan.update) > 0
+	// 批内去重：允许更新时同键保留最后一次；只插不更时保留第一次出现。
+	keepIdx := map[string]int{}
 	for i, r := range rows {
-		if !r.nullKey {
-			last[r.key] = i
+		if r.nullKey {
+			continue
+		}
+		if _, seen := keepIdx[r.key]; !seen || doUpd {
+			keepIdx[r.key] = i
 		}
 	}
 	var unique []iuRow
 	for i, r := range rows {
-		if r.nullKey || last[r.key] == i {
+		if r.nullKey || keepIdx[r.key] == i {
 			unique = append(unique, r)
 		}
 	}
 	if dup := len(rows) - len(unique); dup > 0 {
-		u.rc.Log.Detail("本批有 %d 行与后续行关键字重复，按最后一次出现处理", dup)
+		if doUpd {
+			u.rc.Log.Detail("本批有 %d 行与后续行关键字重复，按最后一次出现处理", dup)
+		} else {
+			u.rc.Log.Detail("本批有 %d 行与前面行关键字重复，按首次出现处理", dup)
+		}
 	}
 
 	if u.rc.Preview {
@@ -310,7 +320,6 @@ func (u *upserter) flush(ctx context.Context, out *core.OutPort) error {
 		}
 	}()
 
-	doUpd := !u.cfg.NoUpdate && len(u.plan.update) > 0
 	if u.upsert && !doUpd {
 		// 有唯一约束且只插不更：insert-or-ignore，无需查找，受影响行即实际插入数。
 		affected, err := u.upsertAll(ctx, tx, unique, false)
@@ -329,7 +338,7 @@ func (u *upserter) flush(ctx context.Context, out *core.OutPort) error {
 	var inserts, updates []iuRow
 	fused := false
 	if u.fuseUpdate(doUpd) {
-		// UPDATE ... FROM 派生集 RETURNING 命中键：把「查找已存在」并进更新语句，
+		// UPDATE ... FROM 派生集 RETURNING 命中序号：把「查找已存在」并进更新语句，
 		// 每提交省一整次往返（R1-M2 通用路径从 ~13k 提到 ~40k 行/s）。
 		var updatable []iuRow
 		for _, r := range unique {
@@ -343,8 +352,8 @@ func (u *upserter) flush(ctx context.Context, out *core.OutPort) error {
 		if err != nil {
 			return err
 		}
-		for _, r := range updatable {
-			if matched[r.key] {
+		for i, r := range updatable {
+			if matched[i] {
 				updates = append(updates, r)
 			} else {
 				inserts = append(inserts, r)
@@ -352,17 +361,16 @@ func (u *upserter) flush(ctx context.Context, out *core.OutPort) error {
 		}
 		fused = true
 	} else {
-		existing, err := u.lookup(ctx, tx, unique)
+		hit, existing, err := u.lookup(ctx, tx, unique)
 		if err != nil {
 			return err
 		}
-		for _, r := range unique {
-			cur, found := existing[r.key]
+		for i, r := range unique {
 			switch {
-			case r.nullKey || !found:
+			case r.nullKey || !hit[i]:
 				inserts = append(inserts, r)
 			case u.cfg.NoUpdate || len(u.plan.update) == 0:
-			case u.cfg.SkipUnchanged && sameValues(cur, r.updVals):
+			case u.cfg.SkipUnchanged && sameValues(existing[i], r.updVals):
 			default:
 				updates = append(updates, r)
 			}
@@ -402,25 +410,26 @@ func srcRows(rows []iuRow) []core.Row {
 	return out
 }
 
-// lookup 分块查询已存在的键，返回 键 → 目标表当前的更新列值。
-func (u *upserter) lookup(ctx context.Context, tx conn.Querier, rows []iuRow) (map[string][]any, error) {
+// lookup 分块按批内下标查询已存在的键，返回命中标记与目标表当前的更新列值。
+// 由数据库自身排序规则/填充语义完成键比较，不依赖 Go 侧字符串归一化。
+func (u *upserter) lookup(ctx context.Context, tx conn.Querier, rows []iuRow) ([]bool, [][]any, error) {
 	d := u.h.Dialect
 	nk := len(u.plan.keys)
-	per := min(lookupKeysCap(d), max(1, d.MaxParams()/nk))
+	per := conn.UpdateRowsPerStatement(d, nk, 256)
 	keyNames := columnNames(u.plan.keys)
-	// 仅当需要「跳过未变化行」比较时才取回更新列；否则只取键，
-	// 把每键的 SELECT 列数与扫描/Normalize 成本降到最低（R1-M2）。
 	var updNames []string
 	if u.cfg.SkipUnchanged && !u.cfg.NoUpdate && len(u.plan.update) > 0 {
 		updNames = columnNames(u.plan.update)
 	}
-	found := map[string][]any{}
+	hit := make([]bool, len(rows))
+	found := make([][]any, len(rows))
 	var batch []iuRow
+	var batchPos []int
 	run := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
-		q := conn.LookupSQL(d, u.table, keyNames, updNames, len(batch))
+		q := conn.IndexedKeyLookupWithColsSQL(d, u.table, keyNames, updNames, len(batch))
 		args := make([]any, 0, len(batch)*nk)
 		for _, r := range batch {
 			for i, v := range r.keyVals {
@@ -436,24 +445,25 @@ func (u *upserter) lookup(ctx context.Context, tx conn.Querier, rows []iuRow) (m
 			return fmt.Errorf("查找已存在记录失败：%w", err)
 		}
 		defer res.Close()
-		width := nk + len(updNames)
-		vals := make([]any, width)
+		width := 1 + nk + len(updNames)
+		var index int
+		vals := make([]any, nk+len(updNames))
 		ptrs := make([]any, width)
+		ptrs[0] = &index
 		for i := range vals {
-			ptrs[i] = &vals[i]
+			ptrs[i+1] = &vals[i]
 		}
 		loc := u.h.Location()
 		for res.Next() {
 			if err := res.Scan(ptrs...); err != nil {
 				return err
 			}
-			keyVals := make([]any, nk)
-			for i := 0; i < nk; i++ {
-				v, err := d.Normalize(vals[i], u.plan.keys[i].target, loc)
-				if err != nil {
-					return err
-				}
-				keyVals[i] = v
+			if index < 0 || index >= len(batchPos) {
+				continue
+			}
+			pos := batchPos[index]
+			if hit[pos] {
+				continue
 			}
 			upd := make([]any, len(updNames))
 			for i := range upd {
@@ -463,26 +473,26 @@ func (u *upserter) lookup(ctx context.Context, tx conn.Querier, rows []iuRow) (m
 				}
 				upd[i] = v
 			}
-			k := dbKey(keyVals, u.plan.keys)
-			if _, dup := found[k]; !dup {
-				found[k] = upd
-			}
+			hit[pos] = true
+			found[pos] = upd
 		}
 		batch = batch[:0]
+		batchPos = batchPos[:0]
 		return res.Err()
 	}
-	for _, r := range rows {
+	for i, r := range rows {
 		if r.nullKey {
 			continue
 		}
 		batch = append(batch, r)
+		batchPos = append(batchPos, i)
 		if len(batch) >= per {
 			if err := run(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	return found, run()
+	return hit, found, run()
 }
 
 func (u *upserter) insert(ctx context.Context, tx conn.Querier, rows []iuRow) error {
@@ -491,7 +501,7 @@ func (u *upserter) insert(ctx context.Context, tx conn.Querier, rows []iuRow) er
 	}
 	d := u.h.Dialect
 	names := columnNames(u.plan.insert)
-	per := conn.RowsPerStatement(d, len(names), u.cfg.CommitSize)
+	per := conn.RowsPerStatement(d, len(names), u.commitSize)
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
 		args := make([]any, 0, (end-start)*len(names))
@@ -518,7 +528,7 @@ func (u *upserter) upsertAll(ctx context.Context, tx conn.Querier, rows []iuRow,
 	}
 	d := u.h.Dialect
 	names := columnNames(u.plan.insert)
-	per := conn.RowsPerStatement(d, len(names), u.cfg.CommitSize)
+	per := conn.RowsPerStatement(d, len(names), u.commitSize)
 	var affected int64
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
@@ -560,10 +570,10 @@ func (u *upserter) fuseUpdate(doUpd bool) bool {
 	return false
 }
 
-// updateReturning 执行 UPDATE ... FROM 派生集 RETURNING 键列，返回命中键集合
-// （目标表键重复时 RETURNING 多行同键，去重后计数与逐键更新语义一致）。
-func (u *upserter) updateReturning(ctx context.Context, tx conn.Querier, rows []iuRow) (map[string]bool, error) {
-	matched := map[string]bool{}
+// updateReturning 执行 UPDATE ... FROM 派生集 RETURNING 批内下标，返回命中切片
+// （目标表键重复时 RETURNING 多行同下标，去重后计数与逐键更新语义一致）。
+func (u *upserter) updateReturning(ctx context.Context, tx conn.Querier, rows []iuRow) ([]bool, error) {
+	matched := make([]bool, len(rows))
 	if len(rows) == 0 {
 		return matched, nil
 	}
@@ -576,19 +586,10 @@ func (u *upserter) updateReturning(ctx context.Context, tx conn.Querier, rows []
 	for i, c := range u.plan.update {
 		set[i] = conn.DerivedCol{Name: c.column.Name, Cast: d.ParamCast(c.target)}
 	}
-	var ret strings.Builder
-	ret.WriteString(" RETURNING ")
-	for i, c := range u.plan.keys {
-		if i > 0 {
-			ret.WriteString(", ")
-		}
-		ret.WriteString("m.")
-		ret.WriteString(d.Quote(c.column.Name))
-	}
+	const idxCol = "__mc_idx"
+	ret := " RETURNING m." + d.Quote(idxCol)
 	perRow := len(keys) + len(set)
-	per := min(u.cfg.CommitSize, max(1, d.MaxParams()/perRow))
-	nk := len(u.plan.keys)
-	loc := u.h.Location()
+	per := conn.UpdateRowsPerStatement(d, perRow, u.commitSize)
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
 		args := make([]any, 0, (end-start)*perRow)
@@ -608,30 +609,19 @@ func (u *upserter) updateReturning(ctx context.Context, tx conn.Querier, rows []
 				args = append(args, b)
 			}
 		}
-		res, err := tx.QueryContext(ctx, conn.UpdateFromSQL(d, u.table, keys, set, end-start)+ret.String(), args...)
+		res, err := tx.QueryContext(ctx, conn.IndexedUpdateFromSQL(d, u.table, keys, set, end-start, idxCol)+ret, args...)
 		if err != nil {
 			return nil, fmt.Errorf("更新 %s 失败：%w", u.table, err)
 		}
-		vals := make([]any, nk)
-		ptrs := make([]any, nk)
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
+		var idx int
 		for res.Next() {
-			if err := res.Scan(ptrs...); err != nil {
+			if err := res.Scan(&idx); err != nil {
 				res.Close()
 				return nil, err
 			}
-			keyVals := make([]any, nk)
-			for i := 0; i < nk; i++ {
-				v, err := d.Normalize(vals[i], u.plan.keys[i].target, loc)
-				if err != nil {
-					res.Close()
-					return nil, err
-				}
-				keyVals[i] = v
+			if idx >= 0 && start+idx < len(rows) {
+				matched[start+idx] = true
 			}
-			matched[dbKey(keyVals, u.plan.keys)] = true
 		}
 		if err := res.Close(); err != nil {
 			return nil, err
@@ -656,7 +646,7 @@ func (u *upserter) updateBatch(ctx context.Context, tx conn.Querier, rows []iuRo
 		set[i] = conn.DerivedCol{Name: c.column.Name, Cast: d.ParamCast(c.target)}
 	}
 	perRow := len(keys) + len(set)
-	per := min(u.cfg.CommitSize, max(1, d.MaxParams()/perRow))
+	per := conn.UpdateRowsPerStatement(d, perRow, u.commitSize)
 	for start := 0; start < len(rows); start += per {
 		end := min(start+per, len(rows))
 		args := make([]any, 0, (end-start)*perRow)

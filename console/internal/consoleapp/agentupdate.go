@@ -133,20 +133,46 @@ func (a *api) uploadAgentBinary(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "文件与声明架构不符:声明 " + arch + ",实际 " + g})
 		return
 	}
+	a.agentBinMu.Lock()
 	if err := os.Rename(tmp, a.agentBinPath(arch)); err != nil {
+		a.agentBinMu.Unlock()
 		os.Remove(tmp)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存失败"})
 		return
 	}
 	meta := agentBinMeta{Arch: arch, Version: version, Sha256: hex.EncodeToString(h.Sum(nil)), Size: size, Time: time.Now().UnixMilli()}
 	b, _ := json.Marshal(meta)
-	os.WriteFile(a.agentBinMetaPath(arch), b, 0o644)
+	metaTmp, merr := os.CreateTemp(a.agentBinDir, "agent-"+arch+"-meta-*.tmp")
+	if merr != nil {
+		a.agentBinMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存元数据失败"})
+		return
+	}
+	metaTmpPath := metaTmp.Name()
+	if _, werr := metaTmp.Write(b); werr != nil {
+		metaTmp.Close()
+		os.Remove(metaTmpPath)
+		a.agentBinMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入元数据失败"})
+		return
+	}
+	metaTmp.Close()
+	_ = os.Chmod(metaTmpPath, 0o644)
+	if rerr := os.Rename(metaTmpPath, a.agentBinMetaPath(arch)); rerr != nil {
+		os.Remove(metaTmpPath)
+		a.agentBinMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "替换元数据失败"})
+		return
+	}
+	a.agentBinMu.Unlock()
 	a.store.appendAudit(a.sessionUser(r), "上传 Agent 包", "linux/"+arch+" "+version, "成功")
 	writeJSON(w, http.StatusOK, meta)
 }
 
 // listAgentBinaries 处理 GET /api/agent-binaries:列出已上传的各架构包元数据。
 func (a *api) listAgentBinaries(w http.ResponseWriter, r *http.Request) {
+	a.agentBinMu.Lock()
+	defer a.agentBinMu.Unlock()
 	out := []agentBinMeta{}
 	for arch := range agentArchELF {
 		if b, err := os.ReadFile(a.agentBinMetaPath(arch)); err == nil {
@@ -162,6 +188,11 @@ func (a *api) listAgentBinaries(w http.ResponseWriter, r *http.Request) {
 // updateAgent 处理 POST /api/agents/{id}/update(admin):按目标 agent 上报架构推送匹配的包到其自更新端点。
 func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !a.tryBeginOp("agent-update:" + id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停推送 Agent 更新,请稍后重试"})
+		return
+	}
+	defer a.unmarkBusy("agent-update:" + id)
 	cl := a.resolveAgentByID(id)
 	if a.unknownAgent(w, cl) {
 		return
@@ -182,14 +213,21 @@ func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法识别 Agent 架构(仅支持 linux amd64/arm64): " + p.Os})
 		return
 	}
+	a.agentBinMu.Lock()
 	mb, err := os.ReadFile(a.agentBinMetaPath(arch))
 	if err != nil {
+		a.agentBinMu.Unlock()
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未上传 linux/" + arch + " 的 Agent 包,请先在「Agent 升级包」上传"})
 		return
 	}
 	var meta agentBinMeta
-	json.Unmarshal(mb, &meta)
+	if err := json.Unmarshal(mb, &meta); err != nil || meta.Sha256 == "" || meta.Version == "" {
+		a.agentBinMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Agent 包元数据损坏或缺失摘要/版本,请重新上传"})
+		return
+	}
 	f, err := os.Open(a.agentBinPath(arch))
+	a.agentBinMu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Agent 包文件缺失,请重新上传"})
 		return

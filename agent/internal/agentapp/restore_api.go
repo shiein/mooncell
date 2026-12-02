@@ -30,7 +30,7 @@ type BackupInfo struct {
 // backupArtifact 定位并校验备份制品路径:backup 必须是单层目录名(防路径穿越),
 // 且 BackupDir/<id>/<backup>/app 须真实存在。返回制品文件绝对路径。
 func (a *agent) backupArtifact(id, backup string) (string, error) {
-	if backup == "" || backup != filepath.Base(backup) || strings.Contains(backup, "..") {
+	if backup == "" || backup == "." || backup != filepath.Base(backup) || strings.Contains(backup, "..") {
 		return "", fmt.Errorf("非法备份名: %q", backup)
 	}
 	dir := filepath.Join(a.cfg.Paths.BackupDir, id, backup)
@@ -98,7 +98,7 @@ func (a *agent) prepareRestore(w http.ResponseWriter, r *http.Request) (DeployCo
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "制品路径不在白名单内: " + cfg.BinPath})
 		return zero, "", false
 	}
-	if b := req.Backup; b == "" || b != filepath.Base(b) || strings.Contains(b, "..") {
+	if b := req.Backup; b == "" || b == "." || b != filepath.Base(b) || strings.Contains(b, "..") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法备份名"})
 		return zero, "", false
 	}
@@ -115,36 +115,46 @@ func (a *agent) runRestore(cfg DeployConfig, backup string, emit func(Step)) Dep
 		// 恢复源(releaseTS=backup)纳入指纹:同 releaseId 还原到不同 release 不会被误判为已成功跳过。
 		return a.runIdempotent("restore", cfg, "src="+backup, emit, func(e func(Step)) DeployResult { return a.restoreStatic(cfg, backup, e) })
 	}
-	artifact, err := a.backupArtifact(cfg.ID, backup)
-	if err != nil {
-		s := Step{Name: "校验备份", OK: false, Logs: []string{err.Error()}}
-		emit(s)
-		return DeployResult{Result: "failed", Version: cfg.Version, Steps: []Step{s}}
-	}
-	// 权威版本/完整性以备份 meta 为准:防止「还原旧字节却把 .ver/UI/发布记录写成客户端提交的任意新版本」。
-	authVer, sha256checked, integErr := a.resolveBackupVersion(cfg.ID, backup, artifact, cfg.Version)
-	if integErr != nil {
-		s := Step{Name: "校验备份完整性", OK: false, Logs: []string{integErr.Error()}}
-		emit(s)
-		return DeployResult{Result: "failed", Version: authVer, Steps: []Step{s}}
-	}
-	if authVer != cfg.Version {
-		emit(Step{Name: "版本校准", OK: true, Logs: []string{"客户端请求版本 " + cfg.Version + ",以备份记录 " + authVer + " 为准"}})
-	}
-	if sha256checked {
-		emit(Step{Name: "校验备份完整性", OK: true, Logs: []string{"sha256 一致"}})
-	}
-	cfg.Version = authVer // 权威:后续 .ver 旁车、DeployResult.Version、Console 发布记录均据此
-	// 拷到临时文件:流水线 backupCurrent 滚动清理可能删掉还原源,拷出来即免疫。
-	tmp, cleanup, err := copyToTemp(artifact)
-	if err != nil {
-		s := Step{Name: "准备还原源", OK: false, Logs: []string{err.Error()}}
-		emit(s)
-		return DeployResult{Result: "failed", Version: cfg.Version, Steps: []Step{s}}
-	}
-	defer cleanup()
-	// 进程类还原:恢复源为备份目录名,纳入指纹。
-	return a.runIdempotent("restore", cfg, "src="+backup, emit, func(e func(Step)) DeployResult { return a.runDeploy(cfg, tmp, e) })
+	// 在同应用串行锁内完成备份查找、完整性校验与拷贝到临时文件，防止并发部署的 rotateBackups 清掉还原源。
+	var tmp string
+	return a.runIdempotentPrepared("restore", cfg, "src="+backup, emit,
+		func(cur DeployConfig) (DeployConfig, func(), []Step, error) {
+			var prepSteps []Step
+			addPrep := func(name string, ok bool, logs ...string) {
+				s := Step{Name: name, OK: ok, Logs: logs}
+				prepSteps = append(prepSteps, s)
+				emit(s)
+			}
+			artifact, err := a.backupArtifact(cur.ID, backup)
+			if err != nil {
+				addPrep("校验备份", false, err.Error())
+				return cur, nil, prepSteps, err
+			}
+			// 权威版本/完整性以备份 meta 为准:防止「还原旧字节却把 .ver/UI/发布记录写成客户端提交的任意新版本」。
+			authVer, sha256checked, integErr := a.resolveBackupVersion(cur.ID, backup, artifact, cur.Version)
+			if integErr != nil {
+				cur.Version = authVer
+				addPrep("校验备份完整性", false, integErr.Error())
+				return cur, nil, prepSteps, integErr
+			}
+			if authVer != cur.Version {
+				addPrep("版本校准", true, "客户端请求版本 "+cur.Version+",以备份记录 "+authVer+" 为准")
+			}
+			if sha256checked {
+				addPrep("校验备份完整性", true, "sha256 一致")
+			}
+			cur.Version = authVer // 权威:后续 .ver 旁车、DeployResult.Version、Console 发布记录均据此
+			// 拷到临时文件:流水线 backupCurrent 滚动清理可能删掉还原源,拷出来即免疫。
+			tpath, cleanup, err := copyToTemp(artifact)
+			if err != nil {
+				addPrep("准备还原源", false, err.Error())
+				return cur, nil, prepSteps, err
+			}
+			tmp = tpath
+			return cur, cleanup, prepSteps, nil
+		},
+		func(cur DeployConfig, e func(Step)) DeployResult { return a.runDeploy(cur, tmp, e) },
+	)
 }
 
 // restoreStatic 把静态站点软链切回指定历史 release(<BinPath>-releases/<ts>/),失败回滚软链。
@@ -274,6 +284,10 @@ func (a *agent) listReleases(w http.ResponseWriter, r *http.Request) {
 	binPath := r.URL.Query().Get("binPath")
 	if !withinRoots(binPath, a.cfg.Paths.DeployRoots) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "路径不在白名单内"})
+		return
+	}
+	if a.staticBinPathIsDeployRoot(binPath) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "static-nginx BinPath 不能等于 deploy_root"})
 		return
 	}
 	entries, err := os.ReadDir(binPath + "-releases")

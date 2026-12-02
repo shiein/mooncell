@@ -1,6 +1,9 @@
 package conn
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -127,4 +130,71 @@ func TestParamCast(t *testing.T) {
 			t.Errorf("%s 无需 CAST：%q", id, got)
 		}
 	}
+}
+
+func TestPhase4ConnRegressions(t *testing.T) {
+	// UpdateRowsPerStatement 限制非 PG/KB 方言单批 256 行
+	if n := UpdateRowsPerStatement(mustDialect(t, "sqlite"), 2, 1000); n != 256 {
+		t.Fatalf("sqlite UpdateRowsPerStatement = %d, want 256", n)
+	}
+	if n := UpdateRowsPerStatement(mustDialect(t, "mysql"), 2, 1000); n != 256 {
+		t.Fatalf("mysql UpdateRowsPerStatement = %d, want 256", n)
+	}
+	if n := UpdateRowsPerStatement(mustDialect(t, "dm"), 2, 1000); n != 256 {
+		t.Fatalf("dm UpdateRowsPerStatement = %d, want 256", n)
+	}
+	if n := UpdateRowsPerStatement(mustDialect(t, "postgres"), 2, 1000); n != 1000 {
+		t.Fatalf("postgres UpdateRowsPerStatement = %d, want 1000", n)
+	}
+
+	// ProbeSQL 处理尾部单行注释
+	for _, id := range []string{"postgres", "mysql", "dm", "sqlite"} {
+		ps := mustDialect(t, id).ProbeSQL("SELECT 1 -- cmt")
+		if !strings.Contains(ps, "\n) mc_probe") {
+			t.Fatalf("%s ProbeSQL missing newline before ): %q", id, ps)
+		}
+	}
+
+	// QuerySchema 拒绝堆叠多语句
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := &Handle{Dialect: mustDialect(t, "sqlite"), DB: db}
+	if _, err := QuerySchema(context.Background(), h, "SELECT 1; SELECT 2", nil); err == nil {
+		t.Fatal("expected QuerySchema to reject stacked statements")
+	}
+	if _, err := QuerySchema(context.Background(), h, "SELECT 1 AS a -- comment\n;", nil); err != nil {
+		t.Fatalf("QuerySchema single statement with trailing semicolon+comment failed: %v", err)
+	}
+
+	// Pool.Probe 不缓存 context.Canceled 且 Invalidate 清理缓存
+	p := NewPool(func(context.Context, string) (Config, string, error) {
+		return Config{DBType: "sqlite"}, "", nil
+	})
+	p.mu.Lock()
+	p.entries["c1"] = &poolEntry{handle: h}
+	p.mu.Unlock()
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.Probe(cctx, "c1", "SELECT 1", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	p.probeMu.Lock()
+	if len(p.probeCache) != 0 {
+		p.probeMu.Unlock()
+		t.Fatalf("canceled probe must not be cached")
+	}
+	p.probeMu.Unlock()
+	if _, err := p.Probe(context.Background(), "c1", "SELECT 1", nil); err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	p.Invalidate("c1")
+	p.probeMu.Lock()
+	if len(p.probeCache) != 0 {
+		p.probeMu.Unlock()
+		t.Fatalf("Invalidate must evict probeCache entries")
+	}
+	p.probeMu.Unlock()
 }

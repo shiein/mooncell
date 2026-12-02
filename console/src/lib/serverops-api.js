@@ -123,6 +123,7 @@ export async function uploadServerChunk(resourceId, sessionId, transferId, offse
     const err = new Error(d.message || d.error || `HTTP ${r.status}`);
     err.code = d.code;
     err.status = r.status;
+    err.retryable = d.retryable;
     err.nextOffset = d.nextOffset;
     throw err;
   }

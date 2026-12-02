@@ -7,26 +7,32 @@ export function HostKeyDialog({ open, resource, onClose, onConfirmed }) {
   const [probe, setProbe] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [probing, setProbing] = React.useState(false);
+  const probeSeqRef = React.useRef(0);
+  const resId = resource && resource.id;
 
   React.useEffect(() => {
-    if (!open) {
-      setProbe(null);
-      setBusy(false);
-      setProbing(false);
-    }
-  }, [open]);
+    probeSeqRef.current++;
+    setProbe(null);
+    setBusy(false);
+    setProbing(false);
+  }, [open, resId]);
 
   const doProbe = async () => {
     if (!resource) return;
+    const seq = ++probeSeqRef.current;
+    const snapHost = resource.host;
+    const snapPort = resource.port;
     setProbing(true);
     setProbe(null);
     try {
-      const r = await probeHostKey({ host: resource.host, port: resource.port });
+      const r = await probeHostKey({ host: snapHost, port: snapPort });
+      if (seq !== probeSeqRef.current || r.host !== snapHost || r.port !== snapPort) return;
       setProbe(r);
     } catch (e) {
+      if (seq !== probeSeqRef.current) return;
       toast(e.message || '探测失败', { tone: 'error' });
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current) setProbing(false);
     }
   };
 
@@ -82,7 +88,7 @@ export function HostKeyDialog({ open, resource, onClose, onConfirmed }) {
               fontSize: 12, wordBreak: 'break-all',
               color: changed ? 'var(--warn)' : 'var(--fg)',
             }}>
-              {probe.algorithm} · {probe.sha256}
+              {probe.host}:{probe.port} · {probe.algorithm} · {probe.sha256}
             </div>
           </Field>
         ) : (
