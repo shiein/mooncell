@@ -4,6 +4,8 @@
 [server]
 addr = "127.0.0.1" # 监听地址;生产若改 0.0.0.0,必须同步修改默认密码/token
 port = 8787
+# tls_cert = "/etc/mooncell/console.crt"
+# tls_key = "/etc/mooncell/console.key"    # 配置 HTTPS 时两个字段须同时填写
 
 [database]
 path = "mooncell.db"   # sqlite 文件路径,首次运行自动创建
@@ -27,6 +29,7 @@ token = "mc_ag_change_me"
 # 开启后拒绝注册非 loopback 的明文 http Agent(共享 token 过网风险)。
 # 远端 Agent 须先切到 https 或经 TLS 反代后再置 true。
 require_tls_agents = false
+# agent_ca_file = "/etc/mooncell/agent-ca.pem"  # 在系统根证书之外信任额外 PEM CA
 
 [deploy]
 # 部署制品上传的传输层硬上限(MB)。超出在传输层截断并回 413,防超大制品撑爆磁盘。

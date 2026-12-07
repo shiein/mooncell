@@ -20,28 +20,67 @@ function deploymentFlow(app) {
   return "备份 → 停止 → 原子替换 → 启动 → 健康检查";
 }
 
-// 把 Agent 返回的真实部署/还原结果({result, steps:[{name,ok,logs}]})转成 PipelineView 可渲染的形状,
-// 复用与模拟完全一致的视觉。verb 仅用于收尾汇总行文案("部署"/"还原")。
+function receivePipelineEvent(setResult, type, data) {
+  if (type !== "step" && type !== "step_progress") return;
+  const ts = data.ts || Date.now(); // 旧 Agent 无时间戳，以本次事件的接收时间为准。
+  setResult((prev) => {
+    const steps = prev?.steps || [];
+    const pending = prev?.pending?.name === data.name ? prev.pending : null;
+    if (type === "step_progress") {
+      const lines = (data.logs || []).map((text) => ({ text, ts }));
+      return { streaming: true, steps, pending: { name: data.name, lines: [...(pending?.lines || []), ...lines] } };
+    }
+    return { streaming: true, steps: [...steps, { ...data, ts, progress: pending?.lines || [] }] };
+  });
+}
+
+function completePipeline(setResult, result) {
+  const completedAt = Date.now();
+  setResult((prev) => {
+    const steps = (result.steps || prev?.steps || []).map((s, index) => {
+      const streamed = prev?.steps?.[index];
+      return streamed?.name === s.name ? { ...s, ts: streamed.ts, progress: streamed.progress }
+        : { ...s, ts: s.ts || completedAt };
+    });
+    return { ...result, steps, completedAt: result.ts || steps[steps.length - 1]?.ts || completedAt };
+  });
+}
+
+// 实时进度与步骤结果使用同一批时间戳。完成帧中的重复日志只渲染一次。
 function realToPipe(res, verb = "部署") {
   const steps = (res.steps || []).map((s, i) => ({
     id: "r" + i, label: s.name,
     status: s.ok ? "success" : "failed",
-    rollback: s.name.indexOf("回滚") >= 0, elapsed: "",
+    rollback: s.name.indexOf("回滚") >= 0,
+    elapsed: s.progress?.length ? `${(Math.max(0, s.ts - s.progress[0].ts) / 1000).toFixed(1)}s` : "",
   }));
-  const t = Date.now();
   const lines = [];
   (res.steps || []).forEach((s) => {
-    lines.push({ ts: t, text: "▸ " + s.name, cls: "head" });
-    (s.logs || []).forEach((l) => lines.push({ ts: t, text: "  " + l, cls: s.ok ? "ok" : "err" }));
+    const progress = s.progress || [];
+    lines.push({ ts: progress[0]?.ts || s.ts, text: "▸ " + s.name, cls: "head" });
+    const streamed = new Map();
+    progress.forEach(({ text, ts }) => {
+      if (!streamed.has(text)) streamed.set(text, []);
+      streamed.get(text).push(ts);
+    });
+    (s.logs || []).forEach((text) => {
+      const ts = streamed.get(text)?.shift() ?? (progress.length ? undefined : s.ts);
+      lines.push({ ts, text: "  " + text, cls: s.ok ? "ok" : "err" });
+    });
   });
-  // 流式进行中:末尾补一个"执行中"占位步 + 等待提示,收到 done 后由结果分支替换。
   if (res.streaming) {
-    steps.push({ id: "live", label: "执行中…", status: "running", rollback: false, elapsed: "" });
-    lines.push({ ts: t, text: "  ⏳ 等待 Agent 推送下一步…", cls: "head" });
+    const pending = res.pending;
+    steps.push({ id: "live", label: pending?.name || "等待下一步", status: "running" });
+    if (pending?.lines.length) {
+      lines.push({ ts: pending.lines[0].ts, text: "▸ " + pending.name, cls: "head" });
+      pending.lines.forEach(({ text, ts }) => lines.push({ ts, text: "  " + text }));
+    } else {
+      lines.push({ text: "  等待 Agent 推送下一步…", cls: "head" });
+    }
     return { steps, lines };
   }
   lines.push({
-    ts: t,
+    ts: res.completedAt,
     text: res.result === "success" ? `═ ${verb}成功 ═` : res.result === "rolledback" ? `═ ${verb}失败,已自动回滚 ═` : `═ ${verb}失败 ═`,
     cls: res.result === "success" ? "ok" : "err",
   });
@@ -243,7 +282,7 @@ function Console({ lines, height = 320, filter, style }) {
         }
         return (
           <span className="ln" key={i} style={l.cls && clsColor[l.cls] ? { color: clsColor[l.cls], fontWeight: l.cls === "head" ? 600 : 400 } : undefined}>
-            <span className="ts">{fmtClock(l.ts)}  </span>{l.level ? <span className={"lv-" + l.level}>{l.level.padEnd(5)} </span> : null}{body}
+            {l.ts ? <span className="ts">{fmtClock(l.ts)}  </span> : null}{l.level ? <span className={"lv-" + l.level}>{l.level.padEnd(5)} </span> : null}{body}
           </span>
         );
       })}
@@ -369,12 +408,12 @@ function DeployDialog({ app, open, onClose }) {
       // 前端只提交 制品 + version + releaseId;Agent 配置由 Console 据已存应用配置服务端生成。
       const releaseId = (crypto.randomUUID && crypto.randomUUID()) || ("rel-" + Date.now() + "-" + Math.random().toString(36).slice(2));
       const res = await deployViaAgentStream(app.id, version, releaseId, realFile, (type, data) => {
-        if (type === "step") setReal((prev) => ({ streaming: true, steps: [...((prev && prev.steps) || []), data] }));
+        receivePipelineEvent(setReal, type, data);
       });
       // Agent 可能已在部署前生成备份；无论最终成功、回滚还是流失败，都重新读取权威列表。
       store.refreshBackups(app.id);
       if (res.error) { setReal({ error: res.error }); return; }
-      setReal(res);
+      completePipeline(setReal, res);
       store.finishDeploy(app, { version: res.version || version, size: up.file ? up.file.size : "—", result: res.result || "failed", real: true });
       return;
     }
@@ -555,12 +594,12 @@ function RestoreDialog({ app, backup, open, onClose }) {
       // 前端只提交 backup + version + releaseId;Agent 配置由 Console 据已存应用配置服务端生成。
       const releaseId = (crypto.randomUUID && crypto.randomUUID()) || ("rel-" + Date.now() + "-" + Math.random().toString(36).slice(2));
       const res = await restoreViaAgentStream(app.id, backup.version, backup.dir, releaseId, (type, data) => {
-        if (type === "step") setReal((prev) => ({ streaming: true, steps: [...((prev && prev.steps) || []), data] }));
+        receivePipelineEvent(setReal, type, data);
       });
       // 还原流水线同样会先备份当前版本，结束后刷新真实列表与角标。
       store.refreshBackups(app.id);
       if (res.error) { setReal({ error: res.error }); return; }
-      setReal(res);
+      completePipeline(setReal, res);
       if (res.result === "success") store.finishRestore(app, backup, { real: true });
       return;
     }

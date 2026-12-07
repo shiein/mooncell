@@ -2,6 +2,7 @@ package agentapp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -140,6 +141,10 @@ func splitArgs(s string) []string {
 // nohupStart 据 cfg 构造启动规格、原子落 sidecar,再启动;供部署流水线调用。返回 PID。
 // sidecar 写失败必须报错(不能吞):否则部署"成功"但后续启停/回滚无规格可重建命令。
 func (a *agent) nohupStart(cfg DeployConfig) (string, error) {
+	return a.startNohup(cfg, false)
+}
+
+func (a *agent) startNohup(cfg DeployConfig, restart bool) (string, error) {
 	cmdStr, err := nohupCommand(cfg)
 	if err != nil {
 		return "", err
@@ -149,6 +154,9 @@ func (a *agent) nohupStart(cfg DeployConfig) (string, error) {
 		wd = filepath.Dir(cfg.BinPath)
 	}
 	logPath := a.nohupLogPath(cfg)
+	if declared := strings.TrimSpace(cfg.LogPath); restart && declared != "" && declared != logPath {
+		return "", fmt.Errorf("nohup 声明的日志路径不在 log_roots 内或为符号链接: %s", declared)
+	}
 	allowedLogRoots := make([]string, 0, len(a.cfg.Paths.LogRoots)+len(a.cfg.Paths.DeployRoots))
 	allowedLogRoots = append(allowedLogRoots, a.cfg.Paths.LogRoots...)
 	allowedLogRoots = append(allowedLogRoots, a.cfg.Paths.DeployRoots...)
@@ -160,10 +168,15 @@ func (a *agent) nohupStart(cfg DeployConfig) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("序列化启动规格失败: %w", err)
 	}
-	if err := atomicWrite(nohupSpecPath(cfg.BinPath), b, 0o600); err != nil {
-		return "", fmt.Errorf("写启动规格失败: %w", err)
-	}
-	return nohupLaunch(spec)
+	return nohupLaunch(spec, func() error {
+		if err := atomicWrite(nohupSpecPath(cfg.BinPath), b, 0o600); err != nil {
+			return fmt.Errorf("写启动规格失败: %w", err)
+		}
+		if restart && !nohupStop(cfg) {
+			return errors.New("旧 nohup 进程未退出")
+		}
+		return nil
+	})
 }
 
 // atomicWrite 同目录临时文件 + rename 原子写,避免半截文件被读到或写失败留下损坏文件。
@@ -205,38 +218,93 @@ func nohupResolvedLogPath(binPath string) string {
 	return binPath + ".nohup.log"
 }
 
-// nohupStartFromSpec 据已落盘的启动规格拉起(供 lifecycle「启动」等只带 binPath 的无状态请求)。
-func nohupStartFromSpec(binPath string) (string, error) {
-	b, err := os.ReadFile(nohupSpecPath(binPath))
+// 放行已托管的精确回退路径。其它日志文件仍需位于显式配置的 log_roots 内。
+func (a *agent) nohupReadLogRoots(binPath, path string) []string {
+	if filepath.Clean(path) == filepath.Clean(binPath+".nohup.log") &&
+		withinRoots(binPath, a.cfg.Paths.DeployRoots) && !isSymlinkPath(path) {
+		if withinRoots(path, a.cfg.Paths.DeployRoots) {
+			return a.cfg.Paths.DeployRoots
+		}
+	}
+	return a.cfg.Paths.LogRoots
+}
+
+// nohupStartFromSpec 先读启动规格。重启时只有在规格可读且旧进程退出后才拉起新进程。
+func nohupStartFromSpec(binPath string, restart bool) (string, error) {
+	path := nohupSpecPath(binPath)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("未找到 nohup 启动规格 %s，请先部署一次", path)
+	}
 	if err != nil {
-		return "", fmt.Errorf("未找到启动规格 %s(请先部署一次): %w", nohupSpecPath(binPath), err)
+		return "", fmt.Errorf("读取 nohup 启动规格失败: %w", err)
 	}
 	var spec nohupSpec
 	if err := json.Unmarshal(b, &spec); err != nil {
-		return "", fmt.Errorf("启动规格损坏: %w", err)
+		return "", fmt.Errorf("nohup 启动规格 %s 损坏，请重新部署: %w", path, err)
 	}
-	return nohupLaunch(spec)
+	if spec.Cmd == "" || spec.Workdir == "" || spec.LogPath == "" || spec.PidFile == "" {
+		return "", fmt.Errorf("nohup 启动规格 %s 不完整，请重新部署", path)
+	}
+	return nohupLaunch(spec, func() error {
+		if restart && !nohupStop(DeployConfig{BinPath: binPath}) {
+			return errors.New("旧 nohup 进程未退出")
+		}
+		return nil
+	})
 }
 
 // nohupLaunch 后台启动并把运行时状态(pid + starttime)落 pidfile,返回 PID。
 // $! 先落临时文件,Go 读出后补 starttime 原子写 pidfile——纯 PID 不足以判活(PID 会被复用)。
 // nohup 进程脱离 SIGHUP,Agent 退出/自更新重启都不影响它。
-func nohupLaunch(spec nohupSpec) (string, error) {
+func nohupLaunch(spec nohupSpec, beforeStart func() error) (string, error) {
+	info, err := os.Stat(spec.Workdir)
+	if err != nil {
+		return "", fmt.Errorf("无法访问 nohup 工作目录 %s: %w", spec.Workdir, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("nohup 工作目录 %s 不是目录", spec.Workdir)
+	}
+	argv := splitArgs(spec.Cmd)
+	if len(argv) == 0 {
+		return "", errors.New("nohup 启动命令为空")
+	}
+	if _, err := exec.LookPath(argv[0]); err != nil {
+		return "", fmt.Errorf("nohup 启动程序不可执行: %w", err)
+	}
+	nohupBin, err := exec.LookPath("nohup")
+	if err != nil {
+		return "", fmt.Errorf("未找到 nohup: %w", err)
+	}
 	if isSymlinkPath(spec.LogPath) {
 		return "", fmt.Errorf("nohup 日志路径不能为符号链接: %s", spec.LogPath)
+	}
+	if file, err := os.Stat(spec.LogPath); err == nil && !file.Mode().IsRegular() {
+		return "", fmt.Errorf("打开 nohup 日志失败: %s 不是普通文件", spec.LogPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(spec.LogPath), 0755); err != nil {
 		return "", fmt.Errorf("创建日志目录失败: %w", err)
 	}
+	logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
+	if err != nil {
+		return "", fmt.Errorf("打开 nohup 日志失败: %w", err)
+	}
+	defer logFile.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(spec.PidFile), ".nohup-pid-*")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("创建 nohup 临时 PID 文件失败: %w", err)
 	}
 	tmpName := tmp.Name()
 	tmp.Close()
 	defer os.Remove(tmpName)
-	line := fmt.Sprintf("nohup %s >> %s 2>&1 & echo $! > %s", spec.Cmd, shQuote(spec.LogPath), shQuote(tmpName))
+	if beforeStart != nil {
+		if err := beforeStart(); err != nil {
+			return "", err
+		}
+	}
+	line := fmt.Sprintf("%s %s >&3 2>&1 3>&- & echo $! > %s", shQuote(nohupBin), spec.Cmd, shQuote(tmpName))
 	c := exec.Command("sh", "-c", line)
+	c.ExtraFiles = []*os.File{logFile}
 	// 把 sh 及其后台 nohup 子树隔离到独立进程组(pgid=sh pid,非 Agent 组):
 	// 应用 fork/daemonize 的子进程与之同组,停止时按 -pgid 群发即可连子进程一起收,不留孤儿。
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -246,19 +314,31 @@ func nohupLaunch(spec nohupSpec) (string, error) {
 		c.Env = append(c.Env, k+"="+v)
 	}
 	if out, err := c.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("nohup 启动失败: %s", strings.TrimSpace(string(out)))
+		if detail := strings.TrimSpace(string(out)); detail != "" {
+			return "", fmt.Errorf("nohup 在工作目录 %s 启动失败: %w: %s", spec.Workdir, err, detail)
+		}
+		return "", fmt.Errorf("nohup 在工作目录 %s 启动失败: %w", spec.Workdir, err)
 	}
-	time.Sleep(300 * time.Millisecond) // 给进程一点时间:若立即崩溃,starttime 读不到、后续判活如实反映
-	pb, _ := os.ReadFile(tmpName)
+	pb, err := os.ReadFile(tmpName)
+	if err != nil {
+		return "", fmt.Errorf("读取 nohup 启动 PID 失败: %w", err)
+	}
 	pidStr := strings.TrimSpace(string(pb))
 	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
+	if err != nil || pid <= 0 {
 		return "", fmt.Errorf("无法获取启动 PID: %q", pidStr)
 	}
-	if err := writeNohupState(spec.PidFile, pid); err != nil {
+	st := nohupState{Pid: pid, StartTime: procStartTime(pidStr)}
+	if st.StartTime == "" && procStartTime("self") != "" {
+		return "", fmt.Errorf("nohup 进程在记录身份前已退出，请查看应用日志 %s", spec.LogPath)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if !stateAlive(st) {
+		return "", fmt.Errorf("nohup 进程启动后立即退出，请查看应用日志 %s", spec.LogPath)
+	}
+	if err := writeNohupState(spec.PidFile, st); err != nil {
 		// pidfile 没落成 → nohupStop 将找不到这个进程而留孤儿(磁盘满/权限变/rename 失败时会发生)。
 		// 用刚拿到的 pid 主动收尾(带身份校验,几乎无复用窗口)。
-		st := nohupState{Pid: pid, StartTime: procStartTime(strconv.Itoa(pid))}
 		terminate(pid, func() bool { return stateAlive(st) })
 		return "", fmt.Errorf("写 pidfile 失败,已终止刚启动的进程: %w", err)
 	}
@@ -272,8 +352,7 @@ type nohupState struct {
 	StartTime string `json:"startTime"` // /proc/<pid>/stat starttime;非 linux 为空(退化为仅存活探测)
 }
 
-func writeNohupState(pidFile string, pid int) error {
-	st := nohupState{Pid: pid, StartTime: procStartTime(strconv.Itoa(pid))}
+func writeNohupState(pidFile string, st nohupState) error {
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -320,12 +399,14 @@ func stateAlive(st nohupState) bool {
 	if !pidRunning(st.Pid) {
 		return false
 	}
-	if st.StartTime != "" {
-		if cur := procStartTime(strconv.Itoa(st.Pid)); cur != "" && cur != st.StartTime {
-			return false // 同 PID 但 starttime 不同 = PID 已被复用为无关进程
-		}
+	fields := procStatFields(strconv.Itoa(st.Pid))
+	if len(fields) == 0 {
+		return true // 非 Linux 或 /proc 不可读，沿用信号探测
 	}
-	return true
+	if fields[0] == "Z" || fields[0] == "X" {
+		return false
+	}
+	return st.StartTime == "" || len(fields) < 20 || fields[19] == st.StartTime
 }
 
 // nohupAlive 据 pidfile 判断本应用进程是否在运行(含 PID 复用身份校验)。
@@ -365,13 +446,19 @@ func killTarget(pid int, sig syscall.Signal) {
 	syscall.Kill(pid, sig)
 }
 
-// nohupStop 停止进程:身份校验通过才发信号;无记录 / 已退出 / PID 复用(stale)一律只清 pidfile,
-// 绝不对不属于自己的 PID 发信号。
-func nohupStop(cfg DeployConfig) {
-	defer os.Remove(nohupPidFile(cfg))
+// nohupStop 停止身份匹配的进程。无法确认退出时保留 PID 记录。
+func nohupStop(cfg DeployConfig) bool {
 	if st, ok := readNohupState(cfg); ok {
 		terminate(st.Pid, func() bool { return stateAlive(st) })
+		for i := 0; i < 5 && stateAlive(st); i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if stateAlive(st) {
+			return false
+		}
 	}
+	_ = os.Remove(nohupPidFile(cfg))
+	return true
 }
 
 // runDeployNohup nohup runner 的进程类部署闭环:备份 → 停 → 原子替换 → nohup 启动 → 健康检查;失败回滚。
@@ -405,7 +492,7 @@ func (a *agent) runDeployNohup(cfg DeployConfig, artifact string, emit func(Step
 	plog, err := a.placeArtifact(cfg, artifact)
 	if err != nil {
 		add("替换制品", false, err.Error())
-		rlog, ok := a.rollbackNohup(cfg, bkDir)
+		rlog, ok := a.rollbackNohup(cfg, bkDir, emit)
 		res.Result = rollbackResult(rlog, ok, add)
 		return res
 	}
@@ -414,7 +501,7 @@ func (a *agent) runDeployNohup(cfg DeployConfig, artifact string, emit func(Step
 	if ran, ilog, ierr := installPyRequirements(cfg); ran {
 		if ierr != nil {
 			add("安装依赖", false, ilog)
-			rlog, ok := a.rollbackNohup(cfg, bkDir)
+			rlog, ok := a.rollbackNohup(cfg, bkDir, emit)
 			res.Result = rollbackResult(rlog, ok, add)
 			return res
 		}
@@ -424,7 +511,7 @@ func (a *agent) runDeployNohup(cfg DeployConfig, artifact string, emit func(Step
 	pid, err := a.nohupStart(cfg)
 	if err != nil {
 		add("启动服务", false, err.Error())
-		rlog, ok := a.rollbackNohup(cfg, bkDir)
+		rlog, ok := a.rollbackNohup(cfg, bkDir, emit)
 		res.Result = rollbackResult(rlog, ok, add)
 		return res
 	}
@@ -432,7 +519,7 @@ func (a *agent) runDeployNohup(cfg DeployConfig, artifact string, emit func(Step
 	time.Sleep(time.Second)
 
 	var hlog []string
-	if processHealthy(cfg.Health, nohupAlive(cfg), &hlog) {
+	if processHealthy(cfg.Health, nohupAlive(cfg), stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		_ = writeVersion(cfg.BinPath, cfg.Version)
 		res.Result = "success"
@@ -446,13 +533,13 @@ func (a *agent) runDeployNohup(cfg DeployConfig, artifact string, emit func(Step
 		res.Result = "failed"
 		return res
 	}
-	rlog, ok := a.rollbackNohup(cfg, bkDir)
+	rlog, ok := a.rollbackNohup(cfg, bkDir, emit)
 	res.Result = rollbackResult(rlog, ok, add)
 	return res
 }
 
 // rollbackNohup 部署失败后还原旧制品并用 nohup 重新拉起旧版。
-func (a *agent) rollbackNohup(cfg DeployConfig, bkDir string) ([]string, bool) {
+func (a *agent) rollbackNohup(cfg DeployConfig, bkDir string, emit func(Step)) ([]string, bool) {
 	if bkDir == "" {
 		nohupStop(cfg)
 		return []string{"首次部署无备份可回滚,已停止服务"}, false
@@ -468,7 +555,7 @@ func (a *agent) rollbackNohup(cfg DeployConfig, bkDir string) ([]string, bool) {
 			return append(rlog, "还原启动规格失败: "+err.Error()), false
 		}
 		rlog = append(rlog, "还原启动规格")
-		if _, err := nohupStartFromSpec(cfg.BinPath); err != nil {
+		if _, err := nohupStartFromSpec(cfg.BinPath, false); err != nil {
 			return append(rlog, "重启旧版失败: "+err.Error()), false
 		}
 	} else {
@@ -481,7 +568,7 @@ func (a *agent) rollbackNohup(cfg DeployConfig, bkDir string) ([]string, bool) {
 	}
 	time.Sleep(time.Second)
 	var rh []string
-	ok := processHealthy(cfg.Health, nohupAlive(cfg), &rh)
+	ok := processHealthy(cfg.Health, nohupAlive(cfg), stepOutput(&rh, "回滚 · 还原备份", emit))
 	rlog = append(rlog, rh...)
 	return rlog, ok
 }

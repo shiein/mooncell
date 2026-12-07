@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -118,6 +119,69 @@ func TestExecStart(t *testing.T) {
 	got, err = execStart(DeployConfig{Type: "node", Interpreter: "/usr/local/bin/node", BinPath: "/srv/apps/x/server.js"})
 	if err != nil || got != "/usr/local/bin/node /srv/apps/x/server.js" {
 		t.Fatalf("node execStart = %q, err=%v", got, err)
+	}
+}
+
+func TestProcStatsAggregatesPM2Instances(t *testing.T) {
+	dir := t.TempDir()
+	fixture := `#!/bin/sh
+[ "$*" = '-o %cpu=,rss= -p 41,42' ] || exit 1
+printf '4.5 1024\n0.8 2048\n'
+`
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(fixture), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if cpu, _, mem := procStats("41\n0\n42\n"); cpu != "5.3%" || mem != "3 MB" {
+		t.Fatalf("PM2 metrics: cpu=%q mem=%q", cpu, mem)
+	}
+	if cpu, _, mem := procStats("41, 42"); cpu != "5.3%" || mem != "3 MB" {
+		t.Fatalf("normalized PM2 metrics: cpu=%q mem=%q", cpu, mem)
+	}
+}
+
+func TestFormatHostCPU(t *testing.T) {
+	for _, tc := range []struct {
+		processPercent float64
+		logicalCPUs    int
+		want           string
+	}{
+		{200, 4, "50.0%"},
+		{5.3, 4, "1.3%"},
+		{450, 4, "100.0%"},
+		{0, 8, "0.0%"},
+		{150, 0, ""},
+	} {
+		if got := formatHostCPU(tc.processPercent, tc.logicalCPUs); got != tc.want {
+			t.Errorf("CPU %.1f%% on %d logical CPUs: got %q, want %q", tc.processPercent, tc.logicalCPUs, got, tc.want)
+		}
+	}
+}
+
+func TestStablePM2PIDsRejectsChangingProcesses(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("PM2_FIXTURE_SEEN", filepath.Join(dir, "seen"))
+	bin := filepath.Join(dir, "pm2")
+	script := `#!/bin/sh
+if [ -f "$PM2_FIXTURE_SEEN" ]; then
+  printf '0\n'
+else
+  : > "$PM2_FIXTURE_SEEN"
+  printf '41\n'
+fi
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if pids := stablePM2PIDs("deploy-app", 3, time.Millisecond, time.Millisecond); pids != "" {
+		t.Fatalf("a PID that disappears after one sample was accepted: %q", pids)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '42\\n0\\n41\\n42\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if pids := stablePM2PIDs("deploy-app", 1, time.Millisecond, time.Millisecond); pids != "41, 42" {
+		t.Fatalf("expected normalized stable PID set, got %q", pids)
 	}
 }
 
@@ -270,11 +334,11 @@ func TestRunReloadWhitelist(t *testing.T) {
 // processHealthy:未配置 HTTP 健康检查时,进程未存活必须判失败(杜绝启动失败被判成功)。
 func TestProcessHealthyGate(t *testing.T) {
 	var logs []string
-	if processHealthy("", false, &logs) {
+	if processHealthy("", false, stepOutput(&logs, "", nil)) {
 		t.Fatal("无健康检查 + 进程未存活,应判失败")
 	}
 	logs = nil
-	if !processHealthy("", true, &logs) {
+	if !processHealthy("", true, stepOutput(&logs, "", nil)) {
 		t.Fatal("无健康检查 + 进程存活,应判通过")
 	}
 }
@@ -286,11 +350,11 @@ func TestProcessHealthyRequiresManagedProcessEvenWithHealth(t *testing.T) {
 	defer srv.Close()
 
 	var logs []string
-	if processHealthy(srv.URL, false, &logs) {
+	if processHealthy(srv.URL, false, stepOutput(&logs, "", nil)) {
 		t.Fatal("HTTP health 通过但托管进程未运行,仍应判失败")
 	}
 	logs = nil
-	if !processHealthy(srv.URL, true, &logs) {
+	if !processHealthy(srv.URL, true, stepOutput(&logs, "", nil)) {
 		t.Fatal("托管进程运行且 HTTP health 通过,应判成功")
 	}
 }
@@ -457,7 +521,13 @@ func TestEnsureTongWebTargetStillMatchesBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeTestWAR(t, target, "old")
-	makeTestWAR(t, filepath.Join(backupDir, "app"), "old")
+	original, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, "app"), original, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := ensureTongWebTargetStillMatchesBackup(target, backupDir); err != nil {
 		t.Fatalf("目标未变化时应通过复核: %v", err)
 	}
@@ -683,11 +753,48 @@ func TestTongWebHealthRequiresDirect2xx(t *testing.T) {
 	}{{http.StatusNoContent, true}, {http.StatusFound, false}, {http.StatusUnauthorized, false}} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(tc.code) }))
 		var logs []string
-		got := tongwebHealthCheck(srv.URL, &logs)
+		got := tongwebHealthCheck(srv.URL, stepOutput(&logs, "", nil))
 		srv.Close()
 		if got != tc.want {
 			t.Errorf("TongWeb health 状态码 %d: got %v want %v logs=%v", tc.code, got, tc.want, logs)
 		}
+	}
+}
+
+func TestDeploymentProbeStreamsAttemptsBeforeStepResult(t *testing.T) {
+	var attempts atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) < 7 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	w := httptest.NewRecorder()
+	runSSE(w, func(emit func(Step)) DeployResult {
+		step := Step{Name: "健康检查"}
+		step.OK = healthCheckWithPolicy(target.URL, 8, time.Millisecond, stepOutput(&step.Logs, step.Name, emit))
+		emit(step)
+		return DeployResult{Result: "success", Steps: []Step{step}}
+	})
+	frames := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
+	if len(frames) != 10 || attempts.Load() != 7 {
+		t.Fatalf("want 8 progress frames, a step and done after 7 attempts, got %d frames: %s", len(frames), w.Body)
+	}
+	var lastTS int64
+	for i, frame := range frames[:8] {
+		payload, ok := strings.CutPrefix(frame, "event: step_progress\ndata: ")
+		var step Step
+		if !ok || json.Unmarshal([]byte(payload), &step) != nil || len(step.Logs) != 1 || step.Timestamp <= 0 || step.Timestamp < lastTS {
+			t.Fatalf("invalid progress frame %d: %s", i, frame)
+		}
+		lastTS = step.Timestamp
+	}
+	if !strings.Contains(frames[1], "(1/8)") || !strings.Contains(frames[7], "第 7 次") ||
+		!strings.HasPrefix(frames[8], "event: step\n") || !strings.HasPrefix(frames[9], "event: done\n") {
+		t.Fatalf("attempts must precede step and done: %s", w.Body)
 	}
 }
 

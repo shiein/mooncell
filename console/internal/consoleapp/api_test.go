@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -607,6 +608,51 @@ func TestDeployFingerprintIncludesRuntimeConfig(t *testing.T) {
 	}
 }
 
+func TestJavaLaunchArgsAndDeployedState(t *testing.T) {
+	app := appConfig{Type: "java-jar", Runner: "nohup", Path: "/srv/apps/vms/app.jar",
+		Jvm: "-Xms512m -Xmx1g", AppArgs: "--gateway.play-url-template=ws://host:9081/live/{streamKey}.live.flv"}
+	config := buildAgentDeployConfig(app, "", "", "")
+	if config.Args != app.AppArgs || config.JvmArgs != app.Jvm {
+		t.Fatalf("unexpected JVM and application args: %q / %q", config.JvmArgs, config.Args)
+	}
+	digest := javaLaunchDigest(app)
+	assertApplied := func(want bool) {
+		t.Helper()
+		b, _ := json.Marshal(struct {
+			appConfig
+			Digest string `json:"javaLaunchDigest"`
+		}{app, digest})
+		var projection map[string]any
+		if err := json.Unmarshal(redactAppSecrets(b), &projection); err != nil {
+			t.Fatal(err)
+		}
+		if projection["javaLaunchApplied"] != want || projection["javaLaunchDigest"] != nil {
+			t.Fatalf("unexpected launch status: %+v", projection)
+		}
+	}
+	assertApplied(true)
+	initial := app
+	app.Workdir = "/srv/apps/new-workdir"
+	assertApplied(false)
+	app = initial
+	app.EnvVars = append(app.EnvVars, EnvVar{Name: "PROFILE", Value: "prod"})
+	assertApplied(false)
+	app = initial
+	app.AppArgs += " --port=9080"
+	assertApplied(false)
+
+	legacy := json.RawMessage(`{"type":"java-jar","jvm":"-Xms512m","lastDeploy":1}`)
+	next := map[string]any{"type": "java-jar", "jvm": "-Xms1g"}
+	saved, err := mergePreserveRuntime(legacy, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projection map[string]any
+	if err := json.Unmarshal(redactAppSecrets(saved), &projection); err != nil || projection["javaLaunchApplied"] != false {
+		t.Fatalf("edited legacy launch config should be pending: %+v (%v)", projection, err)
+	}
+}
+
 func TestBuildAgentConfigMapsReloadFlag(t *testing.T) {
 	static := buildAgentDeployConfig(appConfig{Type: "static-nginx", Path: "/data/web/site", Reload: true}, "v1", "", "r1")
 	if static.ReloadCmd != "nginx-reload" {
@@ -647,9 +693,8 @@ func TestBuildAgentConfigMapsReloadFlag(t *testing.T) {
 }
 
 func TestContainerManagedUndeployPath(t *testing.T) {
-	a := &api{}
 	for _, runner := range []string{"tomcat", "tongweb"} {
-		got := a.undeployPath("app1", runner)
+		got := undeployPath("app1", appConfig{Runner: runner})
 		if got != "/api/apps/app1?runner=container" {
 			t.Fatalf("runner=%s 的删除应只注销容器托管关系,got %q", runner, got)
 		}
@@ -791,23 +836,23 @@ func TestApplyAppRuntimeState(t *testing.T) {
 	}
 	// 部署成功:版本切到 v2,状态 running,pid 清空
 	put(map[string]any{"id": "x", "type": "native-binary", "version": "v1", "status": "stopped", "pid": float64(123)})
-	a.applyAppRuntimeState("x", "v2", "success")
+	a.applyAppRuntimeState("x", "v2", "success", "")
 	if m := get(); m["version"] != "v2" || m["status"] != "running" || m["pid"] != nil {
 		t.Fatalf("success 应切 v2/running/pid空,got %v", m)
 	}
 	// 回滚:版本不动(保留 v2),状态 running
-	a.applyAppRuntimeState("x", "v3", "rolledback")
+	a.applyAppRuntimeState("x", "v3", "rolledback", "")
 	if m := get(); m["version"] != "v2" || m["status"] != "running" {
 		t.Errorf("rolledback 应保留旧版本 v2,got version=%v status=%v", get()["version"], m["status"])
 	}
 	// 失败:status=failed,版本不动
-	a.applyAppRuntimeState("x", "v3", "failed")
+	a.applyAppRuntimeState("x", "v3", "failed", "")
 	if m := get(); m["status"] != "failed" || m["version"] != "v2" {
 		t.Errorf("failed 应 status=failed/版本不动,got %v", m)
 	}
 	// static 类型:成功 → static
 	put(map[string]any{"id": "x", "type": "static-nginx", "version": "v1"})
-	a.applyAppRuntimeState("x", "v2", "success")
+	a.applyAppRuntimeState("x", "v2", "success", "")
 	if get()["status"] != "static" {
 		t.Errorf("static 成功应 status=static,got %v", get()["status"])
 	}
@@ -820,7 +865,8 @@ func TestApplyLifecycleState(t *testing.T) {
 	b, _ := json.Marshal(map[string]any{"id": "x", "type": "native-binary", "status": "stopped"})
 	s.putEntity("app", "x", b)
 	// stop 返回 active=false
-	a.applyLifecycleState("x", []byte(`{"active":false,"pid":"0"}`))
+	active := false
+	a.applyLifecycleState("x", agentLifecycleState{Active: &active, Pid: "0"}, "")
 	raw, _ := s.getEntity("app", "x")
 	var m map[string]any
 	json.Unmarshal(raw, &m)
@@ -828,10 +874,167 @@ func TestApplyLifecycleState(t *testing.T) {
 		t.Fatalf("stop 应 stopped/pid空,got %v", m)
 	}
 	// start 返回 active=true,pid
-	a.applyLifecycleState("x", []byte(`{"active":true,"pid":"4321"}`))
+	active = true
+	a.applyLifecycleState("x", agentLifecycleState{Active: &active, Pid: "4321"}, "")
 	raw, _ = s.getEntity("app", "x")
 	json.Unmarshal(raw, &m)
 	if m["status"] != "running" || m["pid"] != "4321" {
 		t.Errorf("start 应 running/pid=4321,got %v", m)
+	}
+}
+
+func TestJavaLifecycleStartsWithSavedArguments(t *testing.T) {
+	s := testStore(t)
+	defer s.Close()
+	const id = "java-launch-fixture"
+	if err := s.putEntity("app", id, json.RawMessage(`{"type":"java-jar","runner":"nohup","path":"/srv/apps/a.jar","status":"stopped","jvm":"-Xmx1g","appArgs":"--spring.config.location=/srv/apps/live.yml","javaLaunchDigest":"old"}`)); err != nil {
+		t.Fatal(err)
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/apps/" + id + "/start-java", "/api/apps/" + id + "/restart-java":
+		default:
+			t.Errorf("unexpected Java lifecycle endpoint: %s", r.URL.Path)
+		}
+		var cfg agentDeployConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil ||
+			cfg.JvmArgs != "-Xmx1g" || cfg.Args != "--spring.config.location=/srv/apps/live.yml" {
+			t.Errorf("start configuration did not use saved Java arguments: %v", err)
+		}
+		fmt.Fprint(w, `{"active":true,"pid":"4321","cpu":"4.1%","mem":"92 MB"}`)
+	}
+	agent := httptest.NewServer(http.HandlerFunc(handler))
+	defer agent.Close()
+	a := &api{store: s, agent: &agentClient{base: agent.URL, deploy: agent.Client()}, busy: map[string]int{}}
+	for _, action := range []string{"start", "restart"} {
+		req := httptest.NewRequest(http.MethodPost, "/?action="+action, nil)
+		req.SetPathValue("id", id)
+		w := httptest.NewRecorder()
+		a.agentLifecycle(w, req)
+		raw, _ := s.getEntity("app", id)
+		var out struct {
+			Applied bool   `json:"javaLaunchApplied"`
+			Status  string `json:"status"`
+			Mem     string `json:"mem"`
+			Cpu     string `json:"cpu"`
+			Sampled bool   `json:"lastCheckActive"`
+		}
+		if err := json.Unmarshal(redactAppSecrets(raw), &out); err != nil || w.Code != 200 || !out.Applied ||
+			out.Status != "running" || !out.Sampled || out.Cpu != "4.1%" || out.Mem != "92 MB" ||
+			!strings.Contains(w.Body.String(), `"javaLaunchApplied":true`) {
+			t.Fatalf("%s failed or launch configuration/metrics were not recorded: %d %s (%+v)", action, w.Code, w.Body, out)
+		}
+	}
+}
+
+func TestJavaRunnerChangeChecksOriginalTarget(t *testing.T) {
+	s := testStore(t)
+	defer s.Close()
+	const id = "java-runner-fixture"
+	old := json.RawMessage(`{"name":"fixture","type":"java-jar","runner":"nohup","path":"/srv/apps/a.jar","status":"stopped"}`)
+	if err := s.putEntity("app", id, old); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(state string, httpStatus int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/apps/"+id+"/status" || r.URL.Query().Get("runner") != "nohup" ||
+				r.URL.Query().Get("binPath") != "/srv/apps/a.jar" {
+				t.Errorf("runner check did not use the original target: %s", r.URL)
+			}
+			w.WriteHeader(httpStatus)
+			fmt.Fprint(w, state)
+		}))
+	}
+	for _, tc := range []struct {
+		name, state  string
+		status, want int
+		confirm      bool
+	}{
+		{"active despite stale Console status", `{"active":true}`, 200, 409, false},
+		{"force cannot bypass an active process", `{"active":true}`, 200, 409, true},
+		{"unavailable", `{}`, 502, 409, false},
+		{"stopped", `{"active":false,"state":"stopped"}`, 200, 200, false},
+		{"confirmed path recovery", `{"error":"outside deploy_roots"}`, 400, 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.putEntity("app", id, old); err != nil {
+				t.Fatal(err)
+			}
+			agent := dial(tc.state, tc.status)
+			defer agent.Close()
+			a := &api{store: s, agent: &agentClient{base: agent.URL, http: agent.Client()}, busy: map[string]int{}}
+			body := fmt.Sprintf(`{"name":"fixture","type":"java-jar","runner":"systemd","path":"/srv/apps/a.jar","confirmUnverifiedJavaTarget":%t}`, tc.confirm)
+			req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
+			req.SetPathValue("id", id)
+			w := httptest.NewRecorder()
+			a.putAppConfig(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("runner change: want %d got %d %s", tc.want, w.Code, w.Body)
+			}
+			raw, _ := s.getEntity("app", id)
+			var stored appConfig
+			if err := json.Unmarshal(raw, &stored); err != nil || (stored.Runner == "systemd") != (tc.want == 200) {
+				t.Fatalf("unexpected stored Runner: %q (%v)", stored.Runner, err)
+			}
+			if bytes.Contains(raw, []byte("confirmUnverifiedJavaTarget")) {
+				t.Fatal("one-time confirmation was persisted")
+			}
+		})
+	}
+}
+
+func TestJavaTargetCheckDoesNotBlockAnotherAppConfig(t *testing.T) {
+	s := testStore(t)
+	defer s.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		fmt.Fprint(w, `{"active":false}`)
+	}))
+	defer agent.Close()
+	defer unblock()
+	a := &api{store: s, agent: &agentClient{base: agent.URL, http: agent.Client()}, busy: map[string]int{}}
+	if err := s.putEntity("app", "old", json.RawMessage(`{"name":"old","type":"java-jar","runner":"nohup","path":"/srv/old.jar"}`)); err != nil {
+		t.Fatal(err)
+	}
+	save := func(id, body string) int {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
+		r.SetPathValue("id", id)
+		a.putAppConfig(w, r)
+		return w.Code
+	}
+	changed := make(chan int, 1)
+	go func() {
+		changed <- save("old", `{"name":"old","type":"java-jar","runner":"nohup","path":"/srv/new.jar"}`)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("original Agent did not receive status check")
+	}
+	independent := make(chan int, 1)
+	go func() {
+		independent <- save("other", `{"name":"other","type":"native-binary","runner":"systemd","path":"/srv/other"}`)
+	}()
+	select {
+	case code := <-independent:
+		if code != http.StatusOK {
+			t.Fatalf("other app save failed: %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Agent status check blocked saving an unrelated app")
+	}
+	unblock()
+	select {
+	case code := <-changed:
+		if code != http.StatusOK {
+			t.Fatalf("Java migration failed after status check: %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Java migration did not complete")
 	}
 }

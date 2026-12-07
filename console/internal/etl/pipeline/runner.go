@@ -60,9 +60,11 @@ type node struct {
 
 // replica 是步骤的一个并行实例（自己的 RunContext / 端口 / 临时目录）。
 type replica struct {
-	idx    int
-	rc     *core.RunContext
-	runner core.Runner
+	idx           int
+	rc            *core.RunContext
+	runner        core.Runner
+	publishOutput func() error
+	cleanupOutput func()
 	// outEdges 在副本结束时逐条 producerDone，最后一个生产者关闭目标通道。
 	outEdges []*inbox
 	inboxes  []*inbox
@@ -157,6 +159,9 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 				MemoryBudget: int64(settings.MemoryBudgetMB) << 20, Preview: opts.Preview,
 				Inputs: map[string]*core.InPort{}, Outputs: map[string]*core.OutPort{},
 				Copies: nc, CopyIndex: ci,
+			}
+			rc.StageOutput = func(publish func() error, cleanup func()) {
+				rep.publishOutput, rep.cleanupOutput = publish, cleanup
 			}
 			if opts.OnReject != nil {
 				rc.OnReject = func(row core.Row) { opts.OnReject(nodeID, row) }
@@ -301,6 +306,28 @@ func Run(ctx context.Context, plan *Plan, opts RunOptions) Result {
 	wg.Wait()
 	close(stopTick)
 	<-tickDone
+
+	for _, n := range nodes {
+		for _, rep := range n.reps {
+			if rep.cleanupOutput != nil {
+				defer rep.cleanupOutput()
+			}
+		}
+	}
+	for _, n := range nodes {
+		for _, rep := range n.reps {
+			if failErr == nil && ctx.Err() == nil && rep.publishOutput != nil {
+				if err := rep.publishOutput(); err != nil {
+					failErr, failNode = fmt.Errorf("「%s」发布输出失败：%w", repName(n, rep), err), n.pn.Node.ID
+					n.metrics.Errors.Add(1)
+					opts.Log.For(failNode).Error("%v", failErr)
+					if opts.OnNodeState != nil {
+						opts.OnNodeState(failNode, "failed", failErr)
+					}
+				}
+			}
+		}
+	}
 
 	res := Result{Metrics: snapshot(nodes)}
 	if opts.OnMetrics != nil {

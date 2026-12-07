@@ -1,0 +1,58 @@
+name: Project checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: console/go.mod
+          cache-dependency-path: |
+            console/go.sum
+            agent/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@11.7.0
+          echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
+      - name: Build frontend and check browser compatibility
+        working-directory: console
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Console tests and vet
+        working-directory: console
+        run: |
+          go test -race ./...
+          go vet ./...
+          go vet -tags "etl_live etl_bench" ./...
+      - name: Agent tests and vet
+        working-directory: agent
+        run: |
+          go test -race ./...
+          go vet ./...
+      - name: Validate packaging scripts
+        run: |
+          bash -n deploy/build-release.sh
+          bash -n deploy/install.sh
+      - name: Browser regression
+        working-directory: console
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e --workers=2

@@ -27,7 +27,7 @@ Agent(Go 单二进制，目标机：Deployer / Runner / 备份 / 日志流)
 systemd / pm2 / Tomcat 容器 / nginx 目录
 ```
 
-单机可同机部署;架构上一台 Console 天然支持管多台 Agent。设计细节见 [docs/deploy-platform-design-v1.md](docs/deploy-platform-design-v1.md)。
+单机可同机部署，也可由一台 Console 管理多台 Agent。服务器运维设计见 [服务器运维技术设计](docs/server-operations-technical-design.md)。
 
 数据资源的只读授权约束 Mooncell 工作台中的操作。配置只读资源时，请使用数据库侧仅授予所需读权限的账号，并限制该账号可调用的函数和外部连接能力。数据库本身负责限制其他客户端直连的权限。使用 PostgreSQL 或 Kingbase 时，可选用 `verify-full` 校验服务端证书及主机名，并为 Console 配置受信的 CA。
 
@@ -107,6 +107,10 @@ log_roots    = ["/srv/apps", "/var/log"]    # 允许在线 tail 的日志根目�
 backup_dir   = "/opt/deploy-agent/backups"
 ```
 
+需要由 Console 直接提供 HTTPS 时，在 Console 的 `[server]` 同时设置 `tls_cert` 和 `tls_key`。Console 的 `[security].agent_ca_file` 可指向 PEM CA 文件，供内置及已注册 Agent 使用。启用 `require_tls_agents` 前，可在「Agent 管理」编辑旧地址为 `https://`，保留该 Agent 的应用绑定。
+
+安装脚本默认探测本机端口并按配置选择 HTTP 或 HTTPS。证书使用 DNS 名时，用 `MC_CONSOLE_HEALTH_ORIGIN` 或 `MC_AGENT_HEALTH_ORIGIN` 指定对应的 HTTPS 源地址。私有 CA 可通过 `MC_CONSOLE_HEALTH_CA` 或 `MC_AGENT_HEALTH_CA` 提供。
+
 ## ⚠️ 约束与边界
 
 - **Console 须单实例运行**:健康巡检的「在飞操作引用计数」(busy 集)、分块上传会话、远端 Agent 客户端缓存均为**进程内状态**,SQLite 也以 `MaxOpenConns=1` 单连接串行写入。多实例 Console 并存时这些进程内状态会失效(例如 A 实例正在部署的应用,B 实例的巡检可能误判掉线;两实例并发改同一应用实体存在 read-modify-write 覆盖风险)。当前设计面向单实例交付,如需多实例需引入外部协调(共享 busy 存储 + 行锁),暂不在支持范围。
@@ -137,17 +141,19 @@ retention_days = 30           # 运行记录保留天数
 - **备份与升级(重要)**:`mooncell-etl.key` 是库内全部连接密码与通知凭据的加密密钥,**必须与 `mooncell.db` 成对备份**——只备份数据库、丢失密钥,所有已保存密码无法解密,需逐个连接重输。`install.sh upgrade` 已自动快照二者到 `$PREFIX/backups/pre-upgrade-<时间戳>/`;手工迁移/灾备请用 `./install.sh backup`,并确认备份介质中密钥与库文件同批保管。
 - **迁移**:定义可经「工程列表 → 导出/导入」跨实例迁移,连接引用按名称自动匹配;凭据明文永不导出,导入后需重填。
 
-## � 自更新(Console / Agent)
+## 自更新（Console / Agent）
 
 为离线 / 内网 / 单机 nohup 部署场景设计——无需 ssh、无需 systemd 守护,管理员在浏览器里就能升级两端:
 
 - **Console 自更新**:登录 admin → 「系统」页 → 上传新 `mooncell-console` 二进制。Console 落临时文件并校验 `sha256` + ELF 架构匹配本机 + `--selftest`(只 `loadConfig`,不绑端口/不开 DB) + `--version` 后,备份当前为 `<exe>.old`、原子 `os.Rename` 替换自身,延迟 500ms `syscall.Exec` 用新二进制就地重启(同 PID,端口在新映像启动时重新 bind)。前端轮询 `/api/console/info` 直到版本变为新版即确认重启完成。Console 二进制 `//go:embed all:dist` 内嵌前端,故换一个二进制 = 前后端一起升级。
 - **Agent 自更新**:在「Agent 管理」页按架构(linux amd64/arm64)上传一次 agent 二进制,Console 把匹配包推送到各 Agent 的 `/api/self-update`,Agent 端同款校验链 + self-exec 重启。
 - **校验链 fail-closed**:任一校验不过即保持旧版、删 `<exe>.new`,无损。允许同版本覆盖(管理员常忘记改版本号)。
-- **回滚**:`<exe>.old` 留在二进制旁,新版起不来时手工 `mv <exe>.old <exe>` 重启即可。自更新前建议先备份 `mooncell.db`(跨版本迁移风险)。
+- **Console 网页自更新**先在 SQLite 所在目录的 `upgrade-backups/` 下创建在线数据库快照，保留 ETL 凭据密钥和 Console 配置。快照失败会中止升级。新版起不来时可停机恢复 `<exe>.old`。需要恢复数据库时，按同一批快照还原库和密钥，并核对升级后是否已有新写入。
 - **边界**:仅接受匹配本机 `runtime.GOARCH` 的 linux ELF;darwin 上跑的 Console(开发机)会拒绝任何上传(自更新是 Linux 部署特性)。重启瞬间约 0.5–2s 断连,在飞操作(部署/还原 SSE、分块上传会话、巡检)会被切断,建议在空闲窗口升级。
 
-## �📦 部署类型与制品格式
+## 部署类型与制品格式
+
+在应用列表点「回收站」可查看删除后的应用并还原配置和部署历史。还原后的服务状态为停止，需要上线时重新部署或从 Agent 备份还原。原有用户授权需重新分配。功能上线前已经硬删除的配置无法从回收站还原。
 
 Agent 按**文件魔数**自动判断单文件 / 压缩包;压缩包智能解包(单一顶层目录自动去层)。
 

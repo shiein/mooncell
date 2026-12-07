@@ -147,6 +147,10 @@ func (s *Service) MetadataStructure(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "METADATA_ERROR", sanitizeErrMsg(err.Error()))
 		return
 	}
+	for i := range structure.Columns {
+		column := &structure.Columns[i]
+		column.XLSXRawValue = xlsxUsesRawValue(column.DataType)
+	}
 	writeOK(w, structure)
 }
 

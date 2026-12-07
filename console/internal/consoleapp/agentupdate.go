@@ -188,8 +188,8 @@ func (a *api) listAgentBinaries(w http.ResponseWriter, r *http.Request) {
 // updateAgent 处理 POST /api/agents/{id}/update(admin):按目标 agent 上报架构推送匹配的包到其自更新端点。
 func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !a.tryBeginOp("agent-update:" + id) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停推送 Agent 更新,请稍后重试"})
+	if !a.beginAppOp("agent-update:"+id, true) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "该 Agent 正在更新，或 Console 正在自更新，请稍后重试"})
 		return
 	}
 	defer a.unmarkBusy("agent-update:" + id)
@@ -204,10 +204,14 @@ func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p struct {
-		Os      string `json:"os"`
-		Version string `json:"version"`
+		Os         string `json:"os"`
+		Version    string `json:"version"`
+		InstanceID string `json:"instanceId"`
 	}
-	json.Unmarshal(body, &p)
+	if err := json.Unmarshal(body, &p); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Agent 返回的版本信息无效"})
+		return
+	}
 	arch := archOf(p.Os)
 	if arch == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法识别 Agent 架构(仅支持 linux amd64/arm64): " + p.Os})
@@ -225,6 +229,20 @@ func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 		a.agentBinMu.Unlock()
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Agent 包元数据损坏或缺失摘要/版本,请重新上传"})
 		return
+	}
+	// 批量更新只推送确认时选定的包，且跳过已经到达目标版本的 Agent。
+	// 单台更新保留原有的同版本重新推送入口。
+	if expected := r.URL.Query().Get("expectedSha256"); expected != "" {
+		if expected != meta.Sha256 {
+			a.agentBinMu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "升级包已变更，请刷新 Agent 管理并重新确认"})
+			return
+		}
+		if p.Version == meta.Version {
+			a.agentBinMu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "AGENT_ALREADY_CURRENT", "error": "已是目标版本"})
+			return
+		}
 	}
 	f, err := os.Open(a.agentBinPath(arch))
 	a.agentBinMu.Unlock()
@@ -244,7 +262,7 @@ func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// Agent 已接受并替换二进制、将 self-exec 就地重启;但 200 是在 exec 之前返回的,新版可能起不来。
 	// 必须回探 /api/ping 确认 Agent 以新版本重新上线,才能记"成功"——否则可能升挂了还记成功(nohup 无监管)。
-	ok, gotVer := a.waitAgentVersion(cl, meta.Version, 30*time.Second)
+	ok, gotVer := a.waitAgentVersion(cl, meta.Version, p.Version, p.InstanceID, 30*time.Second)
 	if ok {
 		a.store.appendAudit(user, "更新 Agent", id+" "+p.Version+" → "+meta.Version, "成功")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "confirmed": true, "version": gotVer})
@@ -258,9 +276,9 @@ func (a *api) updateAgent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// waitAgentVersion 自更新推送后回探 Agent:每秒轮询 /api/ping,直到在线且版本==want 或超时。
+// waitAgentVersion 确认回探来自新进程。同版本覆盖要求新版响应带实例标识。
 // 返回是否确认 + 最后一次探到的版本(用于诊断:能 ping 通但版本不对 = 替换/重启出了问题)。
-func (a *api) waitAgentVersion(cl *agentClient, want string, timeout time.Duration) (bool, string) {
+func (a *api) waitAgentVersion(cl *agentClient, want, oldVersion, oldInstance string, timeout time.Duration) (bool, string) {
 	deadline := time.Now().Add(timeout)
 	var last string
 	for time.Now().Before(deadline) {
@@ -270,11 +288,13 @@ func (a *api) waitAgentVersion(cl *agentClient, want string, timeout time.Durati
 			continue
 		}
 		var p struct {
-			Version string `json:"version"`
+			Version    string `json:"version"`
+			InstanceID string `json:"instanceId"`
 		}
 		if json.Unmarshal(body, &p) == nil && p.Version != "" {
 			last = p.Version
-			if p.Version == want {
+			if p.Version == want && (p.InstanceID != "" && p.InstanceID != oldInstance ||
+				p.InstanceID == "" && oldVersion != "" && oldVersion != want) {
 				return true, p.Version
 			}
 		}

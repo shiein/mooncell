@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -76,6 +77,8 @@ func (a *agent) precheck(w http.ResponseWriter, r *http.Request) {
 			add("端口检查 :"+port, true, "容器托管应用无独立平台进程,端口由现有容器服务,跳过空闲检查")
 		case portFree(port):
 			add("端口空闲 :"+port, true, "")
+		case a.managedAppOwnsPort(q.Get("managedApp"), q.Get("runner"), q.Get("binPath"), port):
+			add("端口由当前应用使用 :"+port, true, "")
 		case q.Get("runner") == "pm2" && containerNameRe.MatchString(adoptName):
 			adopted, _ := pm2("pid", adoptName)
 			adopted = strings.TrimSpace(adopted)
@@ -121,6 +124,39 @@ func (a *agent) precheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"checks": checks})
+}
+
+func (a *agent) managedAppOwnsPort(id, runner, binPath, port string) bool {
+	if !validName(id) {
+		return false
+	}
+	var pid string
+	switch runner {
+	case "nohup":
+		if !withinRoots(binPath, a.cfg.Paths.DeployRoots) {
+			return false
+		}
+		state, ok := readNohupState(DeployConfig{BinPath: binPath})
+		if !ok || !stateAlive(state) {
+			return false
+		}
+		pid = strconv.Itoa(state.Pid)
+	case "systemd":
+		pid = strings.TrimSpace(mainPID(id))
+	case "pm2":
+		pid, _ = pm2("pid", unitName(id))
+		pid = strings.TrimSpace(pid)
+	}
+	if pid == "" || pid == "0" {
+		return false
+	}
+	owners := portOwnerPIDs(port)
+	for _, owner := range owners {
+		if !pidMatches(pid, []string{owner}) {
+			return false
+		}
+	}
+	return len(owners) > 0
 }
 
 // portFree 尝试在该端口监听判断是否空闲。

@@ -7,8 +7,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 func cleanupMultipart(r *http.Request) {
@@ -137,7 +140,15 @@ func runSSE(w http.ResponseWriter, run func(emit func(Step)) DeployResult) {
 	if !ok {
 		return
 	}
-	res := run(func(s Step) { sse("step", s) })
+	res := run(func(s Step) {
+		s.Timestamp = time.Now().UnixMilli()
+		if s.InProgress {
+			sse("step_progress", s)
+		} else {
+			sse("step", s)
+		}
+	})
+	res.Timestamp = time.Now().UnixMilli()
 	sse("done", res)
 }
 
@@ -193,8 +204,14 @@ func nohupStatusJSON(w http.ResponseWriter, id, binPath string) {
 	if alive {
 		pid, state = fmt.Sprint(st.Pid), "online"
 	}
-	cpu, mem := procStats(pid)
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "active": alive, "state": state, "pid": pid, "cpu": cpu, "mem": mem})
+	writeAppProcessStatus(w, id, alive, state, pid)
+}
+
+func writeAppProcessStatus(w http.ResponseWriter, id string, active bool, state, pid string) {
+	cpu, cpuHost, mem := procStats(pid)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "active": active, "state": state, "pid": pid, "cpu": cpu, "cpuHost": cpuHost, "mem": mem,
+	})
 }
 
 // appStatus 处理 GET /api/apps/{id}/status?runner=<systemd|pm2|nohup>:返回进程托管状态。
@@ -213,33 +230,28 @@ func (a *agent) appStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("runner") == "pm2" {
 		name := pm2NameReq(r, id)
-		online := pm2Online(name)
-		pid, _ := pm2("pid", name)
-		pid = strings.TrimSpace(pid)
-		state := "stopped"
-		if online {
-			state = "online"
-		}
-		cpu, mem := procStats(pid)
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "active": online, "state": state, "pid": pid, "cpu": cpu, "mem": mem})
+		pm2StatusJSON(w, id, pm2PIDs(name))
 		return
 	}
 	state, _ := sysctl("is-active", unitName(id))
 	pid := mainPID(id)
-	cpu, mem := procStats(pid)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":     id,
-		"active": isActive(id),
-		"state":  state,
-		"pid":    pid,
-		"cpu":    cpu,
-		"mem":    mem,
-	})
+	writeAppProcessStatus(w, id, isActive(id), state, pid)
 }
 
-// appLifecycle 处理 POST /api/apps/{id}/lifecycle?action=start|stop&runner=<systemd|pm2>:
-// 真机启停已托管的进程(不重新部署),返回启停后的真实状态。前端不再前端伪造启停/pid。
+// appLifecycle 启停或重启已托管进程，返回操作后的真实状态。
 func (a *agent) appLifecycle(w http.ResponseWriter, r *http.Request) {
+	a.runAppLifecycle(w, r, "")
+}
+
+func (a *agent) startConfiguredJava(w http.ResponseWriter, r *http.Request) {
+	a.runAppLifecycle(w, r, "start")
+}
+
+func (a *agent) restartConfiguredJava(w http.ResponseWriter, r *http.Request) {
+	a.runAppLifecycle(w, r, "restart")
+}
+
+func (a *agent) runAppLifecycle(w http.ResponseWriter, r *http.Request, javaAction string) {
 	id := r.PathValue("id")
 	if !requireValidID(w, id) {
 		return
@@ -251,8 +263,12 @@ func (a *agent) appLifecycle(w http.ResponseWriter, r *http.Request) {
 	defer a.endOp()
 	defer a.lockApp(id)() // 与部署/还原同锁:同应用启停与部署串行,防并发改同一 unit/pm2/nohup spec
 	action := r.URL.Query().Get("action")
-	if action != "start" && action != "stop" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action 仅支持 start|stop"})
+	if javaAction != "" {
+		a.applyJavaStart(w, r, id, javaAction == "restart")
+		return
+	}
+	if action != "start" && action != "stop" && action != "restart" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action 仅支持 start|stop|restart"})
 		return
 	}
 	if r.URL.Query().Get("runner") == "nohup" {
@@ -262,10 +278,10 @@ func (a *agent) appLifecycle(w http.ResponseWriter, r *http.Request) {
 		}
 		if action == "stop" {
 			nohupStop(DeployConfig{BinPath: bp})
-		} else if nohupAlive(DeployConfig{BinPath: bp}) {
+		} else if action == "start" && nohupAlive(DeployConfig{BinPath: bp}) {
 			// 幂等:已在运行(身份匹配)则直接返回现状,不重复 launch 出第二份进程
-		} else if _, err := nohupStartFromSpec(bp); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "start 失败: " + err.Error()})
+		} else if _, err := nohupStartFromSpec(bp, action == "restart"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		nohupStatusJSON(w, id, bp)
@@ -286,21 +302,146 @@ func (a *agent) appLifecycle(w http.ResponseWriter, r *http.Request) {
 	}
 	// 返回启停后的真实托管状态(与 appStatus 同形),供前端权威刷新。
 	if pm {
-		online := pm2Online(pmName)
-		pid, _ := pm2("pid", pmName)
-		pid = strings.TrimSpace(pid)
-		state := "stopped"
-		if online {
-			state = "online"
+		var pids string
+		if action != "stop" {
+			pids = stablePM2PIDs(pmName, pm2OnlineRetries, pm2OnlineInterval, pm2StabilityWindow)
+		} else {
+			pids = pm2PIDs(pmName)
 		}
-		cpu, mem := procStats(pid)
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "active": online, "state": state, "pid": pid, "cpu": cpu, "mem": mem})
+		pm2StatusJSON(w, id, pids)
+		return
+	}
+	if action == "restart" {
+		active, state, pid := stableSystemdStatus(id)
+		writeAppProcessStatus(w, id, active, state, pid)
 		return
 	}
 	state, _ := sysctl("is-active", unitName(id))
 	pid := mainPID(id)
-	cpu, mem := procStats(pid)
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "active": isActive(id), "state": state, "pid": pid, "cpu": cpu, "mem": mem})
+	writeAppProcessStatus(w, id, isActive(id), state, pid)
+}
+
+// applyJavaStart updates the managed runner using the currently saved Console configuration.
+// The artifact stays in place and the operation uses the same lock as deployment.
+func (a *agent) applyJavaStart(w http.ResponseWriter, r *http.Request, id string, restart bool) {
+	var cfg DeployConfig
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&cfg); err != nil ||
+		cfg.Type != "java-jar" || cfg.Pm2Name != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "需要有效的 Java 托管启动配置"})
+		return
+	}
+	cfg.ID = id
+	if !filepath.IsAbs(cfg.BinPath) || !withinRoots(cfg.BinPath, a.cfg.Paths.DeployRoots) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "JAR 路径须位于 Agent 的 deploy_roots 内"})
+		return
+	}
+	if info, err := os.Stat(cfg.BinPath); err != nil || !info.Mode().IsRegular() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "找不到可用的 JAR 制品，请检查制品路径或先部署"})
+		return
+	}
+
+	err := a.launchConfiguredJava(cfg, restart)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	var pid string
+	var active bool
+	state := "stopped"
+	switch cfg.Runner {
+	case "nohup":
+		if st, ok := readNohupState(cfg); ok && stateAlive(st) {
+			active, pid = true, fmt.Sprint(st.Pid)
+		}
+	case "pm2":
+		pm2StatusJSON(w, id, stablePM2PIDs(unitName(id), pm2OnlineRetries, pm2OnlineInterval, pm2StabilityWindow))
+		return
+	default:
+		active, state, pid = stableSystemdStatus(id)
+	}
+	if active && state == "stopped" {
+		state = "online"
+	}
+	writeAppProcessStatus(w, id, active, state, strings.TrimSpace(pid))
+}
+
+func stableSystemdStatus(id string) (active bool, state, pid string) {
+	// Type=simple can return while the process is still validating its arguments.
+	firstPID := mainPID(id)
+	time.Sleep(350 * time.Millisecond)
+	state, _ = sysctl("is-active", unitName(id))
+	pid = mainPID(id)
+	if state == "active" && (firstPID == "" || firstPID == "0" || pid != firstPID) {
+		return false, "restarting", pid
+	}
+	return state == "active", state, pid
+}
+
+func activeOrChangingSystemd(id string) bool {
+	state, _ := sysctl("is-active", unitName(id))
+	switch state {
+	case "active", "activating", "reloading", "deactivating":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *agent) launchConfiguredJava(cfg DeployConfig, restart bool) error {
+	const running = "应用已在运行，停止后再启动以应用保存的配置"
+	// Also catch pre-existing configurations saved with a different runner on this host.
+	if cfg.Runner != "nohup" && nohupAlive(cfg) {
+		return errors.New("检测到同一 JAR 仍由 nohup 运行，请先停止原进程")
+	}
+	if cfg.Runner != "systemd" && fileExists(unitPath(cfg.ID)) && activeOrChangingSystemd(cfg.ID) {
+		return errors.New("检测到此应用的 systemd 服务仍在运行，请先停止原服务")
+	}
+	if cfg.Runner != "pm2" {
+		if _, err := exec.LookPath("pm2"); err == nil && pm2Online(unitName(cfg.ID)) {
+			return errors.New("检测到此应用仍由 PM2 运行，请先停止原进程")
+		}
+	}
+	switch cfg.Runner {
+	case "nohup":
+		if strings.TrimSpace(cfg.User) != "" {
+			return errors.New("nohup 不支持指定启动用户")
+		}
+		if !restart && nohupAlive(cfg) {
+			return errors.New(running)
+		}
+		_, err := a.startNohup(cfg, restart)
+		return err
+	case "pm2":
+		if !restart && pm2Online(unitName(cfg.ID)) {
+			return errors.New(running)
+		}
+		eco, err := writePm2Eco(cfg)
+		if err != nil {
+			return fmt.Errorf("写入 PM2 启动配置失败: %w", err)
+		}
+		_, err = pm2Start(cfg, eco)
+		return err
+	case "systemd":
+		if !restart && activeOrChangingSystemd(cfg.ID) {
+			return errors.New("应用正在运行或切换状态，停止后再启动以应用保存的配置")
+		}
+		if err := writeUnit(cfg); err != nil {
+			return fmt.Errorf("写入 systemd 启动配置失败: %w", err)
+		}
+		if out, err := sysctl("daemon-reload"); err != nil {
+			return fmt.Errorf("重新加载 systemd 启动配置失败: %s %w", out, err)
+		}
+		action := "start"
+		if restart {
+			action = "restart"
+		}
+		if out, err := sysctl(action, unitName(cfg.ID)); err != nil {
+			return fmt.Errorf("启动失败: %s %w", out, err)
+		}
+		return nil
+	default:
+		return errors.New("Java 启动配置的 Runner 不受支持")
+	}
 }
 
 // undeploy 处理 DELETE /api/apps/{id}:停止并移除 unit/pm2/nohup spec/软链(保留制品与备份)；

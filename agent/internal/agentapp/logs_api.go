@@ -74,7 +74,7 @@ func (a *agent) logStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		path := nohupResolvedLogPath(bp)
-		if !withinRoots(path, a.cfg.Paths.LogRoots) {
+		if !withinRoots(path, a.nohupReadLogRoots(bp, path)) {
 			sse("line", map[string]any{"ts": time.Now().UnixMilli(), "level": "error", "text": "日志路径不在 log_roots 白名单内: " + path})
 			return
 		}
@@ -167,7 +167,7 @@ func (a *agent) logDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		path := nohupResolvedLogPath(bp)
-		if !withinRoots(path, a.cfg.Paths.LogRoots) {
+		if !withinRoots(path, a.nohupReadLogRoots(bp, path)) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "日志路径不在 log_roots 白名单内"})
 			return
 		}

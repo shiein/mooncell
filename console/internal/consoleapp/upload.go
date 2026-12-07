@@ -25,9 +25,9 @@ type uploadSession struct {
 	ID        string
 	Path      string // 临时文件路径(块顺序追加)
 	Filename  string
-	Size      int64 // 客户端声明的总字节
-	Received  int64 // 已落盘字节
-	NextIndex int   // 下一个期望的块序号(0 起)
+	Size      int64  // 客户端声明的总字节
+	Received  int64  // 已落盘字节
+	NextIndex int    // 下一个期望的块序号(0 起)
 	AppID     string // 绑定的目标应用:非 admin 必填;部署时与路径 app id 复验
 	Owner     string // 创建会话的用户,块上传/中止须本人
 	Created   time.Time
@@ -83,6 +83,9 @@ func (a *api) uploadStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if !a.canAccessApp(user, role, appID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权为该应用上传制品"})
+		return
+	}
+	if !a.requireAppUnlocked(w, r, appID) {
 		return
 	}
 	id := newUploadID()

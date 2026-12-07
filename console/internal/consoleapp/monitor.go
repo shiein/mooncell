@@ -40,12 +40,22 @@ func (a *api) markBusy(id string) {
 // 否则占用 busy 额度并推进代际。与 beginDrain 在同一把 busyMu 下互斥,杜绝"自更新门禁检查通过后
 // 新操作又进来、最终被 self-exec 重启打断"的竞态。返回 false 表示正在自更新,应回 409。
 func (a *api) tryBeginOp(id string) bool {
+	return a.beginAppOp(id, false)
+}
+
+func (a *api) beginAppOp(id string, exclusive bool) bool {
 	a.busyMu.Lock()
 	defer a.busyMu.Unlock()
-	if a.draining {
+	if a.draining || a.exclusiveAppOps[id] || (exclusive && a.busy[id] != 0) {
 		return false
 	}
 	a.incBusyLocked(id)
+	if exclusive {
+		if a.exclusiveAppOps == nil {
+			a.exclusiveAppOps = make(map[string]bool)
+		}
+		a.exclusiveAppOps[id] = true
+	}
 	return true
 }
 
@@ -98,6 +108,7 @@ func (a *api) unmarkBusy(id string) {
 	a.busyMu.Lock()
 	if a.busy[id] <= 1 {
 		delete(a.busy, id)
+		delete(a.exclusiveAppOps, id)
 	} else {
 		a.busy[id]--
 	}
@@ -188,7 +199,10 @@ func (a *api) monitorAgentIDs() []string {
 // HTTP 慢调用(5s 超时)并发,落库在主 goroutine 串行(SQLite 单连接,避免连接争用)。
 func (a *api) sampleMetrics() {
 	now := time.Now().UnixMilli()
-	type job struct{ id string; cl *agentClient }
+	type job struct {
+		id string
+		cl *agentClient
+	}
 	var jobs []job
 	for _, id := range a.monitorAgentIDs() {
 		if cl := a.resolveAgentByID(id); cl != nil {
@@ -196,9 +210,9 @@ func (a *api) sampleMetrics() {
 		}
 	}
 	type result struct {
-		id         string
+		id             string
 		cpu, mem, disk float64
-		ok         bool
+		ok             bool
 	}
 	resCh := make(chan result, len(jobs))
 	monitorWorkerPool(len(jobs), monitorConcurrency, func(i int) {
@@ -273,37 +287,26 @@ func (a *api) checkAppsHealth() {
 		jobs = append(jobs, job{app, cl, a.appStatusPath(app.ID, app.Runner), a.appEpochOf(app.ID)})
 	}
 	type result struct {
-		app          monApp
-		active       bool
-		pid, cpu, mem string
-		ok           bool
-		epoch        uint64
+		app   monApp
+		state agentLifecycleState
+		epoch uint64
 	}
 	resCh := make(chan result, len(jobs))
 	monitorWorkerPool(len(jobs), monitorConcurrency, func(i int) {
 		j := jobs[i]
 		status, body, err := j.cl.get(j.path)
 		if err != nil || status != http.StatusOK {
-			resCh <- result{app: j.app}
 			return // Agent/应用不可达:不臆造掉线(可能只是 Agent 网络问题)
 		}
-		var st struct {
-			Active bool   `json:"active"`
-			Pid    string `json:"pid"`
-			Cpu    string `json:"cpu"`
-			Mem    string `json:"mem"`
-		}
-		if json.Unmarshal(body, &st) != nil {
-			resCh <- result{app: j.app}
+		var st agentLifecycleState
+		if json.Unmarshal(body, &st) != nil || st.Active == nil {
 			return
 		}
-		resCh <- result{app: j.app, active: st.Active, pid: st.Pid, cpu: st.Cpu, mem: st.Mem, ok: true, epoch: j.epoch}
+		resCh <- result{app: j.app, state: st, epoch: j.epoch}
 	})
 	close(resCh)
 	for r := range resCh {
-		if r.ok {
-			a.applyMonitorState(r.app, r.active, r.pid, r.cpu, r.mem, r.epoch)
-		}
+		a.applyMonitorState(r.app, r.state, r.epoch)
 	}
 }
 
@@ -340,7 +343,7 @@ func monitorWorkerPool(n, concurrency int, task func(i int)) {
 
 // applyMonitorState 据巡检到的真机运行态保守更新应用实体的权威 status/pid/cpu/mem + lastCheck,
 // 仅在 running→failed(掉线)、failed|stopped→running(恢复)两类迁移时改 status 并记审计。
-func (a *api) applyMonitorState(app monApp, active bool, pid, cpu, mem string, epoch uint64) {
+func (a *api) applyMonitorState(app monApp, state agentLifecycleState, epoch uint64) {
 	defer a.lockAppEntity(app.ID)() // 与部署/启停/配置写回串行,防读改写丢更新
 	// 代际校验:派发本次巡检后若有启停/部署/还原/下线介入(markBusy 推进代际),
 	// 本次结果已是陈旧观测,丢弃——否则较晚返回的旧巡检会把刚落库的 stopped 又改回 running。
@@ -356,17 +359,19 @@ func (a *api) applyMonitorState(app monApp, active bool, pid, cpu, mem string, e
 		return
 	}
 	prev, _ := m["status"].(string)
+	active := *state.Active
 	now := time.Now().UnixMilli()
 	m["lastCheck"] = now
 	m["lastCheckActive"] = active
 
 	transition := "" // 非空则记审计
 	if active {
-		if pid != "" && pid != "0" {
-			m["pid"] = pid
+		if state.Pid != "" && state.Pid != "0" {
+			m["pid"] = state.Pid
 		}
-		m["cpu"] = orDash(cpu)
-		m["mem"] = orDash(mem)
+		m["cpu"] = orDash(state.Cpu)
+		m["cpuHost"] = orDash(state.CPUHost)
+		m["mem"] = orDash(state.Mem)
 		if prev == "failed" || prev == "stopped" {
 			m["status"] = "running"
 			transition = "恢复运行"
@@ -374,6 +379,7 @@ func (a *api) applyMonitorState(app monApp, active bool, pid, cpu, mem string, e
 			m["status"] = "running" // 已 running:幂等,不记审计
 		}
 	} else {
+		delete(m, "cpuHost")
 		// 仅「本以为在跑」却探到不活动才判掉线;手动 stopped / 已 failed / static 不翻动。
 		if prev == "running" {
 			m["status"] = "failed"

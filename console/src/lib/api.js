@@ -119,9 +119,9 @@ async function listAgentNodes() {
   } catch (e) { return null; }
 }
 
-async function addAgentNode(payload) {
-  const r = await fetch('/api/agents', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+async function addAgentNode(payload, id) {
+  const r = await fetch(id ? `/api/agents/${encodeURIComponent(id)}` : '/api/agents', {
+    method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload), credentials: 'same-origin',
   });
   const d = await r.json().catch(() => ({}));
@@ -162,10 +162,16 @@ async function uploadAgentBinary(file, arch, version) {
   return d;
 }
 
-async function updateAgentNode(id) {
-  const r = await fetch(`/api/agents/${encodeURIComponent(id)}/update`, { method: 'POST', credentials: 'same-origin' });
+async function updateAgentNode(id, expectedSha256) {
+  const path = `/api/agents/${encodeURIComponent(id)}/update`;
+  const url = expectedSha256 ? `${path}?expectedSha256=${encodeURIComponent(expectedSha256)}` : path;
+  const r = await fetch(url, { method: 'POST', credentials: 'same-origin' });
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || '更新失败');
+  if (!r.ok) {
+    const error = new Error(d.error || '更新失败');
+    error.code = d.code;
+    throw error;
+  }
   return d;
 }
 
@@ -228,15 +234,22 @@ async function getAppStatus(appId) {
   } catch (e) { return null; }
 }
 
-// 真机启停已托管进程(systemd/pm2):action=start|stop;返回启停后真实状态 {active,state,pid},失败返回 null。
+// 真机启停已托管进程，返回 Agent 的状态或 Console/Agent 提供的失败原因。
 async function setAppLifecycle(appId, action) {
   try {
     const r = await fetch(`/api/agent/apps/${encodeURIComponent(appId)}/lifecycle?action=${action}`, {
       method: 'POST', credentials: 'same-origin',
     });
-    if (!r.ok) return null;
-    return await r.json();
-  } catch (e) { return null; }
+    const data = await r.json().catch(() => null);
+    if (!r.ok) return {
+      error: data?.error || `启停请求失败（HTTP ${r.status}）`,
+      status: typeof data?.status?.active === 'boolean' ? data.status : undefined,
+    };
+    if (typeof data?.active !== 'boolean') return { error: '启停响应缺少进程状态，请刷新应用状态' };
+    return { status: data };
+  } catch {
+    return { error: '无法连接 Console，请检查网络后刷新应用状态' };
+  }
 }
 
 // 新建应用前真实预检(路径可写/端口空闲/运行时可用);失败返回 null。
@@ -310,9 +323,20 @@ async function saveAppConfig(app) {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(app), credentials: 'same-origin',
     });
-    if (!r.ok) { const d = await r.json().catch(() => ({})); return { error: d.error || ('保存失败 (' + r.status + ')') }; }
-    return { ok: true };
+    if (!r.ok) { const d = await r.json().catch(() => ({})); return { error: d.error || ('保存失败 (' + r.status + ')'), code: d.code }; }
+    return await r.json();
   } catch (e) { return { error: 'Console 不可达: ' + (e.message || e) }; }
+}
+
+async function saveAppTags(id, tags) {
+  const r = await fetch(`/api/apps/${encodeURIComponent(id)}/tags`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tags }), credentials: 'same-origin',
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `保存标签失败 (${r.status})`);
+  if (!Array.isArray(d.tags)) throw new Error('保存标签失败：Console 未返回标签列表');
+  return d.tags;
 }
 
 async function deleteEntity(kind, id) {
@@ -326,10 +350,66 @@ async function deleteEntity(kind, id) {
 
 // appDelete:服务端权威删除应用(DELETE /api/apps/{id})——后端先经 Agent 下线(停服 +
 // 清理 unit/pm2/nohup),成功后才删元数据并审计。不能走通用 /api/data 删除(后端禁止删 app)。
-async function appDelete(appId) {
-  const r = await fetch(`/api/apps/${encodeURIComponent(appId)}`, { method: 'DELETE', credentials: 'same-origin' });
+async function appDelete(appId, key) {
+  const r = await fetch(`/api/apps/${encodeURIComponent(appId)}`, {
+    method: 'DELETE', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
+  });
   if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || ('删除失败 (' + r.status + ')')); }
   return r.json().catch(() => ({}));
+}
+
+async function appTrashPage(offset, signal) {
+  const r = await fetch(`/api/apps/trash?offset=${offset}`, { credentials: 'same-origin', signal });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || '读取回收站失败');
+  return d;
+}
+
+async function appTrashRestore(appId, agentId) {
+  const r = await fetch(`/api/apps/trash/${encodeURIComponent(appId)}/restore`, {
+    method: 'POST', credentials: 'same-origin',
+    ...(agentId ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agentId }) } : {}),
+  });
+  const d = await r.json();
+  if (!r.ok) throw Object.assign(new Error(d.error || '还原应用失败'), { code: d.code });
+  return d.app;
+}
+
+async function appOperationLock(appId, action = 'lock', options) {
+  const r = await fetch(`/api/apps/${encodeURIComponent(appId)}/${action}`, {
+    credentials: 'same-origin', cache: 'no-store', ...options,
+  });
+  const result = await r.json().catch(() => ({}));
+  if (!r.ok || typeof result.locked !== 'boolean') {
+    throw new Error(result.error || `读取应用锁定状态失败（HTTP ${r.status}）`);
+  }
+  return result;
+}
+
+async function listAppConfigs(signal) {
+  const r = await fetch('/api/apps', { credentials: 'same-origin', signal });
+  if (!r.ok) throw new Error('刷新应用列表失败');
+  return (await r.json()).apps;
+}
+
+async function listAppReleases(appId, offset, signal) {
+  const r = await fetch(`/api/apps/${encodeURIComponent(appId)}/releases?offset=${offset}&limit=25`,
+    { credentials: 'same-origin', signal });
+  if (!r.ok) throw new Error('读取部署记录失败');
+  return r.json();
+}
+
+async function readLogHistory(appId, source, query, { signal, files = false } = {}) {
+  const params = new URLSearchParams({ source: source.kind, ...query });
+  if (source.path) params.set('path', source.path);
+  const r = await fetch(`/api/agent/apps/${encodeURIComponent(appId)}/logs/history${files ? '/files' : ''}?${params}`, {
+    credentials: 'same-origin', cache: 'no-store', signal,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `读取历史日志失败（HTTP ${r.status}）`);
+  if (!Array.isArray(files ? data.files : data.items)) throw new Error('Agent 返回了无效的历史日志响应');
+  return data;
 }
 
 // consumeSSE 消费一个 text/event-stream 响应:按 \n\n 分帧,解析 event/data,
@@ -535,7 +615,8 @@ export {
   listAgentBinaries, uploadAgentBinary, updateAgentNode,
   uploadCabinetFile, removeCabinetFile, setCabinetFilePublic, getPubLimits,
   getAgentCapabilities, getAgentSystem, getAgentPing, getAgentMetrics, precheckApp, getAppStatus, setAppLifecycle,
-  hydrateData, listAuditPage, putEntity, saveAppConfig, deleteEntity, appDelete, setUnauthorizedHandler, deployViaAgentStream,
-  listAgentBackups, restoreViaAgentStream, streamAppLogs,
+  hydrateData, listAuditPage, putEntity, saveAppConfig, saveAppTags, deleteEntity, appDelete, setUnauthorizedHandler, deployViaAgentStream,
+  listAgentBackups, restoreViaAgentStream, streamAppLogs, readLogHistory,
+  appTrashPage, appTrashRestore, appOperationLock, listAppConfigs, listAppReleases,
   getConsoleInfo, consoleSelfUpdate,
 };

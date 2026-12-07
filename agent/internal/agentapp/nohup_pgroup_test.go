@@ -24,7 +24,7 @@ func TestNohupStopReapsProcessGroup(t *testing.T) {
 		LogPath: filepath.Join(dir, "app.log"),
 		PidFile: binPath + ".pid",
 	}
-	if _, err := nohupLaunch(spec); err != nil {
+	if _, err := nohupLaunch(spec, nil); err != nil {
 		t.Fatalf("nohupLaunch: %v", err)
 	}
 

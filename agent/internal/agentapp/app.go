@@ -2,6 +2,7 @@ package agentapp
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 // agentVersion 由根 package main 的构建版本传入，供版本接口和自更新审计使用。
 var agentVersion = "v0.1.0"
+var agentInstanceID = rand.Text()
 
 // agent 持有配置与运行期状态,挂载各 HTTP handler。
 type agent struct {
@@ -27,9 +29,10 @@ type agent struct {
 	locks        sync.Map     // namespaced key → *sync.Mutex,同应用及同部署目标操作串行
 	selfUpdateMu sync.Mutex   // 自更新全局串行:固定临时路径 <exe>.new 不能被并发推送互相踩
 	logStreams   atomic.Int64 // 活跃日志 SSE 流计数:限并发,防 viewer 大量长连接耗尽 fd/子进程
-	opMu         sync.Mutex   // 保护 opsInFlight/draining:自更新 drain 门禁与部署/还原/启停/下线协调
-	opsInFlight  int          // 在飞状态变更操作数;自更新前置 draining 并等其清零,避免 self-exec 打断在飞部署
-	draining     bool         // 自更新 draining:置位后 beginOp 拒绝新操作
+	logHistory   logHistorySnapshots
+	opMu         sync.Mutex // 保护 opsInFlight/draining:自更新 drain 门禁与部署/还原/启停/下线协调
+	opsInFlight  int        // 在飞状态变更操作数;自更新前置 draining 并等其清零,避免 self-exec 打断在飞部署
+	draining     bool       // 自更新 draining:置位后 beginOp 拒绝新操作
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -76,6 +79,8 @@ func Run(version string, args []string) {
 	mux.HandleFunc("POST /api/apps/{id}/deploy/stream", a.tokenAuth(a.deployStream)) // SSE 实时日志流
 	mux.HandleFunc("GET /api/apps/{id}/status", a.tokenAuth(a.appStatus))
 	mux.HandleFunc("POST /api/apps/{id}/lifecycle", a.tokenAuth(a.appLifecycle))
+	mux.HandleFunc("POST /api/apps/{id}/start-java", a.tokenAuth(a.startConfiguredJava))
+	mux.HandleFunc("POST /api/apps/{id}/restart-java", a.tokenAuth(a.restartConfiguredJava))
 	mux.HandleFunc("DELETE /api/apps/{id}", a.tokenAuth(a.undeploy))
 
 	// 一键还原:列出历史备份,用指定备份制品重跑部署流水线(还原前自动备份当前版本,失败自动回滚)
@@ -89,6 +94,8 @@ func Run(version string, args []string) {
 	mux.HandleFunc("GET /api/apps/{id}/logs/stream", a.tokenAuth(a.logStream))
 	mux.HandleFunc("GET /api/apps/{id}/logs/download", a.tokenAuth(a.logDownload))      // 时间范围导出 gzip
 	mux.HandleFunc("GET /api/apps/{id}/logs/file/stream", a.tokenAuth(a.logFileStream)) // 文件日志 tail(log_roots 白名单)
+	mux.HandleFunc("GET /api/apps/{id}/logs/history/files", a.tokenAuth(a.logHistoryFiles))
+	mux.HandleFunc("GET /api/apps/{id}/logs/history", a.tokenAuth(a.searchLogHistory))
 
 	// Agent 自更新:Console 推送新二进制 → 校验架构/sha/自检 → 原子替换自身 → self-exec 就地重启
 	mux.HandleFunc("POST /api/self-update", a.tokenAuth(a.selfUpdate))
@@ -137,12 +144,13 @@ func (a *agent) logCaps() {
 func (a *agent) ping(w http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"agent":   host,
-		"version": agentVersion,
-		"os":      runtime.GOOS + "/" + runtime.GOARCH,
-		"uptime":  int(time.Since(a.started).Seconds()),
-		"time":    time.Now().UnixMilli(),
+		"ok":         true,
+		"agent":      host,
+		"version":    agentVersion,
+		"instanceId": agentInstanceID,
+		"os":         runtime.GOOS + "/" + runtime.GOARCH,
+		"uptime":     int(time.Since(a.started).Seconds()),
+		"time":       time.Now().UnixMilli(),
 	})
 }
 

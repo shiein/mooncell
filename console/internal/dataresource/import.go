@@ -109,12 +109,13 @@ func (s *ImportSession) invalidate() {
 
 // ImportPreviewResult 是预览返回。
 type ImportPreviewResult struct {
-	ImportID string     `json:"importId"`
-	Format   string     `json:"format"`
-	Sheets   []string   `json:"sheets,omitempty"` // XLSX 的工作表列表
-	Sheet    string     `json:"sheet,omitempty"`  // 当前预览工作表
-	Columns  []string   `json:"columns"`          // 表头列名
-	Preview  [][]string `json:"preview"`          // 预览行（含表头）
+	ImportID   string     `json:"importId"`
+	Format     string     `json:"format"`
+	Sheets     []string   `json:"sheets,omitempty"`     // XLSX 的工作表列表
+	Sheet      string     `json:"sheet,omitempty"`      // 当前预览工作表
+	Columns    []string   `json:"columns"`              // 表头列名
+	Preview    [][]string `json:"preview"`              // 预览行（含表头）
+	RawPreview [][]string `json:"rawPreview,omitempty"` // XLSX 未应用显示格式的预览行
 }
 
 // ImportExecuteResult 是执行结果。
@@ -417,9 +418,14 @@ func (s *Service) parseXLSXPreview(session *ImportSession) (*ImportPreviewResult
 		return nil, fmt.Errorf("读取 XLSX 失败: %w", err)
 	}
 	defer iter.Close()
-	var preview [][]string
+	raw, err := f.Rows(session.Sheet)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	var preview, rawPreview [][]string
 	for len(preview) <= ImportPreviewRows && iter.Next() {
-		row, err := iter.Columns()
+		row, values, err := xlsxImportRow(iter, raw)
 		if err != nil {
 			return nil, fmt.Errorf("读取 XLSX 行失败: %w", err)
 		}
@@ -428,6 +434,7 @@ func (s *Service) parseXLSXPreview(session *ImportSession) (*ImportPreviewResult
 		}
 		// Columns 返回底层缓冲复用风险：拷贝一份
 		preview = append(preview, append([]string(nil), row...))
+		rawPreview = append(rawPreview, values)
 	}
 	if err := iter.Error(); err != nil {
 		return nil, fmt.Errorf("读取 XLSX 失败: %w", err)
@@ -438,12 +445,13 @@ func (s *Service) parseXLSXPreview(session *ImportSession) (*ImportPreviewResult
 	session.Preview = preview
 	session.Columns = preview[0]
 	return &ImportPreviewResult{
-		ImportID: session.ID,
-		Format:   "xlsx",
-		Sheets:   sheets,
-		Sheet:    session.Sheet,
-		Columns:  preview[0],
-		Preview:  preview,
+		ImportID:   session.ID,
+		Format:     "xlsx",
+		Sheets:     sheets,
+		Sheet:      session.Sheet,
+		Columns:    preview[0],
+		Preview:    preview,
+		RawPreview: rawPreview,
 	}, nil
 }
 
@@ -726,7 +734,7 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 	}
 
 	// 设计：动态对象名只能来自已读取的元数据——Describe 校验表与列存在
-	resolvedCols, nullableByCol, err := validateImportTarget(ctx, adapter, schema, tableName, targetCols)
+	resolvedCols, columnsByName, err := validateImportTarget(ctx, adapter, schema, tableName, targetCols)
 	if err != nil {
 		result.Error = err.Error()
 		return result, nil
@@ -772,7 +780,7 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 
 	imported := 0
 	rowNum := 1 // 1-based 含表头；数据行从 2 起
-	err = streamImportRows(session, xlsxOpts, func(row []string, isHeader bool) error {
+	err = streamImportRows(session, xlsxOpts, func(row, raw []string, isHeader bool) error {
 		if isHeader {
 			return nil
 		}
@@ -784,7 +792,15 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 			}
 			if j < len(row) {
 				// 空单元格与短行缺列统一为 NULL（可空列）；避免 "" 写入 integer/date 必败
-				args = append(args, importCellValue(row[j], nullableByCol[col]))
+				column := columnsByName[col]
+				value := row[j]
+				if raw != nil && xlsxUsesRawValue(column.DataType) {
+					value = ""
+					if j < len(raw) {
+						value = raw[j]
+					}
+				}
+				args = append(args, importCellValue(value, column.IsNullable))
 			} else {
 				args = append(args, nil)
 			}
@@ -847,8 +863,8 @@ type importRowError struct {
 func (e *importRowError) Error() string { return e.msg }
 
 // validateImportTarget 通过 Describe 确认表存在，且映射列均在表结构中。
-// 返回解析后的真实列名，以及列名 → 是否可空（用于空单元格转 NULL）。
-func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema, tableName string, targetCols []string) ([]string, map[string]bool, error) {
+// 返回解析后的真实列名与列元数据。
+func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema, tableName string, targetCols []string) ([]string, map[string]ColumnInfo, error) {
 	obj := MetadataNode{Kind: NodeTable, Schema: schema, Name: tableName}
 	structure, err := adapter.Describe(ctx, obj)
 	if err != nil {
@@ -860,7 +876,7 @@ func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema
 	exact := map[string]string{}
 	lower := map[string]string{}
 	ambiguous := map[string]bool{}
-	nullable := map[string]bool{}
+	columns := map[string]ColumnInfo{}
 	for _, c := range structure.Columns {
 		exact[c.Name] = c.Name
 		lc := strings.ToLower(c.Name)
@@ -869,7 +885,7 @@ func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema
 		} else {
 			lower[lc] = c.Name
 		}
-		nullable[c.Name] = c.IsNullable
+		columns[c.Name] = c
 	}
 	resolved := make([]string, 0, len(targetCols))
 	for _, col := range targetCols {
@@ -887,7 +903,19 @@ func validateImportTarget(ctx context.Context, adapter DataSourceAdapter, schema
 		}
 		return nil, nil, fmt.Errorf("目标表不存在列: %s", col)
 	}
-	return resolved, nullable, nil
+	return resolved, columns, nil
+}
+
+func xlsxUsesRawValue(dataType string) bool {
+	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(dataType)), "(")
+	base = strings.TrimSuffix(strings.TrimSpace(base), " unsigned")
+	switch base {
+	case "bigint", "int", "integer", "tinyint", "smallint", "mediumint", "int2", "int4", "int8",
+		"decimal", "dec", "numeric", "number", "float", "float4", "float8", "real",
+		"double", "double precision", "money", "serial", "bigserial", "smallserial", "binary_float", "binary_double":
+		return true
+	}
+	return false
 }
 
 // importCellValue 将 CSV/XLSX 单元格转为绑定参数。
@@ -900,10 +928,12 @@ func importCellValue(cell string, nullable bool) any {
 }
 
 // streamImportRows 逐行回调文件内容；CSV 与 XLSX 均流式读取，避免整表入内存。
-func streamImportRows(session *ImportSession, xlsxOpts excelize.Options, fn func(row []string, isHeader bool) error) error {
+func streamImportRows(session *ImportSession, xlsxOpts excelize.Options, fn func(row, raw []string, isHeader bool) error) error {
 	switch session.Format {
 	case "csv":
-		return streamCSVRows(session.FilePath, fn)
+		return streamCSVRows(session.FilePath, func(row []string, isHeader bool) error {
+			return fn(row, nil, isHeader)
+		})
 	case "xlsx":
 		return streamXLSXRows(session.FilePath, session.Sheet, xlsxOpts, fn)
 	}
@@ -938,7 +968,7 @@ func streamCSVRows(path string, fn func(row []string, isHeader bool) error) erro
 
 // streamXLSXRows 用 excelize Rows 迭代器逐行读取，不整表装入 [][]string。
 // opts 须与 Service.excelOpenOptions 一致，避免硬编码绕过 importMaxMB。
-func streamXLSXRows(path, sheet string, opts excelize.Options, fn func(row []string, isHeader bool) error) error {
+func streamXLSXRows(path, sheet string, opts excelize.Options, fn func(row, raw []string, isHeader bool) error) error {
 	if opts.UnzipSizeLimit <= 0 {
 		opts.UnzipSizeLimit = 512 << 20
 	}
@@ -955,9 +985,14 @@ func streamXLSXRows(path, sheet string, opts excelize.Options, fn func(row []str
 		return err
 	}
 	defer iter.Close()
+	raw, err := f.Rows(sheet)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
 	first := true
 	for iter.Next() {
-		row, err := iter.Columns()
+		row, values, err := xlsxImportRow(iter, raw)
 		if err != nil {
 			return err
 		}
@@ -966,12 +1001,27 @@ func streamXLSXRows(path, sheet string, opts excelize.Options, fn func(row []str
 		}
 		// 拷贝行，避免迭代器复用缓冲被回调侧持有时脏读
 		cp := append([]string(nil), row...)
-		if err := fn(cp, first); err != nil {
+		if err := fn(cp, values, first); err != nil {
 			return err
 		}
 		first = false
 	}
 	return iter.Error()
+}
+
+func xlsxImportRow(formatted, raw *excelize.Rows) ([]string, []string, error) {
+	row, err := formatted.Columns()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !raw.Next() {
+		return nil, nil, fmt.Errorf("无法读取 XLSX 原始单元格")
+	}
+	values, err := raw.Columns(excelize.Options{RawCellValue: true})
+	if len(values) > len(row) {
+		row = append(row, make([]string, len(values)-len(row))...)
+	}
+	return row, values, err
 }
 
 // ImportDeleteHandler 处理 DELETE /api/data-resources/{id}/imports/{importId}

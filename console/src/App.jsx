@@ -6,6 +6,7 @@ import {
   tsDir, MC_DAY, fmtBytes,
 } from './lib/data.js';
 import { ToastHost, ConfirmHost, toast } from './components/primitives.jsx';
+import { AppAgentRecoveryDialog, AppUnlockDialog } from './components/AppUnlockDialog.jsx';
 import { Shell } from './components/Shell.jsx';
 import { LoginPage } from './pages/Login.jsx';
 import { OverviewPage, CabinetPage, AuditPage } from './pages/Overview.jsx';
@@ -15,12 +16,12 @@ import { UsersPage } from './pages/Users.jsx';
 import { AgentsPage } from './pages/Agents.jsx';
 import { SystemPage } from './pages/System.jsx';
 import { DataResourcesPage } from './pages/DataResources.jsx';
-import { DataWorkspacePage } from './pages/DataWorkspace.jsx';
+const DataWorkspacePage = React.lazy(() => import('./pages/DataWorkspace.jsx').then((m) => ({ default: m.DataWorkspacePage })));
 import { ServerResourcesPage } from './pages/ServerResources.jsx';
-import { ServerWorkspacePage } from './pages/ServerWorkspace.jsx';
+const ServerWorkspacePage = React.lazy(() => import('./pages/ServerWorkspace.jsx').then((m) => ({ default: m.ServerWorkspacePage })));
 // 数据集成按需加载：画布库只在进入该模块时下载
 const EtlModule = React.lazy(() => import('./etl/EtlModule.jsx').then((m) => ({ default: m.EtlModule })));
-import { logout as apiLogout, getSession, touchSession, hydrateData, putEntity, saveAppConfig, deleteEntity, appDelete, setUnauthorizedHandler, removeCabinetFile, setCabinetFilePublic, setAppLifecycle } from './lib/api.js';
+import { logout as apiLogout, getSession, touchSession, hydrateData, putEntity, saveAppConfig, saveAppTags, deleteEntity, appDelete, appTrashRestore, appOperationLock, listAppConfigs, setUnauthorizedHandler, removeCabinetFile, setCabinetFilePublic, setAppLifecycle } from './lib/api.js';
 
 const TWEAK_DEFAULTS = {
   "dark": false,
@@ -39,6 +40,18 @@ function App() {
   const [session, setSession] = React.useState(null);
   const [role, setRole] = React.useState("admin");
   const [view, setView] = React.useState("login");
+  const [unlockRequest, setUnlockRequest] = React.useState(null);
+  const unlockPending = React.useRef(null);
+  const finishUnlock = (ok) => {
+    const request = unlockPending.current;
+    unlockPending.current = null;
+    setUnlockRequest(null);
+    if (request && ok) patchAppLocal(request.app.id, { operationUnlocked: true });
+    request?.resolve(ok);
+  };
+  React.useEffect(() => {
+    if (!session && unlockPending.current) finishUnlock(false);
+  }, [session]);
   // features 来自 /api/session 与 /api/login；开关未加载前 fail-closed
   const [features, setFeatures] = React.useState({ serverOperations: false });
   const user = session || "admin";
@@ -210,13 +223,21 @@ function App() {
   // 落库均为"await 服务端确认后才更新本地",故此刷新读到的已是含本次改动的权威态,不会回退。
   React.useEffect(() => {
     if (!session) return;
-    const iv = setInterval(() => {
-      hydrateData({
-        apps: INITIAL_APPS, releases: INITIAL_RELEASES, backups: INITIAL_BACKUPS,
-        cabinet: INITIAL_CABINET, audit: INITIAL_AUDIT,
-      }).then((data) => { if (data && data.apps) setApps(data.apps); });
+    const request = new AbortController();
+    let inFlight = false;
+    const iv = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const apps = await listAppConfigs(request.signal);
+        if (!request.signal.aborted) setApps(apps);
+      } catch (err) {
+        if (!request.signal.aborted) console.warn("[apps] " + err.message);
+      } finally {
+        inFlight = false;
+      }
     }, 5000);
-    return () => clearInterval(iv);
+    return () => { clearInterval(iv); request.abort(); };
   }, [session, role]);
 
   // 镜像写:乐观更新已在前端完成,这里把结果落库(失败仅 console 告警,不打断 UI)。
@@ -247,10 +268,66 @@ function App() {
   // patchAppLocal:仅更新本地显示,不落库。真机操作(部署/还原/启停)的 version/status 由 Console
   // 服务端权威落库(applyAppRuntimeState),前端不再重复 persist——刷新后以服务端记录为准。
   const patchAppLocal = (id, patch) => setApps((s) => s.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+  const applyAppLifecycle = (id, status) => patchAppLocal(id, {
+    status: status.active ? "running" : "stopped",
+    pid: status.active && status.pid && status.pid !== "0" ? (Number(status.pid) || status.pid) : null,
+    uptime: status.active ? "刚刚" : "—",
+    cpu: status.active && status.cpu ? status.cpu : "—",
+    cpuHost: status.active && status.cpuHost ? status.cpuHost : "—",
+    mem: status.active && status.mem ? status.mem : "—",
+    lastCheck: Date.now(), lastCheckActive: status.active,
+    ...(typeof status.javaLaunchApplied === "boolean" ? { javaLaunchApplied: status.javaLaunchApplied } : {}),
+  });
+
+  async function ensureAppUnlocked(app, action) {
+    try {
+      const status = await appOperationLock(app.id);
+      patchAppLocal(app.id, { operationLocked: status.locked, operationUnlocked: status.unlocked,
+        operationLockUnavailable: !!status.recoveryRequired });
+      if (!status.locked || status.unlocked) return true;
+      if (status.recoveryRequired && role !== "admin") {
+        toast("当前 Agent 无法用于解锁，请联系管理员重新关联", { tone: "error", icon: "alert" });
+        return false;
+      }
+      return new Promise((resolve) => {
+        unlockPending.current?.resolve(false);
+        const request = { app, action, resolve, recover: !!status.recoveryRequired };
+        unlockPending.current = request;
+        setUnlockRequest(request);
+      });
+    } catch (err) {
+      toast(err.message, { tone: "error", icon: "alert" });
+      return false;
+    }
+  }
 
   const store = {
     user, role, nav, route,
     apps, releases, backups, cabinet, audit, backupRevision,
+    ensureAppUnlocked,
+    async updateAppTags(id, tags) {
+      patchAppLocal(id, { tags: await saveAppTags(id, tags) });
+    },
+    async lockApp(app) {
+      try {
+        const status = await appOperationLock(app.id, "lock", { method: "POST" });
+        patchAppLocal(app.id, { operationLocked: status.locked, operationUnlocked: status.unlocked });
+        if (status.locked) toast(`「${app.name}」已锁定`, { icon: "lock" });
+      } catch (err) {
+        toast(err.message, { tone: "error", icon: "alert" });
+      }
+    },
+    async changeAppLock(app, disable) {
+      try {
+        const status = await appOperationLock(app.id, disable ? "lock" : "relock", { method: disable ? "DELETE" : "POST" });
+        patchAppLocal(app.id, { operationLocked: status.locked, operationUnlocked: false });
+        toast(disable ? "已取消应用锁定" : "当前会话已重新锁定", { icon: disable ? "lockOpen" : "lock" });
+        return true;
+      } catch (err) {
+        toast(err.message, { tone: "error", icon: "alert" });
+        return false;
+      }
+    },
     // 权限:
     // - admin/manage: 仅管理员(用户/Agent/系统/新建删除/改配置)
     // - write: 任意已登录(部署/还原/启停);细粒度应用 ACL 由服务端强制
@@ -277,13 +354,13 @@ function App() {
           status: app.type === "static-nginx" ? "static" : "running",
           // 真实部署:运行态(pid/cpu/mem/uptime)由 Agent status 查询,前端不伪造随机值;模拟部署才填演示值。
           ...(real
-            ? { pid: null, uptime: "—", cpu: "—", mem: "—" }
+            ? { pid: null, uptime: "—", cpu: "—", cpuHost: "—", mem: "—" }
             : { pid: app.type === "static-nginx" ? null : 20000 + (Math.random() * 9000 | 0), uptime: "刚刚", cpu: "1.0%", mem: app.mem === "—" ? "320 MB" : app.mem }),
         });
         addAudit("部署", `${app.name} ${version}`, "成功");
         toast(`${app.name} · ${version} 部署成功`);
       } else if (result === "rolledback") {
-        setState(app.id, { status: app.type === "static-nginx" ? "static" : "running", lastDeploy: now });
+        setState(app.id, { status: app.type === "static-nginx" ? "static" : "running", lastDeploy: now, cpuHost: "—" });
         if (real) {
           addAudit("部署", `${app.name} ${version}`, "失败·已回滚");
         } else {
@@ -310,29 +387,24 @@ function App() {
         status: app.type === "static-nginx" ? "static" : "running",
         // 真实还原:运行态由 Agent status 查询,不前端伪造。
         ...(real
-          ? { pid: null, uptime: "—", cpu: "—", mem: "—" }
+          ? { pid: null, uptime: "—", cpu: "—", cpuHost: "—", mem: "—" }
           : { pid: app.type === "static-nginx" ? null : 20000 + (Math.random() * 9000 | 0), uptime: "刚刚" }),
       });
       addAudit("还原", `${app.name} → 备份 ${backup.dir}(${backup.version})`, "成功");
       toast(`${app.name} 已还原至 ${backup.version}`);
     },
 
-    async toggleApp(app, on) {
-      const verb = on ? "启动" : "停止";
-      // 真机启停(systemd/pm2),用 Agent 返回的真实状态刷新——绝不伪造 pid/cpu/mem。
-      // 失败(Agent 不可达 / systemctl 出错 / 无托管单元)返回 null:报错,不写成功状态。
-      const st = await setAppLifecycle(app.id, on ? "start" : "stop");
-      if (!st) {
-        toast(`${app.name} ${verb}失败(Agent 未响应或操作出错)`, { tone: "error", icon: "alert" });
+    async runAppLifecycle(app, action) {
+      const verb = { start: "启动", stop: "停止", restart: "重启" }[action];
+      if (!await ensureAppUnlocked(app, verb)) return;
+      const { status, error } = await setAppLifecycle(app.id, action);
+      if (error) {
+        if (status) applyAppLifecycle(app.id, status);
+        toast(`${app.name} ${verb}失败。 ${error}`, { tone: "error", icon: "alert", dur: 10000 });
         return;
       }
-      // status/pid 由 Console 服务端 applyLifecycleState 权威落库,前端仅本地即时显示。
-      patchAppLocal(app.id, {
-        status: st.active ? "running" : "stopped",
-        pid: st.active && st.pid && st.pid !== "0" ? (Number(st.pid) || st.pid) : null,
-        uptime: st.active ? "刚刚" : "—", cpu: "—", mem: "—",
-      });
-      addAudit(on ? "启动服务" : "停止服务", app.name, "成功"); // 服务端 lifecycle 已权威落审计,这里仅乐观显示
+      applyAppLifecycle(app.id, status);
+      addAudit(verb + "服务", app.name, "成功"); // 服务端 lifecycle 已权威落审计,这里仅乐观显示
       toast(`${app.name} 已${verb}`);
     },
 
@@ -341,18 +413,25 @@ function App() {
     async bulkToggle(targets, on) {
       const verb = on ? "启动" : "停止";
       let ok = 0, fail = 0;
+      let firstError = "";
       for (const app of targets) {
-        const st = await setAppLifecycle(app.id, on ? "start" : "stop");
-        if (!st) { fail++; continue; }
-        patchAppLocal(app.id, {
-          status: st.active ? "running" : "stopped",
-          pid: st.active && st.pid && st.pid !== "0" ? (Number(st.pid) || st.pid) : null,
-          uptime: st.active ? "刚刚" : "—", cpu: "—", mem: "—",
-        });
+        if (!await ensureAppUnlocked(app, verb)) {
+          fail++;
+          firstError ||= `${app.name} · 未通过解锁检查，已跳过`;
+          continue;
+        }
+        const { status: st, error } = await setAppLifecycle(app.id, on ? "start" : "stop");
+        if (error) {
+          fail++;
+          firstError ||= `${app.name} · ${error}`;
+          continue;
+        }
+        applyAppLifecycle(app.id, st);
         addAudit(on ? "启动服务" : "停止服务", app.name, "成功");
         ok++;
       }
-      toast(`批量${verb}:成功 ${ok}` + (fail ? ` · 失败 ${fail}(Agent 未响应或操作出错)` : ""), fail ? { tone: "warn", icon: "alert" } : undefined);
+      const summary = `批量${verb} · 成功 ${ok}`;
+      toast(fail ? `${summary} · 失败 ${fail}。 ${firstError}` : summary, fail ? { tone: "warn", icon: "alert", dur: 10000 } : undefined);
     },
 
     // 创建应用:**先 await 落库,成功后才更新本地状态并跳转**——与 updateApp/deleteApp 同口径,
@@ -369,18 +448,27 @@ function App() {
 
     // 改配置:先归一化数值类型(服务端 Port int / BackupKeep float64,字符串会反序列化失败 400),
     // 再 await 落库;**落库成功后才更新本地状态并提示**——失败如实报错、保留旧值,不再乐观骗"已保存"。
-    async updateApp(id, patch) {
+    async updateApp(id, patch, confirmUnverifiedJavaTarget = false) {
       const norm = { ...patch };
       if (norm.port !== undefined) norm.port = Number(norm.port) || 0;
       if (norm.backupKeep !== undefined) norm.backupKeep = 10;
       const a0 = apps.find((x) => x.id === id) || {};
+      if (!await ensureAppUnlocked(a0, "保存配置")) return { error: "配置未保存" };
       const next = { ...a0, ...norm };
-      const res = await saveAppConfig(next);
+      const res = await saveAppConfig(confirmUnverifiedJavaTarget ? { ...next, confirmUnverifiedJavaTarget: true } : next);
       if (res && res.error) {
-        toast("保存失败:" + res.error, { tone: "error", icon: "alert" });
+        if (res.code !== "JAVA_TARGET_UNVERIFIED") toast("保存失败:" + res.error, { tone: "error", icon: "alert" });
         return res;
       }
-      setApps((s) => s.map((x) => (x.id === id ? next : x)));
+      const updated = res.app
+        ? { ...res.app, agentName: res.app.agentName ?? next.agentName, operationUnlocked: next.operationUnlocked }
+        : next;
+      if (updated.type === "java-jar") updated.javaLaunchApplied = res.app?.javaLaunchApplied ?? res.javaLaunchApplied;
+      if ((updated.agentId || "default") !== (a0.agentId || "default")) {
+        updated.operationUnlocked = false;
+        delete updated.agentName;
+      }
+      setApps((s) => s.map((x) => (x.id === id ? { ...updated, tags: x.tags ?? updated.tags } : x)));
       addAudit("修改配置", a0.name || id, "成功");
       toast("配置已保存");
       return { ok: true };
@@ -388,13 +476,19 @@ function App() {
 
     // 删除应用:走服务端权威删除(下线 + 删元数据 + 审计,后端原子完成)。
     // 失败(如 Agent 不可达)则不动本地状态、据实报错——杜绝"前端假删、刷新复现"。
-    async deleteApp(app) {
-      try { await appDelete(app.id); }
-      catch (e) { toast("删除失败:" + (e.message || e), { tone: "error", icon: "alert" }); return { error: e.message }; }
+    async deleteApp(app, key) {
+      await appDelete(app.id, key);
       setApps((s) => s.filter((x) => x.id !== app.id));
       addAudit("删除应用", app.name, "成功");
-      toast(`应用「${app.name}」已删除`, { icon: "trash" });
+      toast(`应用「${app.name}」已移入回收站`, { icon: "trash" });
       return { ok: true };
+    },
+
+    async restoreDeletedApp(id, agentId) {
+      const app = await appTrashRestore(id, agentId);
+      setApps((current) => [...current.filter((item) => item.id !== id), app]);
+      toast(`已还原应用「${app.name}」`, { icon: "check" });
+      return app;
     },
 
     addManualBackup(app) {
@@ -521,6 +615,7 @@ function App() {
     return (
       <MCStore.Provider value={store}>
         <div data-screen-label="服务器工作台" style={{ height: "100%" }}>
+          <React.Suspense fallback={<div className="card-pad" role="status">正在加载服务器工作台…</div>}>
           <ServerWorkspacePage
             resourceId={workspaceResourceId}
             user={user}
@@ -529,6 +624,7 @@ function App() {
             onLogout={logout}
             zmodemMaxMB={Number(features.zmodemMaxTransferMB) > 0 ? Number(features.zmodemMaxTransferMB) : 512}
           />
+          </React.Suspense>
         </div>
         <ToastHost />
         <ConfirmHost />
@@ -547,14 +643,16 @@ function App() {
             {route.page === "overview" ? <OverviewPage /> : null}
             {route.page === "apps" ? <AppsPage /> : null}
             {route.page === "app-detail" ? (
-              <AppDetailPage appId={route.appId} tab={route.tab || "overview"}
+              <AppDetailPage key={route.appId} appId={route.appId} tab={route.tab || "overview"}
                 onTab={(tab) => nav("app-detail", { appId: route.appId, tab })} />
             ) : null}
             {route.page === "data-resources" ? (
               <DataResourcesPage onOpenWorkspace={(res, workspace) => nav("data-workspace", { resourceId: res.id, resource: res, workspace })} />
             ) : null}
             {route.page === "data-workspace" && route.resource ? (
-              <DataWorkspacePage resource={route.resource} initialWorkspace={route.workspace} onBack={() => nav("data-resources")} />
+              <React.Suspense fallback={<div className="card-pad" role="status">正在加载数据库工作台…</div>}>
+                <DataWorkspacePage resource={route.resource} initialWorkspace={route.workspace} onBack={() => nav("data-resources")} />
+              </React.Suspense>
             ) : null}
             {route.page === "data-workspace" && !route.resource ? (
               <DataResourcesPage onOpenWorkspace={(res, workspace) => nav("data-workspace", { resourceId: res.id, resource: res, workspace })} />
@@ -575,6 +673,19 @@ function App() {
       </div>
       <ToastHost />
       <ConfirmHost />
+      {unlockRequest && session ? (
+        unlockRequest.recover ? <AppAgentRecoveryDialog name={unlockRequest.app.name} requireKey
+          onClose={() => finishUnlock(false)} onSubmit={async (agentId, key) => {
+            const id = unlockRequest.app.id;
+            await appOperationLock(id, "lock/recover", {
+              method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ agentId, key }),
+            });
+            patchAppLocal(id, { agentId, agentName: undefined, operationLocked: true, operationUnlocked: false, operationLockUnavailable: false });
+            toast("已重新关联 Agent，应用保持锁定", { icon: "lock" });
+            if (unlockPending.current === unlockRequest) finishUnlock(false);
+          }} /> : <AppUnlockDialog key={unlockRequest.app.id} app={unlockRequest.app} action={unlockRequest.action}
+          onDone={(ok) => { if (unlockPending.current === unlockRequest) finishUnlock(ok); }} />
+      ) : null}
     </MCStore.Provider>
   );
 }

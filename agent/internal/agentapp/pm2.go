@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 )
@@ -60,6 +61,8 @@ type pm2Proc struct {
 	PmID   int    `json:"pm_id"`
 	Pm2Env struct {
 		PmExecPath string          `json:"pm_exec_path"`
+		PmOutLog   string          `json:"pm_out_log_path"`
+		PmErrLog   string          `json:"pm_err_log_path"`
 		PmCwd      string          `json:"pm_cwd"`
 		Args       json.RawMessage `json:"args"`
 	} `json:"pm2_env"`
@@ -184,21 +187,30 @@ func writePm2Eco(cfg DeployConfig) (string, error) {
 }
 
 func parsePm2PidOnline(out string) bool {
-	for _, line := range strings.Split(out, "\n") {
-		if pid, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && pid > 0 {
-			return true
-		}
-	}
-	return false
+	return len(processPIDs(out)) != 0
 }
 
 // pm2Online 查进程是否在 pm2 中运行(pid 非空且非 0)。name 为已解析的 pm2 进程名(托管名或接管名)。
 func pm2Online(name string) bool {
+	return pm2PIDs(name) != ""
+}
+
+func pm2PIDs(name string) string {
 	out, err := pm2("pid", name)
 	if err != nil {
-		return false
+		return ""
 	}
-	return parsePm2PidOnline(out)
+	pids := processPIDs(out)
+	slices.Sort(pids)
+	return strings.Join(slices.Compact(pids), ", ")
+}
+
+func pm2StatusJSON(w http.ResponseWriter, id, pids string) {
+	state := "stopped"
+	if pids != "" {
+		state = "online"
+	}
+	writeAppProcessStatus(w, id, pids != "", state, pids)
 }
 
 // 进程态轮询预算:pm2 托管的慢启动进程(尤其 Java/JVM;接管模式 restart 时旧实例端口可能未及时释放,
@@ -206,17 +218,27 @@ func pm2Online(name string) bool {
 // `pm2 pid` 此刻返回 0,单次采样会把好进程误判成未起。给足预算轮询等其稳定 online,与 HTTP 探活同理。
 const pm2OnlineRetries = 15
 const pm2OnlineInterval = time.Second
+const pm2StabilityWindow = 350 * time.Millisecond
 
-// pm2OnlineWithin 在预算内轮询进程状态:一旦 online 立即返回 true;耗尽预算仍未 online 才返回 false。
-// 立即先查一次(健康进程零额外延迟,与原 1s 单采样等速),不在线再按 interval 轮询容忍慢启动/重启窗口。
 func pm2OnlineWithin(name string, retries int, interval time.Duration) bool {
+	return stablePM2PIDs(name, retries, interval, pm2StabilityWindow) != ""
+}
+
+// Require the same set of positive PIDs across two samples to reject a JVM that
+// exits shortly after PM2 first reports it as online.
+func stablePM2PIDs(name string, retries int, interval, stableFor time.Duration) string {
 	for i := 0; i < retries; i++ {
-		if pm2Online(name) {
-			return true
+		if pids := pm2PIDs(name); pids != "" {
+			time.Sleep(stableFor)
+			if pids == pm2PIDs(name) {
+				return pids
+			}
 		}
-		time.Sleep(interval)
+		if i+1 < retries {
+			time.Sleep(interval)
+		}
 	}
-	return false
+	return ""
 }
 
 // pm2Start 以 ecosystem 文件启动(先 delete 再 start,保证用最新配置),返回 pid。
@@ -297,7 +319,7 @@ func (a *agent) runDeployPm2(cfg DeployConfig, artifact string, emit func(Step))
 	plog, err := a.placeArtifact(cfg, artifact)
 	if err != nil {
 		add("替换制品", false, err.Error())
-		rlog, ok := a.rollbackPm2(cfg, bkDir)
+		rlog, ok := a.rollbackPm2(cfg, bkDir, emit)
 		res.Result = rollbackResult(rlog, ok, add)
 		return res
 	}
@@ -307,7 +329,7 @@ func (a *agent) runDeployPm2(cfg DeployConfig, artifact string, emit func(Step))
 	if ran, ilog, ierr := installPyRequirements(cfg); ran {
 		if ierr != nil {
 			add("安装依赖", false, ilog)
-			rlog, ok := a.rollbackPm2(cfg, bkDir)
+			rlog, ok := a.rollbackPm2(cfg, bkDir, emit)
 			res.Result = rollbackResult(rlog, ok, add)
 			return res
 		}
@@ -327,7 +349,7 @@ func (a *agent) runDeployPm2(cfg DeployConfig, artifact string, emit func(Step))
 		eco, err := writePm2Eco(cfg)
 		if err != nil {
 			add("启动服务", false, "写 ecosystem 失败: "+err.Error())
-			rlog, ok := a.rollbackPm2(cfg, bkDir)
+			rlog, ok := a.rollbackPm2(cfg, bkDir, emit)
 			res.Result = rollbackResult(rlog, ok, add)
 			return res
 		}
@@ -343,7 +365,7 @@ func (a *agent) runDeployPm2(cfg DeployConfig, artifact string, emit func(Step))
 	// 健康检查:先在预算内轮询确认 pm2 进程稳定 online(Java 等慢启动/接管重启窗口容错,见 pm2OnlineWithin),
 	// 再做可选 HTTP 探活;未配置 HTTP 时即以进程态为准,避免启动失败被判成功。
 	var hlog []string
-	if processHealthy(cfg.Health, pm2OnlineWithin(name, pm2OnlineRetries, pm2OnlineInterval), &hlog) {
+	if processHealthy(cfg.Health, pm2OnlineWithin(name, pm2OnlineRetries, pm2OnlineInterval), stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		_ = writeVersion(cfg.BinPath, cfg.Version)
 		res.Result = "success"
@@ -358,14 +380,14 @@ func (a *agent) runDeployPm2(cfg DeployConfig, artifact string, emit func(Step))
 		res.Result = "failed"
 		return res
 	}
-	rlog, ok := a.rollbackPm2(cfg, bkDir)
+	rlog, ok := a.rollbackPm2(cfg, bkDir, emit)
 	res.Result = rollbackResult(rlog, ok, add)
 	return res
 }
 
 // rollbackPm2 在 pm2 服务已停止或部署失败后恢复旧制品(托管模式还连 ecosystem 一起还原),并尝试拉起旧服务。
 // 接管模式:Mooncell 不拥有 ecosystem,只还原旧二进制 + pm2 restart 用户进程(配置由用户自管,不碰)。
-func (a *agent) rollbackPm2(cfg DeployConfig, bkDir string) ([]string, bool) {
+func (a *agent) rollbackPm2(cfg DeployConfig, bkDir string, emit func(Step)) ([]string, bool) {
 	name := pm2ProcName(cfg)
 	if bkDir == "" {
 		pm2("stop", name)
@@ -396,7 +418,7 @@ func (a *agent) rollbackPm2(cfg DeployConfig, bkDir string) ([]string, bool) {
 	}
 	time.Sleep(time.Second)
 	var rh []string
-	ok := processHealthy(cfg.Health, pm2OnlineWithin(name, pm2OnlineRetries, pm2OnlineInterval), &rh) // 回滚同样确认 pm2 进程真起来(慢启动容错)
+	ok := processHealthy(cfg.Health, pm2OnlineWithin(name, pm2OnlineRetries, pm2OnlineInterval), stepOutput(&rh, "回滚 · 还原备份", emit)) // 回滚同样确认 pm2 进程真起来(慢启动容错)
 	rlog = append(rlog, rh...)
 	return rlog, ok
 }

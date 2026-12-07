@@ -127,7 +127,7 @@ type InferContext struct {
 	// 应在 Copies>1 时报错，而不是让各副本互相覆盖。
 	Copies int
 
-	inputs   map[string]*Schema
+	inputs    map[string]*Schema
 	outputs   map[string]*Schema
 	errorBase *Schema
 	problems  Problems
@@ -231,6 +231,9 @@ type RunContext struct {
 	MemoryBudget int64 // 字节；有状态步骤超出须溢写或失败
 	Preview      bool  // 预览模式：输出步骤不写库，只把将写入的行转发到 main 输出
 	TempDir      func() (string, error)
+
+	// StageOutput 注册本副本的文件发布与清理。只在转换成功后发布；结束时始终清理。
+	StageOutput func(publish func() error, cleanup func())
 
 	// Copies/CopyIndex：并行副本总数与本副本序号（0 起）。copies=1 时 Copies=1、CopyIndex=0。
 	// 步骤据此可做基于序号的自分区（如按主键取模拆源）。

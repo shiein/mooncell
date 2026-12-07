@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -82,8 +83,12 @@ func (a *api) validateAppConfig(raw json.RawMessage) (string, bool) {
 		return "端口越界(0–65535)", false
 	}
 	// backupKeep 已固定为 10(服务端部署时强制),不再校验用户传入值;兼容旧数据中的任意数。
-	if a.resolveAgentByID(app.AgentID) == nil {
+	agent := a.resolveAgentByID(app.AgentID)
+	if agent == nil {
 		return "目标 Agent 不存在: " + app.AgentID, false
+	}
+	if app.AppLockID != "" && !usableLockAgent(agent) {
+		return "已锁定应用的目标 Agent 必须配置连接密钥", false
 	}
 	if app.Stage != "" && !validStages[app.Stage] {
 		return "未知环境分组(仅 dev/test/prod): " + app.Stage, false
@@ -159,33 +164,62 @@ func (a *api) putAppConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	m["id"] = id                      // 实体 id 以路径为准,防 body 改 id
 	m["backupKeep"] = backupKeepFixed // 滚动保留固定 10 份,忽略客户端传入
-	stripEnvHasValue(m)               // hasValue 是读投影加的标记,不落库
+	delete(m, "javaLaunchDigest")
+	delete(m, "javaLaunchApplied")
+	delete(m, "cpuHost")
+	delete(m, "agentName")
+	delete(m, "tags")
+	delete(m, "appLockID")
+	delete(m, "operationLocked")
+	delete(m, "operationUnlocked")
+	delete(m, "operationLockUnavailable")
+	confirmUnverifiedTarget, _ := m["confirmUnverifiedJavaTarget"].(bool)
+	delete(m, "confirmUnverifiedJavaTarget")
+	stripEnvHasValue(m) // hasValue 是读投影加的标记,不落库
 	// 目标路径唯一性检查依赖“扫描全部应用 → 落库”的原子性；否则两个并发创建可同时看不到对方。
-	a.appConfigMu.Lock()
-	defer a.appConfigMu.Unlock()
+	var unlockEntity func()
+	lockConfig := func() {
+		a.appConfigMu.Lock()
+		unlockEntity = a.lockAppEntity(id)
+	}
+	unlockConfig := func() {
+		if unlockEntity != nil {
+			unlockEntity()
+			unlockEntity = nil
+			a.appConfigMu.Unlock()
+		}
+	}
+	lockConfig()
+	defer unlockConfig()
 	// 与部署/启停/巡检写回同锁。对已存在应用:①保留 secret 原值——读路径已抹掉 secret 明文,
 	// 前端保存带回空值,空值语义为"保留原值"(要改则填新值);②保留服务端权威运行态字段——
 	// 前端改配置会把整份 app(含 hydrate 来的 status/pid/version 等旧运行态)发来,整段覆盖会
 	// 冲掉部署/巡检刚更新的运行态。新建应用无既有实体,按原样落库。
-	defer a.lockAppEntity(id)()
 	old, hasOld := a.store.getEntity("app", id)
+	if !hasOld {
+		if _, err := a.store.trashedApp(id); err == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "应用 ID 已在回收站，请从回收站还原"})
+			return
+		} else if err != sql.ErrNoRows {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法查询应用回收站"})
+			return
+		}
+	}
+	targetChanged, forcedMigration := false, false
 	if hasOld {
+		var lock appOperationLock
+		if json.Unmarshal(old, &lock) != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "应用配置损坏"})
+			return
+		}
+		if !a.checkAppUnlock(w, r, id, lock) {
+			return
+		}
 		preserveSecretValues(old, m)
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "序列化失败"})
-		return
-	}
-	if msg, ok := a.validateAppConfig(raw); !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "配置校验未通过:" + msg})
-		return
-	}
-	if msg, err := a.validateTongWebTargetUnique(id, raw); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "检查部署目标冲突失败"})
-		return
-	} else if msg != "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 		return
 	}
 	if hasOld {
@@ -196,18 +230,96 @@ func (a *api) putAppConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		raw = merged
 	}
+	if msg, ok := a.validateAppConfig(raw); !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "配置校验未通过:" + msg})
+		return
+	}
+	if hasOld {
+		var current, next appConfig
+		if json.Unmarshal(old, &current) == nil && json.Unmarshal(raw, &next) == nil &&
+			current.Type == "java-jar" && javaTargetChanged(current, next) {
+			if !a.beginAppOp(id, true) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "有应用操作正在执行，请稍后再修改 Java 启动目标"})
+				return
+			}
+			defer a.unmarkBusy(id)
+			origin := a.resolveAgentByID(current.AgentID)
+			unlockConfig()
+			message, unverified := verifyJavaTargetStopped(origin, id, current)
+			lockConfig()
+			fresh, exists := a.store.getEntity("app", id)
+			if !exists || !bytes.Equal(fresh, old) || a.resolveAgentByID(current.AgentID) != origin {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "应用或原 Agent 配置已变更，请刷新后重试"})
+				return
+			}
+			if !a.checkAppUnlock(w, r, id, appOperationLock{ID: current.AppLockID, AgentID: current.AgentID}) {
+				return
+			}
+			if message != "" && (!unverified || !confirmUnverifiedTarget) {
+				code := "JAVA_TARGET_RUNNING"
+				if unverified {
+					code = "JAVA_TARGET_UNVERIFIED"
+				}
+				writeJSON(w, http.StatusConflict, map[string]string{"error": message, "code": code})
+				return
+			}
+			if message, ok := a.validateAppConfig(raw); !ok {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "配置校验未通过:" + message})
+				return
+			}
+			targetChanged, forcedMigration = true, unverified
+			var changed map[string]any
+			if err := json.Unmarshal(raw, &changed); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "解析迁移配置失败"})
+				return
+			}
+			for _, field := range []string{"pid", "lastCheck", "lastCheckActive", "cpuHost"} {
+				delete(changed, field)
+			}
+			changed["status"], changed["cpu"], changed["mem"], changed["uptime"] = "stopped", "—", "—", "—"
+			changed["javaLaunchDigest"] = ""
+			raw, err = json.Marshal(changed)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "序列化迁移配置失败"})
+				return
+			}
+		}
+	}
+	if msg, err := a.validateTongWebTargetUnique(id, raw); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "检查部署目标冲突失败"})
+		return
+	} else if msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	}
 	if err := a.store.putEntity("app", id, raw); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "写入失败"})
+		return
+	}
+	if forcedMigration {
+		a.store.appendAudit(a.sessionUser(r), "迁移 Java 应用", id, "管理员确认原目标已停止或退役")
+	}
+	if targetChanged {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "app": redactAppSecrets(raw)})
+		return
+	}
+	if m["type"] == "java-jar" {
+		var projected struct {
+			Applied *bool `json:"javaLaunchApplied,omitempty"`
+		}
+		_ = json.Unmarshal(redactAppSecrets(raw), &projected)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "javaLaunchApplied": projected.Applied})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// runtimeOwnedAppFields 是 app 实体中由服务端权威链路(部署/启停/巡检)维护的运行态字段。
+// serverOwnedAppFields 是运行态、应用锁和独立入口维护的应用标签。
 // 配置写入必须保留这些字段的既有值,不能被前端表单快照(整份 app)覆盖。
-var runtimeOwnedAppFields = []string{
-	"status", "pid", "cpu", "mem", "uptime", "version",
-	"lastDeploy", "lastCheck", "lastCheckActive",
+var serverOwnedAppFields = []string{
+	"status", "pid", "cpu", "cpuHost", "mem", "uptime", "version",
+	"lastDeploy", "lastCheck", "lastCheckActive", "javaLaunchDigest",
+	"appLockID", "tags",
 }
 
 // mergePreserveRuntime 以新配置 m 为基底,把既有实体 old 里的运行态字段覆盖回去:配置字段取新值,
@@ -217,11 +329,23 @@ func mergePreserveRuntime(old json.RawMessage, m map[string]any) (json.RawMessag
 	if err := json.Unmarshal(old, &oldM); err != nil {
 		return nil, err
 	}
-	for _, f := range runtimeOwnedAppFields {
+	for _, f := range serverOwnedAppFields {
 		if v, ok := oldM[f]; ok {
 			m[f] = v
 		} else {
 			delete(m, f)
+		}
+	}
+	// 老记录没有部署指纹。比较实际下发的启动参数，保留明确的待生效状态。
+	if _, recorded := m["javaLaunchDigest"]; !recorded && m["type"] == "java-jar" {
+		candidate, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		var before, after appConfig
+		if json.Unmarshal(old, &before) == nil && json.Unmarshal(candidate, &after) == nil &&
+			javaLaunchDigest(before) != javaLaunchDigest(after) {
+			m["javaLaunchDigest"] = ""
 		}
 	}
 	return json.Marshal(m)
@@ -230,6 +354,7 @@ func mergePreserveRuntime(old json.RawMessage, m map[string]any) (json.RawMessag
 // appConfig 是应用实体里部署相关的字段(前端 addApp 落库的形态)。
 type appConfig struct {
 	ID             string            `json:"id"`
+	AppLockID      string            `json:"appLockID"`
 	Name           string            `json:"name"`
 	Type           string            `json:"type"`
 	Runner         string            `json:"runner"`
@@ -240,6 +365,7 @@ type appConfig struct {
 	Port           int               `json:"port"`       // 应用端口,用于"端口探活"健康检查
 	Interp         string            `json:"interp"`
 	Jvm            string            `json:"jvm"`
+	AppArgs        string            `json:"appArgs"` // Java JAR 应用参数，位于 JAR 路径之后
 	User           string            `json:"user"`
 	AgentID        string            `json:"agentId"`
 	BackupKeep     float64           `json:"backupKeep"`
@@ -329,6 +455,21 @@ func redactAppSecrets(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	changed := false
+	if id, ok := m["appLockID"].(string); ok && id != "" {
+		m["operationLocked"] = true
+	}
+	if _, ok := m["appLockID"]; ok {
+		delete(m, "appLockID")
+		changed = true
+	}
+	if digest, ok := m["javaLaunchDigest"].(string); ok {
+		delete(m, "javaLaunchDigest")
+		var app appConfig
+		if json.Unmarshal(raw, &app) == nil && app.Type == "java-jar" {
+			m["javaLaunchApplied"] = digest != "" && digest == javaLaunchDigest(app)
+		}
+		changed = true
+	}
 	for _, item := range envVarItems(m) {
 		e, ok := item.(map[string]any)
 		if !ok {
@@ -523,9 +664,10 @@ func buildAgentDeployConfig(app appConfig, version, expectedSha256, releaseID st
 	if app.Runner == "nohup" && len(app.LogPaths) > 0 {
 		cfg.LogPath = strings.TrimSpace(app.LogPaths[0])
 	}
-	// jvm 字段按类型映射:java 是 JVM 参数,其余是启动参数。
+	// Java JAR 的应用参数与 JVM 参数分别传入两个 Runner 字段。
 	if app.Type == "java-jar" {
 		cfg.JvmArgs = app.Jvm
+		cfg.Args = app.AppArgs
 	} else {
 		cfg.Args = app.Jvm
 	}
@@ -533,6 +675,61 @@ func buildAgentDeployConfig(app appConfig, version, expectedSha256, releaseID st
 		cfg.Env = env
 	}
 	return cfg
+}
+
+func javaLaunchDigest(app appConfig) string {
+	if app.Type != "java-jar" || (app.Runner == "pm2" && strings.TrimSpace(app.Pm2Name) != "") {
+		return ""
+	}
+	cfg := buildAgentDeployConfig(app, "", "", "")
+	b, _ := json.Marshal(struct {
+		Agent, Runner, BinPath, JVM, Args, Workdir, User, LogPath string
+		Env                                                       map[string]string
+	}{
+		Agent: app.AgentID, Runner: cfg.Runner, BinPath: cfg.BinPath, JVM: cfg.JvmArgs, Args: cfg.Args,
+		Workdir: cfg.Workdir, User: cfg.User, LogPath: cfg.LogPath, Env: cfg.Env,
+	})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func javaTargetChanged(current, next appConfig) bool {
+	runner := func(r string) string {
+		if r == "" {
+			return "systemd"
+		}
+		return r
+	}
+	agent := func(id string) string {
+		if id == "" {
+			return "default"
+		}
+		return id
+	}
+	return runner(current.Runner) != runner(next.Runner) || agent(current.AgentID) != agent(next.AgentID) ||
+		strings.TrimSpace(current.Pm2Name) != strings.TrimSpace(next.Pm2Name) || appBinPath(current) != appBinPath(next)
+}
+
+func verifyJavaTargetStopped(cl *agentClient, id string, current appConfig) (message string, unverified bool) {
+	const unknown = "无法确认原 Agent 上的 Java 进程已停止。请恢复连接，或确认原服务已停止或主机已退役后迁移"
+	if cl == nil {
+		return unknown, true
+	}
+	query := url.Values{}
+	addAppRunnerQuery(query, current.Runner, strings.TrimSpace(current.Pm2Name), appBinPath(current))
+	path := "/api/apps/" + url.PathEscape(id) + "/status"
+	if values := query.Encode(); values != "" {
+		path += "?" + values
+	}
+	status, body, err := cl.get(path)
+	var state agentLifecycleState
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &state) != nil || state.Active == nil {
+		return unknown, true
+	}
+	if *state.Active || strInSlice(state.State, []string{"activating", "reloading", "deactivating", "auto-restart"}) {
+		return "原 Runner 上的 Java 进程尚未停止，请先停止应用，再修改 Runner、Agent 或 JAR 路径", false
+	}
+	return "", false
 }
 
 // buildAgentConfig 据已存应用配置 + 本次 version + 制品 sha256 生成下发给 Agent 的部署配置 JSON。
@@ -556,19 +753,20 @@ func buildAgentConfig(raw json.RawMessage, version, expectedSha256, releaseID st
 //
 // 匹配收紧为"必须绝对路径 + 规范化比对",fail-closed:相对路径/含 ../ 一律拒绝,规范化后精确相等才放行。
 func (a *api) appDeclaresLog(id, path string) bool {
-	if path == "" {
-		return false
-	}
-	clean := filepath.Clean(path)
-	if !filepath.IsAbs(clean) {
-		return false // 拒绝相对路径 / 穿越,只接受绝对路径
-	}
 	raw, ok := a.store.getEntity("app", id)
 	if !ok {
 		return false
 	}
 	var app appConfig
 	if json.Unmarshal(raw, &app) != nil {
+		return false
+	}
+	return appConfigDeclaresLog(app, path)
+}
+
+func appConfigDeclaresLog(app appConfig, path string) bool {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
 		return false
 	}
 	for _, p := range app.LogPaths {
@@ -618,17 +816,25 @@ func (a *api) appRouting(id string) (*agentClient, string) {
 // requireAppRouting 与 appRouting 不同:应用必须已落库。运行日志这类只读接口也不能对
 // 不存在的 id 回退默认 Agent,否则 viewer 可构造 deploy-<id> 读取任意托管单元日志。
 func (a *api) requireAppRouting(w http.ResponseWriter, id string) (*agentClient, string, bool) {
-	raw, ok := a.store.getEntity("app", id)
+	app, ok := a.requireAppConfig(w, id)
 	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "应用不存在"})
-		return nil, "", false
-	}
-	var app appConfig
-	if json.Unmarshal(raw, &app) != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "应用配置损坏"})
 		return nil, "", false
 	}
 	return a.resolveAgentByID(app.AgentID), app.Runner, true
+}
+
+func (a *api) requireAppConfig(w http.ResponseWriter, id string) (appConfig, bool) {
+	var app appConfig
+	raw, ok := a.store.getEntity("app", id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "应用不存在"})
+		return app, false
+	}
+	if json.Unmarshal(raw, &app) != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "应用配置损坏"})
+		return app, false
+	}
+	return app, true
 }
 
 // sha256Reader 流式计算 reader 的 sha256(十六进制)。
@@ -699,11 +905,14 @@ func buildDeployBody(configJSON []byte, file io.Reader) (*io.PipeReader, string)
 func (a *api) agentDeployStream(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !a.tryBeginOp(id) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停新操作,请稍后重试"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "应用正在移入回收站或 Console 正在自更新，请稍后重试"})
 		return
 	}
 	defer a.unmarkBusy(id)
 	defer r.Body.Close()
+	if !a.requireAppUnlocked(w, r, id) {
+		return
+	}
 	// 传输层硬上限:仅 ParseMultipartForm 的内存阈值不足以防 DoS,超大制品会先落临时盘撑爆磁盘。
 	r.Body = http.MaxBytesReader(w, r.Body, a.maxUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
@@ -722,6 +931,16 @@ func (a *api) agentDeployStream(w http.ResponseWriter, r *http.Request) {
 	appRaw, ok := a.store.getEntity("app", id)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "应用不存在,无法部署"})
+		return
+	}
+	var app appConfig
+	if json.Unmarshal(appRaw, &app) != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "应用配置损坏"})
+		return
+	}
+	// 上传期间可能有人修改目标 Agent，按实际用于部署的配置重新核对。
+	cl := a.resolveAgentByID(app.AgentID)
+	if !a.checkAppUnlockTarget(w, r, id, appOperationLock{ID: app.AppLockID, AgentID: app.AgentID}, cl) {
 		return
 	}
 	// 制品来源:uploadId(分块上传临时文件)> 本次 multipart artifact。
@@ -764,8 +983,6 @@ func (a *api) agentDeployStream(w http.ResponseWriter, r *http.Request) {
 
 	// 幂等:同(部署 + 本 app + releaseId)已成功**且指纹一致**才短路返回缓存。
 	// 指纹含制品 sha,故换了制品复用 releaseId 不会被 Console 误短路——放行给 Agent 做最终裁决。
-	var app appConfig
-	json.Unmarshal(appRaw, &app)
 	fp := deployFingerprint(app, sha, version, "")
 	if releaseID != "" {
 		if res, cfp, ok := a.store.getDeploy("deploy", id, releaseID); ok && res == "success" && cfp == fp {
@@ -774,30 +991,32 @@ func (a *api) agentDeployStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cfgJSON, agentID, err := buildAgentConfig(appRaw, version, sha, releaseID)
+	cfgJSON, _, err := buildAgentConfig(appRaw, version, sha, releaseID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "生成部署配置失败"})
 		return
 	}
-	cl := a.resolveAgentByID(agentID)
 	if a.unknownAgent(w, cl) {
 		return
 	}
 
 	body, ct := buildDeployBody(cfgJSON, file)
 	resp, perr := cl.postStream("/api/apps/"+url.PathEscape(id)+"/deploy/stream", ct, body)
-	a.streamAndAudit(w, r, cl, resp, perr, "部署", id, releaseID, fp)
+	a.streamAndAudit(w, r, cl, resp, perr, "部署", id, releaseID, fp, javaLaunchDigest(app))
 }
 
 // agentRestoreStream 服务端还原:读已存应用配置生成 Agent 请求(前端只提交 backup + version + releaseId)。
 func (a *api) agentRestoreStream(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !a.tryBeginOp(id) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "Console 正在自更新,已暂停新操作,请稍后重试"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "应用正在移入回收站或 Console 正在自更新，请稍后重试"})
 		return
 	}
 	defer a.unmarkBusy(id)
 	defer r.Body.Close()
+	if !a.requireAppUnlocked(w, r, id) {
+		return
+	}
 	var req struct {
 		Backup    string `json:"backup"`
 		Version   string `json:"version"`
@@ -815,7 +1034,14 @@ func (a *api) agentRestoreStream(w http.ResponseWriter, r *http.Request) {
 	// 幂等:同(还原 + 本 app + releaseId)已成功**且指纹一致**才短路。
 	// 还原指纹含恢复源 src=<backup>,故同 releaseId 用不同备份还原不会被误短路——放行给 Agent 裁决。
 	var app appConfig
-	json.Unmarshal(appRaw, &app)
+	if json.Unmarshal(appRaw, &app) != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "应用配置损坏"})
+		return
+	}
+	cl := a.resolveAgentByID(app.AgentID)
+	if !a.checkAppUnlockTarget(w, r, id, appOperationLock{ID: app.AppLockID, AgentID: app.AgentID}, cl) {
+		return
+	}
 	fp := deployFingerprint(app, "", req.Version, "src="+req.Backup)
 	if releaseID := req.ReleaseID; releaseID != "" {
 		if res, cfp, ok := a.store.getDeploy("restore", id, releaseID); ok && res == "success" && cfp == fp {
@@ -823,18 +1049,17 @@ func (a *api) agentRestoreStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cfgJSON, agentID, err := buildAgentConfig(appRaw, req.Version, "", req.ReleaseID) // 还原用 Agent 本地备份制品,无需上传 sha 校验
+	cfgJSON, _, err := buildAgentConfig(appRaw, req.Version, "", req.ReleaseID) // 还原用 Agent 本地备份制品,无需上传 sha 校验
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "生成还原配置失败"})
 		return
 	}
-	cl := a.resolveAgentByID(agentID)
 	if a.unknownAgent(w, cl) {
 		return
 	}
 	agentBody, _ := json.Marshal(map[string]any{"config": json.RawMessage(cfgJSON), "backup": req.Backup})
 	resp, perr := cl.postStream("/api/apps/"+url.PathEscape(id)+"/restore/stream", "application/json", bytes.NewReader(agentBody))
-	a.streamAndAudit(w, r, cl, resp, perr, "还原", id, req.ReleaseID, fp)
+	a.streamAndAudit(w, r, cl, resp, perr, "还原", id, req.ReleaseID, fp, "")
 }
 
 // sseIdempotent 对已成功的 releaseId 直接回一个 SSE done(幂等跳过,不重复部署)。

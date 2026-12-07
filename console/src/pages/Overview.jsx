@@ -375,10 +375,10 @@ function AuditPage() {
   const filtering = actF !== "all" || !!q.trim();
 
   return (
-    <div>
+    <div className="table-page">
       <PageHead title="审计日志 Audit" desc="所有写操作留痕:谁、何时、对哪个对象、结果" />
-      <div style={{ display: "flex", gap: 10, marginBottom: 14, alignItems: "center" }}>
-        <div style={{ position: "relative", width: 260 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 14, alignItems: "center" }}>
+        <div style={{ position: "relative", width: 260, maxWidth: "100%" }}>
           <Icon name="search" size={14} style={{ position: "absolute", left: 10, top: 10, color: "var(--muted-fg)" }} />
           <input className="input" style={{ paddingLeft: 32 }} placeholder="搜索对象 / 用户 …" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
@@ -387,7 +387,7 @@ function AuditPage() {
         </div>
         {rows !== null ? <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--muted-fg)" }}>第 {page + 1} / {pageCount} 页 · 共 {total} 条</span> : null}
       </div>
-      <div className="card" style={{ overflow: "hidden" }}>
+      <div key={page} className="card table-scroll" tabIndex={0} role="region" aria-label="审计日志表格">
         <table className="table">
           <thead><tr><th>时间</th><th>用户</th><th>操作</th><th>对象</th><th>结果</th><th>来源 IP</th></tr></thead>
           <tbody>
@@ -407,7 +407,7 @@ function AuditPage() {
           list.length === 0 ? <EmptyState icon="shield" title="没有匹配的审计记录" /> : null}
       </div>
       {pageCount > 1 ? (
-        <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 10, marginTop: 14 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, marginTop: 14 }}>
           <Btn variant="outline" icon="chevronL" disabled={rows === null || page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>上一页</Btn>
           <span style={{ fontSize: 12.5, color: "var(--muted-fg)", minWidth: 88, textAlign: "center" }}>第 {page + 1} / {pageCount} 页</span>
           <Btn variant="outline" icon="chevronR" disabled={rows === null || page >= pageCount - 1} onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}>下一页</Btn>

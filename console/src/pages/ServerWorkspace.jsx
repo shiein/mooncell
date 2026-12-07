@@ -286,7 +286,7 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
           {sessionId ? (
             <React.Fragment>
               <div style={{ flex: 1, minHeight: 0 }}>
-                <FileTree resourceId={resourceId} sessionId={sessionId} onTransfer={onTransfer} />
+                <FileTree resourceId={resourceId} sessionId={sessionId} connectedHost={resource?.host} onTransfer={onTransfer} />
               </div>
               <TransferPanel items={transfers} />
             </React.Fragment>

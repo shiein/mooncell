@@ -485,6 +485,9 @@ func (wm *WorkspaceManager) ExecuteInWorkspace(ctx context.Context, ws *Workspac
 	dbType := dbTypeOfAdapter(ws.Adapter)
 	// 校验单语句
 	if err := ValidateSingleStatementFor(dbType, sqlText); err != nil {
+		if errors.Is(err, errMultipleStatements) {
+			return nil, &APIError{Code: "SQL_MULTIPLE_STATEMENTS", Message: err.Error(), TxState: string(ws.TxState)}
+		}
 		return nil, err
 	}
 
@@ -499,7 +502,11 @@ func (wm *WorkspaceManager) ExecuteInWorkspace(ctx context.Context, ws *Workspac
 
 	// DDL/DCL/TRUNCATE/CALL 只允许自动提交模式
 	if stmtType.IsAutoCommitOnly() && !ws.AutoCommit {
-		return nil, fmt.Errorf("DDL/DCL/TRUNCATE/过程调用只允许自动提交模式，请先提交或回滚当前事务")
+		return nil, &APIError{
+			Code:    "SQL_AUTOCOMMIT_REQUIRED",
+			Message: "此语句需要开启自动提交。若有活动事务，请先提交或回滚",
+			TxState: string(ws.TxState),
+		}
 	}
 
 	start := time.Now()

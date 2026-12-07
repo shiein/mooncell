@@ -457,7 +457,7 @@ func (s *Session) SFTP() (*sftp.Client, error) {
 	}
 	c, err := sftp.NewClient(client)
 	if err != nil {
-		return nil, apiErr(CodeSSHConnectionFailed, "打开 SFTP 失败", true)
+		return nil, apiErr(CodeSFTPUnavailable, "当前 SSH 连接未能打开 SFTP 文件通道", true)
 	}
 	s.mu.Lock()
 	closed := s.closed.Load()

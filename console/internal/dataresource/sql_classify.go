@@ -485,6 +485,8 @@ func ClassifySQLFor(dbType, sql string) StatementType {
 	return StmtUnknown
 }
 
+var errMultipleStatements = errors.New("一次执行一条 SQL 语句，语句可以跨行；请选中其中一条，或将光标放入要执行的语句内")
+
 // ValidateSingleStatement 校验 SQL 是否为单条语句（不含分号分隔的多语句）。
 func ValidateSingleStatement(sql string) error {
 	return ValidateSingleStatementFor("", sql)
@@ -524,7 +526,7 @@ func ValidateSingleStatementFor(dbType, sql string) error {
 			// 分号后允许仅空白/注释（如 SELECT 1; -- note），有实质内容则视为多语句
 			rest := stripLeadingCommentsAndWhitespaceOpts(string(runes[i+1:]), opts)
 			if rest != "" {
-				return errors.New("一次请求只允许一条 SQL，检测到多语句")
+				return errMultipleStatements
 			}
 			return nil
 		}

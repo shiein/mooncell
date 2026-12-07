@@ -218,14 +218,22 @@ EOF
 console_db_path() {
   local custom
   custom="$(toml_get "$CONSOLE_DIR/config.toml" database path)"
-  if [ -n "$custom" ]; then echo "$custom"; else echo "$CONSOLE_DIR/mooncell.db"; fi
+  console_data_path "${custom:-mooncell.db}"
+}
+
+# Console 的 systemd WorkingDirectory 与调用 install.sh 的目录独立。
+console_data_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$CONSOLE_DIR" "$1" ;;
+  esac
 }
 
 # etl_key_path 定位数据集成凭据密钥文件:[etl].key_file 可自定义,缺省与数据库同目录。
 etl_key_path() {
   local custom
   custom="$(toml_get "$CONSOLE_DIR/config.toml" etl key_file)"
-  if [ -n "$custom" ]; then echo "$custom"; else echo "$(dirname "$(console_db_path)")/mooncell-etl.key"; fi
+  if [ -n "$custom" ]; then console_data_path "$custom"; else echo "$(dirname "$(console_db_path)")/mooncell-etl.key"; fi
 }
 
 # backup_console_data 快照 Console 数据库(WAL/SHM 一并拷)与凭据密钥。
@@ -365,21 +373,29 @@ do_status() {
 }
 
 _health_check() {
-  local token agent_port console_port agent_ok=0 console_ok=0 i code
+  local token agent_port console_port agent_ok=0 console_ok=0 i code agent_scheme=http console_scheme=http
+  local agent_origin console_origin
+  local agent_ca=() console_ca=()
   token="$(toml_get "$AGENT_DIR/config.toml" security token)"
   agent_port="$(toml_get "$AGENT_DIR/config.toml" server port)"
   [ -n "$agent_port" ] || agent_port="$AGENT_PORT"
   console_port="$(toml_get "$CONSOLE_DIR/config.toml" server port)"
   [ -n "$console_port" ] || console_port="$CONSOLE_PORT"
+  [ -z "$(toml_get "$AGENT_DIR/config.toml" security tls_cert)" ] || agent_scheme=https
+  [ -z "$(toml_get "$CONSOLE_DIR/config.toml" server tls_cert)" ] || console_scheme=https
+  agent_origin="${MC_AGENT_HEALTH_ORIGIN:-$agent_scheme://127.0.0.1:$agent_port}"
+  console_origin="${MC_CONSOLE_HEALTH_ORIGIN:-$console_scheme://127.0.0.1:$console_port}"
+  [ -z "${MC_AGENT_HEALTH_CA:-}" ] || agent_ca=(--cacert "$MC_AGENT_HEALTH_CA")
+  [ -z "${MC_CONSOLE_HEALTH_CA:-}" ] || console_ca=(--cacert "$MC_CONSOLE_HEALTH_CA")
 
   for i in 1 2 3 4 5; do
     if [ "$agent_ok" = "0" ]; then
-      if [ -n "$token" ] && printf 'header = "Authorization: Bearer %s"\n' "$(toml_escape "$token")" | curl -fsS -m 5 -K - "http://127.0.0.1:${agent_port}/api/ping" >/dev/null 2>&1; then
+      if [ -n "$token" ] && printf 'header = "Authorization: Bearer %s"\n' "$(toml_escape "$token")" | curl -fsS -m 5 ${agent_ca[@]+"${agent_ca[@]}"} -K - "${agent_origin%/}/api/ping" >/dev/null 2>&1; then
         agent_ok=1
       fi
     fi
     if [ "$console_ok" = "0" ]; then
-      code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${console_port}/api/session" 2>/dev/null || true)"
+      code="$(curl -s -m 5 ${console_ca[@]+"${console_ca[@]}"} -o /dev/null -w '%{http_code}' "${console_origin%/}/api/session" 2>/dev/null || true)"
       if [ "$code" = "200" ] || [ "$code" = "401" ]; then
         console_ok=1
       fi
@@ -402,11 +418,12 @@ _health_check() {
 }
 
 _print_summary() {
-  local pw="$1" ip
+  local pw="$1" ip console_scheme=http
   ip="$(hostname -I 2>/dev/null | awk '{print $1}')"; [ -n "$ip" ] || ip="<本机IP>"
   echo
   log "============ Mooncell 已就绪 ============"
-  log "控制台:  http://${ip}:${CONSOLE_PORT}"
+  [ -z "$(toml_get "$CONSOLE_DIR/config.toml" server tls_cert)" ] || console_scheme=https
+  log "控制台:  ${MC_CONSOLE_HEALTH_ORIGIN:-$console_scheme://$ip:$CONSOLE_PORT}"
   log "管理员:  ${ADMIN_USER}"
   [ -n "$pw" ] && log "初始密码: ${pw}  (请尽快登录修改)"
   log "服务:    systemctl status mooncell-agent | mooncell-console"

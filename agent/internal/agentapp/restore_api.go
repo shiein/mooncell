@@ -196,7 +196,7 @@ func (a *agent) restoreStatic(cfg DeployConfig, releaseTS string, emit func(Step
 	}
 
 	var hlog []string
-	if reloadOK && healthCheck(cfg.Health, &hlog) {
+	if reloadOK && healthCheck(cfg.Health, stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		res.Result = "success"
 		return res
@@ -225,7 +225,7 @@ func (a *agent) restoreStatic(cfg DeployConfig, releaseTS string, emit func(Step
 		rlogs = append(rlogs, rloadLog)
 	}
 	var rh []string
-	ok := rerr == nil && healthCheck(cfg.Health, &rh)
+	ok := rerr == nil && healthCheck(cfg.Health, stepOutput(&rh, "回滚 · 软链", emit))
 	add("回滚 · 软链", ok, append(rlogs, rh...)...)
 	if ok {
 		res.Result = "rolledback"

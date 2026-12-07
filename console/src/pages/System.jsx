@@ -22,12 +22,14 @@ function SystemPage() {
     return <EmptyState icon="shield" title="无权访问" desc="系统页仅管理员可见" />;
   }
 
-  // 升级后轮询 /api/console/info:版本变为新版即重启完成;超时提示手工核对。
-  const waitRestart = (wantVer) => new Promise((resolve) => {
+  // 同版本覆盖也要求回探到新的进程实例。
+  const waitRestart = (wantVer, oldVer, oldInstance) => new Promise((resolve) => {
     const deadline = Date.now() + 30000;
     const tick = () => {
       getConsoleInfo().then((cur) => {
-        if (cur && cur.version === wantVer) { resolve(true); return; }
+        if (cur?.version === wantVer && (cur.instanceId
+          ? cur.instanceId !== oldInstance
+          : oldVer && oldVer !== wantVer)) { resolve(true); return; }
         if (Date.now() > deadline) { resolve(false); return; }
         setTimeout(tick, 1000);
       }).catch(() => {
@@ -63,8 +65,7 @@ function SystemPage() {
       const r = await consoleSelfUpdate(file, decl);
       const want = r.version || decl || "?";
       toast(`已替换为 ${want},Console 正在就地重启...`);
-      // 后端先返回 200 再 self-exec;轮询直到版本变为新版或超时。
-      const confirmed = await waitRestart(want);
+      const confirmed = await waitRestart(want, r.old || info?.version, r.oldInstanceId || info?.instanceId);
       if (confirmed) {
         toast(`已升级到 ${want},重启完成`, { icon: "check" });
         reload();

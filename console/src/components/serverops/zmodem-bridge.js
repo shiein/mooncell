@@ -41,6 +41,7 @@ export function createZmodemBridge(opts) {
     onStart,
     onComplete,
     onError,
+    onIdle,
   } = opts;
 
   let Sender;
@@ -56,6 +57,7 @@ export function createZmodemBridge(opts) {
   let processing = Promise.resolve();
   let pendingQueue = 0;
   let holdTimer = null;
+  let endTimer = null;
 
   function abortRemoteZmodem() {
     // 5×CAN (0x18) + 5×BS (0x08)：标准 ZMODEM 中止序列，终止远端 sz/rz 重试循环。
@@ -68,6 +70,37 @@ export function createZmodemBridge(opts) {
       clearTimeout(holdTimer);
       holdTimer = null;
     }
+  }
+
+  function finishTransfer(transfer, trailing = transfer.pendingInput) {
+    clearTimeout(endTimer);
+    endTimer = null;
+    active = null;
+    if (trailing.length) writeToTerm(trailing);
+    onIdle?.();
+  }
+
+  // The receiver emits SessionComplete as soon as it sees ZFIN, before emitting
+  // our ZFIN and receiving the sender's final OO. The prompt may share that frame.
+  function finishReceive(transfer) {
+    const data = transfer.pendingInput;
+    let start = 0;
+    while (start < data.length && [0x0d, 0x0a, 0x11, 0x91].includes(data[start])) start++;
+    if (start === data.length || (data[start] === 0x4f && start + 1 === data.length)) {
+      transfer.pendingInput = data.subarray(start);
+      if (endTimer == null) {
+        endTimer = setTimeout(() => enqueue(() => {
+          if (active === transfer) {
+            finishTransfer(transfer);
+            abortRemoteZmodem();
+            onError?.(new Error('sz 下载结束握手超时'));
+          }
+        }), 5000);
+      }
+      return;
+    }
+    const confirmed = data[start] === 0x4f && data[start + 1] === 0x4f;
+    finishTransfer(transfer, confirmed ? data.subarray(start + 2) : data);
   }
 
   function flushDetectExceptHold() {
@@ -208,10 +241,11 @@ export function createZmodemBridge(opts) {
     // 异步弹出文件选择框，不阻塞 processing 队列与终端控制。
     (async () => {
       const file = await pickLocalFile();
-      if (!file || !active || active.machine !== tx || active.cancelled) {
-        if (active && active.machine === tx) active = null;
+      if (!active || active.machine !== tx || active.cancelled) return;
+      if (!file) {
+        active = null;
         abortRemoteZmodem();
-        onError && onError(new Error(file ? '已取消' : '未选择文件'));
+        onError && onError(new Error('未选择文件'));
         return;
       }
       if (file.size > maxBytes) {
@@ -223,6 +257,7 @@ export function createZmodemBridge(opts) {
       onStart && onStart({ name: file.name, size: file.size, direction: 'upload' });
       await enqueue(async () => {
         if (!active || active.machine !== tx || active.cancelled) return;
+        active.fileName = file.name;
         tx.startFile(file.name, file.size, file.lastModified || undefined);
         await flushOutgoing(tx);
       });
@@ -245,26 +280,11 @@ export function createZmodemBridge(opts) {
             nextReq = tx.pollFile();
           });
         }
-        let finished = false;
         await enqueue(async () => {
           if (!active || active.machine !== tx || active.cancelled) return;
-          await flushOutgoing(tx);
           await processActiveInput();
-          if (!active || active.machine !== tx || active.cancelled) return;
-          for (let ev = tx.pollEvent(); ev != null; ev = tx.pollEvent()) {
-            if (ev === SenderEvent.FileComplete || ev === 'FileComplete') {
-              tx.finishSession();
-              await flushOutgoing(tx);
-            }
-            if (ev === SenderEvent.SessionComplete || ev === 'SessionComplete') {
-              onComplete && onComplete({ name: file.name, direction: 'upload' });
-              active = null;
-              finished = true;
-              break;
-            }
-          }
         });
-        if (finished || !active || active.machine !== tx) return;
+        if (!active || active.machine !== tx) return;
         await new Promise((r) => setTimeout(r, 10));
       }
     })().catch((e) => {
@@ -311,7 +331,7 @@ export function createZmodemBridge(opts) {
         downloadBlob(active.fileName || 'download', active.fileParts);
         onComplete && onComplete({ name: active.fileName, direction: 'download' });
       } else if (ev === ReceiverEvent.SessionComplete || ev === 'SessionComplete') {
-        active = null;
+        active.finishing = true;
         return true;
       }
     }
@@ -352,6 +372,25 @@ export function createZmodemBridge(opts) {
         progressed = true;
       }
       if (!active || active !== current) return;
+      if (current.kind === 'rx' && current.finishing) {
+        finishReceive(current);
+        return;
+      }
+      if (current.kind === 'tx') {
+        for (let event = current.machine.pollEvent(); event != null; event = current.machine.pollEvent()) {
+          if (event === SenderEvent.FileComplete) {
+            current.machine.finishSession();
+            await flushOutgoing(current.machine);
+            progressed = true;
+          } else if (event === SenderEvent.SessionComplete) {
+            const tail = current.pendingInput;
+            const hasTerminator = tail[0] === 13 && (tail[1] === 10 || tail[1] === 138);
+            finishTransfer(current, hasTerminator ? tail.subarray(2) : tail);
+            onComplete?.({ name: current.fileName, direction: 'upload' });
+            return;
+          }
+        }
+      }
       if (!current.pendingInput.length) return;
       // Sender 有待满足的本地文件请求时，feedIncoming 会返回 0 且不会接收新 wire 数据。
       // 先保留尾部，pump 满足请求后会再次调度本函数。
@@ -383,7 +422,10 @@ export function createZmodemBridge(opts) {
       pendingQueue--;
     });
     processing = next.catch((e) => {
+      if (active) abortRemoteZmodem();
       active = null;
+      clearTimeout(endTimer);
+      endTimer = null;
       onError && onError(e instanceof Error ? e : new Error(String(e)));
     });
     return processing;
@@ -517,6 +559,8 @@ export function createZmodemBridge(opts) {
 
   function cancel() {
     clearHoldTimer();
+    clearTimeout(endTimer);
+    endTimer = null;
     if (active) active.cancelled = true;
     active = null;
     if (detectBuf.length) {
@@ -525,9 +569,16 @@ export function createZmodemBridge(opts) {
     }
   }
 
+  function interrupt() {
+    if (!active) return;
+    cancel();
+    abortRemoteZmodem();
+    onError?.(new Error('已取消'));
+  }
+
   function isBusy() {
     return !!active;
   }
 
-  return { onTerminalOutput, cancel, isBusy, ensureLib };
+  return { onTerminalOutput, cancel, interrupt, isBusy, ensureLib };
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/shirou/gopsutil/v3/cpu"
 )
 
 // nameRe 是 应用 id / releaseId 的合法字符集:字母数字打头,后续允许 . _ -,长度 1–64。
@@ -82,15 +85,18 @@ type DeployConfig struct {
 
 // Step 是流水线一步的执行记录;Result 为整体结果。
 type Step struct {
-	Name string   `json:"name"`
-	OK   bool     `json:"ok"`
-	Logs []string `json:"logs"`
+	Name       string   `json:"name"`
+	OK         bool     `json:"ok"`
+	Logs       []string `json:"logs"`
+	Timestamp  int64    `json:"ts,omitempty"`
+	InProgress bool     `json:"-"`
 }
 
 type DeployResult struct {
-	Result  string `json:"result"` // success | rolledback | failed
-	Version string `json:"version"`
-	Steps   []Step `json:"steps"`
+	Result    string `json:"result"` // success | rolledback | failed
+	Version   string `json:"version"`
+	Steps     []Step `json:"steps"`
+	Timestamp int64  `json:"ts,omitempty"`
 }
 
 // 健康检查启动宽限:JVM/Spring 等冷启动常需 20~30s 才 bind 端口,窗口过短会把"还在启动"
@@ -284,28 +290,57 @@ func installPyRequirements(cfg DeployConfig) (bool, string, error) {
 	return true, py + " -m pip install -r requirements.txt → " + tail, err
 }
 
-// procStats 据 pid 用 ps 读取进程的 CPU% 与常驻内存(RSS),格式化为展示字符串。
-// pid 空/0(未运行)返回 "—"。CPU% 为 ps 给出的进程生命周期平均占用,作展示近似足够。
-func procStats(pid string) (cpu, mem string) {
-	pid = strings.TrimSpace(pid)
-	if pid == "" || pid == "0" {
-		return "—", "—"
+// procStats 用一次 ps 采样合计受管进程的 CPU 和 RSS，同时给出整机 CPU 占比。
+func procStats(pid string) (processCPU, hostCPU, mem string) {
+	pids := processPIDs(pid)
+	if len(pids) == 0 {
+		return "—", "", "—"
 	}
-	out, err := exec.Command("ps", "-o", "%cpu=,rss=", "-p", pid).Output()
+	out, err := exec.Command("ps", "-o", "%cpu=,rss=", "-p", strings.Join(pids, ",")).Output()
 	if err != nil {
-		return "—", "—"
+		return "—", "", "—"
 	}
-	f := strings.Fields(string(out))
-	if len(f) < 2 {
-		return "—", "—"
+	var cpuTotal, kbTotal float64
+	processCPU, mem = "—", "—"
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if percent, err := strconv.ParseFloat(fields[0], 64); err == nil &&
+			percent >= 0 && !math.IsInf(percent, 0) {
+			cpuTotal += percent
+			processCPU = fmt.Sprintf("%.1f%%", cpuTotal)
+		}
+		if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
+			kbTotal += kb
+			mem = fmtKB(kbTotal)
+		}
 	}
-	cpu = f[0] + "%"
-	if kb, err := strconv.ParseFloat(f[1], 64); err == nil {
-		mem = fmtKB(kb)
-	} else {
-		mem = "—"
+	if processCPU != "—" {
+		if logicalCPUs, err := cpu.Counts(true); err == nil {
+			hostCPU = formatHostCPU(cpuTotal, logicalCPUs)
+		}
 	}
-	return cpu, mem
+	return processCPU, hostCPU, mem
+}
+
+func formatHostCPU(processPercent float64, logicalCPUs int) string {
+	if logicalCPUs <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.1f%%", min(100, processPercent/float64(logicalCPUs)))
+}
+
+func processPIDs(pid string) []string {
+	var pids []string
+	for _, field := range strings.FieldsFunc(pid, func(r rune) bool { return r == '\n' || r == ',' }) {
+		n, err := strconv.Atoi(strings.TrimSpace(field))
+		if err == nil && n > 0 {
+			pids = append(pids, strconv.Itoa(n))
+		}
+	}
+	return pids
 }
 
 // fmtKB 把 KB 数格式化为人类可读(MB/GB)。
@@ -788,9 +823,19 @@ func probeOnceWithTimeout(spec string, timeout time.Duration) bool {
 }
 
 // healthCheckWithPolicy 按指定窗口探活。容器自动部署可使用更长窗口,普通进程保留原 30 秒。
-func healthCheckWithPolicy(spec string, retries int, interval time.Duration, logs *[]string) bool {
+// stepOutput 保存结果日志，并在每条日志产生时推送进度，供探活等长步骤使用。
+func stepOutput(logs *[]string, name string, emit func(Step)) func(string) {
+	return func(line string) {
+		*logs = append(*logs, line)
+		if emit != nil {
+			emit(Step{Name: name, Logs: []string{line}, InProgress: true})
+		}
+	}
+}
+
+func healthCheckWithPolicy(spec string, retries int, interval time.Duration, logLine func(string)) bool {
 	if strings.TrimSpace(spec) == "" {
-		*logs = append(*logs, "未配置健康检查,跳过")
+		logLine("未配置健康检查，跳过")
 		return true
 	}
 	if retries <= 0 {
@@ -800,39 +845,43 @@ func healthCheckWithPolicy(spec string, retries int, interval time.Duration, log
 	if strings.HasPrefix(spec, "tcp://") {
 		kind = "TCP"
 	}
+	logLine(fmt.Sprintf("开始 %s 探活 %s", kind, spec))
 	for i := 1; i <= retries; i++ {
 		if probeOnce(spec) {
-			*logs = append(*logs, fmt.Sprintf("%s %s → 通过(第 %d 次)", kind, spec, i))
+			logLine(fmt.Sprintf("%s %s → 通过(第 %d 次)", kind, spec, i))
 			return true
 		}
-		*logs = append(*logs, fmt.Sprintf("%s %s → 未通过,%s 后重试(%d/%d)", kind, spec, interval, i, retries))
-		if i < retries {
-			time.Sleep(interval)
+		if i == retries {
+			logLine(fmt.Sprintf("%s %s → 未通过，探活结束(%d/%d)", kind, spec, i, retries))
+			break
 		}
+		logLine(fmt.Sprintf("%s %s → 未通过，%s 后重试(%d/%d)", kind, spec, interval, i, retries))
+		time.Sleep(interval)
 	}
 	return false
 }
 
 // healthCheck 按健康检查规格探活(带重试):空跳过;tcp:// 端口探活;http(s) HTTP 探活(2xx/3xx 通过)。
-func healthCheck(spec string, logs *[]string) bool {
-	return healthCheckWithPolicy(spec, healthRetries, healthInterval, logs)
+func healthCheck(spec string, logLine func(string)) bool {
+	return healthCheckWithPolicy(spec, healthRetries, healthInterval, logLine)
 }
 
-func tongwebHealthCheck(spec string, logs *[]string) bool {
+func tongwebHealthCheck(spec string, logLine func(string)) bool {
 	deadline := time.Now().Add(tongwebHealthTimeout)
 	if tongwebHealthInitialDelay > 0 {
 		delay := tongwebHealthInitialDelay
 		if delay > tongwebHealthTimeout {
 			delay = tongwebHealthTimeout
 		}
-		*logs = append(*logs, fmt.Sprintf("等待 %s 让 TongWeb 发现 WAR 并开始自动部署", delay))
+		logLine(fmt.Sprintf("等待 %s 让 TongWeb 发现 WAR 并开始自动部署", delay))
 		time.Sleep(delay)
 	}
 	kind := "HTTP"
+	logLine(fmt.Sprintf("开始 %s 探活 %s", kind, spec))
 	for i := 1; i <= tongwebHealthRetries; i++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			*logs = append(*logs, fmt.Sprintf("%s %s → 探活窗口 %s 已耗尽", kind, spec, tongwebHealthTimeout))
+			logLine(fmt.Sprintf("%s %s → 探活窗口 %s 已耗尽", kind, spec, tongwebHealthTimeout))
 			return false
 		}
 		probeTimeout := 3 * time.Second
@@ -840,7 +889,7 @@ func tongwebHealthCheck(spec string, logs *[]string) bool {
 			probeTimeout = remaining
 		}
 		if httpHealthy2xxWithTimeout(spec, probeTimeout) {
-			*logs = append(*logs, fmt.Sprintf("%s %s → 通过(第 %d 次)", kind, spec, i))
+			logLine(fmt.Sprintf("%s %s → 通过(第 %d 次)", kind, spec, i))
 			return true
 		}
 		if i == tongwebHealthRetries {
@@ -854,24 +903,24 @@ func tongwebHealthCheck(spec string, logs *[]string) bool {
 		if remaining < wait {
 			wait = remaining
 		}
-		*logs = append(*logs, fmt.Sprintf("%s %s → 未通过,%s 后重试(%d/%d)", kind, spec, wait, i, tongwebHealthRetries))
+		logLine(fmt.Sprintf("%s %s → 未通过，%s 后重试(%d/%d)", kind, spec, wait, i, tongwebHealthRetries))
 		time.Sleep(wait)
 	}
-	*logs = append(*logs, fmt.Sprintf("%s %s → 未通过,探活结束", kind, spec))
+	logLine(fmt.Sprintf("%s %s → 未通过，探活结束", kind, spec))
 	return false
 }
 
 // processHealthy 进程类健康判定:必须先确认托管进程 active/online,再做可选 HTTP/TCP 探活。
 // 杜绝「systemctl/pm2 启动失败,但 health URL 被旧进程/其它服务打通」被误判为成功。
-func processHealthy(healthURL string, alive bool, logs *[]string) bool {
+func processHealthy(healthURL string, alive bool, logLine func(string)) bool {
 	if !alive {
-		*logs = append(*logs, "进程未处于托管运行态(active/online),判定失败")
+		logLine("进程未处于托管运行态(active/online)，判定失败")
 		return false
 	}
 	if strings.TrimSpace(healthURL) != "" {
-		return healthCheck(healthURL, logs)
+		return healthCheck(healthURL, logLine)
 	}
-	*logs = append(*logs, "未配置 HTTP 健康检查 · 进程托管状态正常(active/online)")
+	logLine("未配置 TCP 或 HTTP 探活 · 进程托管状态正常(active/online)")
 	return true
 }
 
@@ -1180,7 +1229,7 @@ func (a *agent) runDeployProcess(cfg DeployConfig, artifact string, emit func(St
 	plog, err := a.placeArtifact(cfg, artifact)
 	if err != nil {
 		add("替换制品", false, err.Error())
-		rlog, ok := a.rollbackSystemd(cfg, bkDir)
+		rlog, ok := a.rollbackSystemd(cfg, bkDir, emit)
 		res.Result = rollbackResult(rlog, ok, add)
 		return res
 	}
@@ -1190,7 +1239,7 @@ func (a *agent) runDeployProcess(cfg DeployConfig, artifact string, emit func(St
 	if ran, ilog, ierr := installPyRequirements(cfg); ran {
 		if ierr != nil {
 			add("安装依赖", false, ilog)
-			rlog, ok := a.rollbackSystemd(cfg, bkDir)
+			rlog, ok := a.rollbackSystemd(cfg, bkDir, emit)
 			res.Result = rollbackResult(rlog, ok, add)
 			return res
 		}
@@ -1200,7 +1249,7 @@ func (a *agent) runDeployProcess(cfg DeployConfig, artifact string, emit func(St
 	// 5. 生成 unit + 启动
 	if err := writeUnit(cfg); err != nil {
 		add("启动服务", false, "写 unit 失败: "+err.Error())
-		rlog, ok := a.rollbackSystemd(cfg, bkDir)
+		rlog, ok := a.rollbackSystemd(cfg, bkDir, emit)
 		res.Result = rollbackResult(rlog, ok, add)
 		return res
 	}
@@ -1215,7 +1264,7 @@ func (a *agent) runDeployProcess(cfg DeployConfig, artifact string, emit func(St
 
 	// 6. 健康检查:HTTP 探活;未配置 HTTP 时退化为查 systemd 进程状态,避免启动失败被判成功。
 	var hlog []string
-	if processHealthy(cfg.Health, isActive(cfg.ID), &hlog) {
+	if processHealthy(cfg.Health, isActive(cfg.ID), stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		// 记录当前落盘版本到旁车,供下次部署/还原备份时正确标注被备份的版本。
 		_ = writeVersion(cfg.BinPath, cfg.Version)
@@ -1231,7 +1280,7 @@ func (a *agent) runDeployProcess(cfg DeployConfig, artifact string, emit func(St
 		res.Result = "failed"
 		return res
 	}
-	rlog, ok := a.rollbackSystemd(cfg, bkDir)
+	rlog, ok := a.rollbackSystemd(cfg, bkDir, emit)
 	res.Result = rollbackResult(rlog, ok, add)
 	return res
 }
@@ -1245,7 +1294,7 @@ func rollbackResult(logs []string, ok bool, add func(string, bool, ...string)) s
 }
 
 // rollbackSystemd 在服务已停止或部署失败后恢复旧制品与旧 unit,并尝试拉起旧服务。
-func (a *agent) rollbackSystemd(cfg DeployConfig, bkDir string) ([]string, bool) {
+func (a *agent) rollbackSystemd(cfg DeployConfig, bkDir string, emit func(Step)) ([]string, bool) {
 	if bkDir == "" {
 		sysctl("stop", unitName(cfg.ID))
 		return []string{"首次部署无备份可回滚,已停止服务"}, false
@@ -1266,7 +1315,7 @@ func (a *agent) rollbackSystemd(cfg DeployConfig, bkDir string) ([]string, bool)
 	sysctl("start", unitName(cfg.ID))
 	time.Sleep(time.Second)
 	var rh []string
-	ok := processHealthy(cfg.Health, isActive(cfg.ID), &rh) // 回滚同样要确认进程真的起来,不能空健康检查直接判成功
+	ok := processHealthy(cfg.Health, isActive(cfg.ID), stepOutput(&rh, "回滚 · 还原备份", emit)) // 回滚同样要确认进程真的起来,不能空健康检查直接判成功
 	rlog = append(rlog, rh...)
 	return rlog, ok
 }
@@ -1653,7 +1702,7 @@ func (a *agent) runDeployStatic(cfg DeployConfig, artifact string, emit func(Ste
 
 	// 6. 健康检查(reload 失败则直接进回滚,不再探活)
 	var hlog []string
-	if reloadOK && healthCheck(cfg.Health, &hlog) {
+	if reloadOK && healthCheck(cfg.Health, stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		// 静态站点以 release 目录作为可还原备份，同样固定滚动保留 10 份。
 		a.rotateReleases(releasesDir, releaseKeepDefault)
@@ -1684,7 +1733,7 @@ func (a *agent) runDeployStatic(cfg DeployConfig, artifact string, emit func(Ste
 		rlog = append(rlog, rloadLog)
 	}
 	var rh []string
-	ok := rerr == nil && healthCheck(cfg.Health, &rh)
+	ok := rerr == nil && healthCheck(cfg.Health, stepOutput(&rh, "回滚 · 软链", emit))
 	rlog = append(rlog, rh...)
 	add("回滚 · 软链", ok, rlog...)
 	os.RemoveAll(newRelease) // 失效 release 清理
@@ -1795,7 +1844,7 @@ func (a *agent) runDeployTomcat(cfg DeployConfig, artifact string, emit func(Ste
 
 	// 5. 健康检查(容器重部署需时间,沿用重试;reload 失败则直接进回滚)
 	var hlog []string
-	if reloadOK && healthCheck(cfg.Health, &hlog) {
+	if reloadOK && healthCheck(cfg.Health, stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		_ = writeVersion(cfg.BinPath, cfg.Version)
 		res.Result = "success"
@@ -1827,7 +1876,7 @@ func (a *agent) runDeployTomcat(cfg DeployConfig, artifact string, emit func(Ste
 		rlog = append(rlog, rloadLog)
 	}
 	var rh []string
-	ok := rerr == nil && healthCheck(cfg.Health, &rh)
+	ok := rerr == nil && healthCheck(cfg.Health, stepOutput(&rh, "回滚 · 还原 WAR", emit))
 	rlog = append(rlog, rh...)
 	add("回滚 · 还原 WAR", ok, rlog...)
 	if ok {
@@ -2020,7 +2069,7 @@ func (a *agent) runDeployTongWeb(cfg DeployConfig, artifact string, emit func(St
 	add("替换 WAR", true, "原子替换 "+cfg.BinPath, "等待 TongWeb 自动发现并部署(不重启共享容器)")
 
 	var hlog []string
-	if tongwebHealthCheck(cfg.Health, &hlog) {
+	if tongwebHealthCheck(cfg.Health, stepOutput(&hlog, "健康检查", emit)) {
 		add("健康检查", true, hlog...)
 		if actual := sha256File(cfg.BinPath); !strings.EqualFold(actual, artifactSHA) {
 			add("确认目标 WAR", false, "健康检查后目标 WAR 已被并发改写(期望 "+short(artifactSHA)+" 实得 "+short(actual)+"),停止自动回滚以免覆盖外部版本")
@@ -2069,7 +2118,7 @@ func (a *agent) runDeployTongWeb(cfg DeployConfig, artifact string, emit func(St
 		return res
 	}
 	var rh []string
-	ok := tongwebHealthCheck(cfg.Health, &rh)
+	ok := tongwebHealthCheck(cfg.Health, stepOutput(&rh, "回滚 · 还原 WAR", emit))
 	rlogs = append(rlogs, rh...)
 	if ok {
 		if actual := sha256File(cfg.BinPath); !strings.EqualFold(actual, backupSHA) {

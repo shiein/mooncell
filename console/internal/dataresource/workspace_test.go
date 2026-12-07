@@ -108,6 +108,45 @@ func openTestSQLite(t *testing.T) (*sql.DB, *testSQLAdapter) {
 	return db, &testSQLAdapter{db: db}
 }
 
+func TestWorkspaceExecutesMultilineCreateTable(t *testing.T) {
+	db, adapter := openTestSQLite(t)
+	defer db.Close()
+	wm := NewWorkspaceManager(NewPoolManager())
+	ws := wm.CreateWorkspace("ddl-resource", "fixture", adapter, false)
+	ddl := `CREATE TABLE ddl_fixture (
+  id INTEGER PRIMARY KEY,
+  "label;with;separators" TEXT DEFAULT 'one;two'
+); -- 单条 DDL 可以跨行`
+
+	assertError := func(query, want string) {
+		t.Helper()
+		_, err := wm.ExecuteInWorkspace(t.Context(), ws, query, 0, 0)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Code != want {
+			t.Fatalf("expected %s, got %v", want, err)
+		}
+	}
+	assertError(ddl+"\nCREATE INDEX ddl_fixture_idx ON ddl_fixture (id);", "SQL_MULTIPLE_STATEMENTS")
+	if _, err := wm.SetAutoCommit(ws, false); err != nil {
+		t.Fatal(err)
+	}
+	assertError(ddl, "SQL_AUTOCOMMIT_REQUIRED")
+	if _, err := wm.SetAutoCommit(ws, true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := wm.ExecuteInWorkspace(t.Context(), ws, ddl, 0, 0)
+	if err != nil || res.StatementType != StmtDDL {
+		t.Fatalf("multiline DDL failed: %+v, %v", res, err)
+	}
+	if _, err := db.Exec("INSERT INTO ddl_fixture (id) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	var label string
+	if err := db.QueryRow(`SELECT "label;with;separators" FROM ddl_fixture WHERE id = 1`).Scan(&label); err != nil || label != "one;two" {
+		t.Fatalf("created table has an unexpected default: %q, %v", label, err)
+	}
+}
+
 func TestCancelFirstManualStatementWhileWaitingForConnection(t *testing.T) {
 	db, adapter := openTestSQLite(t)
 	defer db.Close()

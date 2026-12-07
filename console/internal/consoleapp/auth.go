@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -33,12 +34,17 @@ type api struct {
 	uploadsMu        sync.Mutex
 	busy             map[string]int // 在飞操作的应用(部署/还原/启停/下线)引用计数:健康巡检跳过,避免误判掉线。进程内状态 → Console 须单实例运行(见 README 约束)
 	busyMu           sync.Mutex
+	exclusiveAppOps  map[string]bool        // 与部署、启停、还原互斥的应用移入回收站操作，busyMu 保护
 	appMu            map[string]*sync.Mutex // 按 app id 的实体写锁:串行化"读实体—改字段—写回",防部署/启停/巡检/配置四链路并发丢更新
 	appMuMu          sync.Mutex
-	appConfigMu      sync.Mutex            // 全局串行应用配置写入:重复部署目标检查与落库必须是一个临界区
-	appEpoch         map[string]uint64     // 按 app id 的操作代际:每次启停/部署/还原/下线自增(markBusy 内);巡检据此丢弃陈旧回写。busyMu 保护
-	draining         bool                  // 自更新 draining:置位后 tryBeginOp 拒绝新操作,等在飞清零再 self-exec 重启。busyMu 保护
-	requireTLSAgents bool                  // 开启后拒绝注册非 loopback 明文 Agent(security.require_tls_agents)
+	appConfigMu      sync.Mutex        // 全局串行应用配置写入:重复部署目标检查与落库必须是一个临界区
+	appEpoch         map[string]uint64 // 按 app id 的操作代际:每次启停/部署/还原/下线自增(markBusy 内);巡检据此丢弃陈旧回写。busyMu 保护
+	draining         bool              // 自更新 draining:置位后 tryBeginOp 拒绝新操作,等在飞清零再 self-exec 重启。busyMu 保护
+	requireTLSAgents bool              // 开启后拒绝注册非 loopback 明文 Agent(security.require_tls_agents)
+	agentRoots       *x509.CertPool
+	upgradeConfig    *Config
+	loginLimiter     loginThrottle
+	appUnlockLimiter loginThrottle
 	selfUpdateMu     sync.Mutex            // Console 自更新全局串行:固定临时路径 <exe>.new 不能被并发推送互相踩
 	agentBinMu       sync.Mutex            // 保护 Agent 升级包二进制与元数据 .json 的配对读写与原子替换
 	dataResSvc       *dataresource.Service // 数据资源模块服务（工作台事务回滚等）
@@ -67,7 +73,7 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 		return
 	}
@@ -76,10 +82,17 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "用户名或密码不能为空"})
 		return
 	}
+	now := time.Now()
+	if !a.loginLimiter.allow(r.RemoteAddr, username, now) {
+		w.Header().Set("Retry-After", "60")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录尝试过多，请稍后再试"})
+		return
+	}
 	if !a.store.verifyUser(username, body.Password) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
+	a.loginLimiter.clearAccount(username)
 
 	token, _, err := a.store.createSession(username)
 	if err != nil {

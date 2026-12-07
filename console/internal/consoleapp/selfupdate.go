@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -30,12 +31,15 @@ const selfUpdateMaxBytes = 256 << 20
 // 恢复接受操作并 409,由管理员择空闲重试。draining 期间新操作已被拒,busy 只减不增,通常很快收敛。
 const selfUpdateDrainTimeout = 30 * time.Second
 
+var consoleInstanceID = rand.Text()
+
 // consoleInfo 处理 GET /api/console/info(任意登录):返回当前 Console 版本 + os/arch,
 // 供前端展示当前版本 + 升级后轮询确认重启完成(版本变为新版即重启成功)。
 func (a *api) consoleInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version": consoleVersion,
-		"os":      runtime.GOOS + "/" + runtime.GOARCH,
+		"version":    consoleVersion,
+		"instanceId": consoleInstanceID,
+		"os":         runtime.GOOS + "/" + runtime.GOARCH,
 	})
 }
 
@@ -170,6 +174,17 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	version = realVer // 后续响应/日志一律用二进制自报的真实版本,不再信任表单
 
+	snapshotCtx, cancelSnapshot := context.WithTimeout(r.Context(), 2*time.Minute)
+	snapshot, err := a.backupBeforeSelfUpdate(snapshotCtx)
+	cancelSnapshot()
+	if err != nil {
+		os.Remove(newPath)
+		log.Printf("[self-update] 数据快照失败: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新前的数据与密钥快照失败，已中止更新"})
+		return
+	}
+	log.Printf("[self-update] 更新前快照: %s", snapshot)
+
 	// 备份当前 → <exe>.old(供手工回滚:纯 nohup 模式无监管,升级后若新版崩溃需人工 mv 回滚)。
 	if err := copyFile(exe, exe+".old", 0o755); err != nil {
 		os.Remove(newPath)
@@ -183,8 +198,9 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.store.appendAudit(a.sessionUser(r), "Console 自更新", consoleVersion+" → "+version, "成功")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version, "restart": "self-exec", "old": consoleVersion})
+	a.store.appendAudit(a.sessionUser(r), "Console 自更新", consoleVersion+" → "+version, "已接受，等待重启")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version, "restart": "self-exec", "old": consoleVersion,
+		"oldInstanceId": consoleInstanceID, "snapshot": snapshot})
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}

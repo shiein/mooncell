@@ -40,6 +40,7 @@ const (
 	CodeTransferLimit       = "TRANSFER_LIMIT_REACHED"
 	CodeSSHAuthRateLimited  = "SSH_AUTH_RATE_LIMITED"
 	CodeSSHConnectionFailed = "SSH_CONNECTION_FAILED"
+	CodeSFTPUnavailable     = "SFTP_UNAVAILABLE"
 	CodeSSHConnectTimeout   = "SSH_CONNECT_TIMEOUT"
 	CodeSessionClosed       = "SESSION_CLOSED"
 	CodeClientTooSlow       = "CLIENT_TOO_SLOW"
@@ -114,7 +115,7 @@ func httpStatusForCode(code string) int {
 		return http.StatusUnprocessableEntity
 	case CodeSessionLimit, CodeTransferLimit, CodeSSHAuthRateLimited:
 		return http.StatusTooManyRequests
-	case CodeSSHConnectionFailed:
+	case CodeSSHConnectionFailed, CodeSFTPUnavailable:
 		return http.StatusBadGateway
 	case CodeSSHConnectTimeout:
 		return http.StatusGatewayTimeout

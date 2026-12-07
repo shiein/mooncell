@@ -3,12 +3,15 @@ package consoleapp
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // elf 构造一个最小 ELF 头(小端),e_machine 置 m。
@@ -18,6 +21,78 @@ func elfHead(m byte) []byte {
 	b[5] = 1 // 小端
 	b[18] = m
 	return b
+}
+
+type versionPingTransport string
+
+func (t versionPingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(t)))}, nil
+}
+
+func TestAgentUpdateConfirmsNewInstance(t *testing.T) {
+	for _, tc := range []struct {
+		name, oldVersion, oldID, reply string
+		want                           bool
+	}{
+		{"same version old instance", "v1", "old", `{"version":"v1","instanceId":"old"}`, false},
+		{"same version new instance", "v1", "old", `{"version":"v1","instanceId":"new"}`, true},
+		{"legacy agent different version", "v0", "", `{"version":"v1"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cl := &agentClient{base: "http://fixture.invalid", http: &http.Client{Transport: versionPingTransport(tc.reply)}}
+			if ok, ver := (&api{}).waitAgentVersion(cl, "v1", tc.oldVersion, tc.oldID, time.Second); ok != tc.want || ver != "v1" {
+				t.Fatalf("confirmed=%t version=%s, want %t and v1", ok, ver, tc.want)
+			}
+		})
+	}
+}
+
+type updateGuardTransport struct {
+	t       *testing.T
+	version string
+}
+
+func (stub updateGuardTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	stub.t.Helper()
+	if r.Method != http.MethodGet || r.URL.Path != "/api/ping" {
+		stub.t.Fatalf("guard should prevent pushing any binary: %s %s", r.Method, r.URL.Path)
+	}
+	body, err := json.Marshal(map[string]string{"version": stub.version, "os": "linux/amd64"})
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+}
+
+func TestAgentUpdateRejectsStaleBatchTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, expected, message string
+	}{
+		{"package replaced", "v1", "previous-digest", "升级包已变更"},
+		{"already updated", "v2", "current-digest", "AGENT_ALREADY_CURRENT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &api{
+				agentBinDir: t.TempDir(),
+				busy:        make(map[string]int),
+				agent: &agentClient{
+					base: "http://fixture.invalid",
+					http: &http.Client{Transport: updateGuardTransport{t, tc.version}},
+				},
+			}
+			if err := os.WriteFile(a.agentBinMetaPath("amd64"), []byte(`{"version":"v2","sha256":"current-digest"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("POST", "/api/agents/default/update?expectedSha256="+tc.expected, nil)
+			req.SetPathValue("id", "default")
+			w := httptest.NewRecorder()
+			a.updateAgent(w, req)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), tc.message) {
+				t.Fatalf("unexpected response: %d %s", w.Code, w.Body)
+			}
+		})
+	}
 }
 
 func TestElfArchAndArchOf(t *testing.T) {

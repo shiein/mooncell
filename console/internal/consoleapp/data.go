@@ -59,7 +59,8 @@ func (a *api) hydrate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取数据失败"})
 		return
 	}
-	user, role, _ := a.currentUser(r)
+	sess, role, _ := a.currentSession(r)
+	user := sess.Username
 	// 普通用户:仅下发授权应用;审计/文件柜/备份 mock 不下发(真实备份走 Agent API)。
 	allowed := map[string]bool{}
 	if !isAdmin(role) {
@@ -90,12 +91,25 @@ func (a *api) hydrate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if kind == "app" {
-			for i := range arr {
-				arr[i] = redactAppSecrets(arr[i]) // secret 明文不经读路径外泄给任何角色
+			if err := a.projectAppLockStates(arr, sess.LeaseID); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取应用锁定状态失败"})
+				return
+			}
+			if err := a.projectAppAgentNames(arr); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署目标 Agent 失败"})
+				return
 			}
 		}
 		out[key] = arr
 	}
+	active := make(map[string]bool, len(out["apps"]))
+	for _, raw := range out["apps"] {
+		var item struct{ ID string }
+		if json.Unmarshal(raw, &item) == nil {
+			active[item.ID] = true
+		}
+	}
+	out["releases"] = filterByAppAccess(out["releases"], active, "release")
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -122,6 +136,125 @@ func filterByAppAccess(arr []json.RawMessage, allowed map[string]bool, kind stri
 		}
 	}
 	return out
+}
+
+func (a *api) listApps(w http.ResponseWriter, r *http.Request) {
+	apps, err := a.store.appsRaw()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取应用失败"})
+		return
+	}
+	sess, role, _ := a.currentSession(r)
+	user := sess.Username
+	if !isAdmin(role) {
+		ids, err := a.store.userAppIDs(user)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取授权失败"})
+			return
+		}
+		allowed := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
+		}
+		apps = filterByAppAccess(apps, allowed, "app")
+	}
+	if apps == nil {
+		apps = []json.RawMessage{}
+	}
+	if err := a.projectAppLockStates(apps, sess.LeaseID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取应用锁定状态失败"})
+		return
+	}
+	if err := a.projectAppAgentNames(apps); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署目标 Agent 失败"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apps": apps})
+}
+
+// 只投影已授权应用的目标 Agent 名称，不下发注册表、地址或 token。
+func (a *api) projectAppAgentNames(apps []json.RawMessage) error {
+	if len(apps) == 0 {
+		return nil
+	}
+	agents, err := a.store.listAgents()
+	if err != nil {
+		return err
+	}
+	names := make(map[string]string, len(agents)+2)
+	names[""], names["default"] = defaultAgentName, defaultAgentName
+	for _, agent := range agents {
+		names[agent.ID] = agent.Name
+	}
+	for i, raw := range apps {
+		var view map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &view); err != nil || view == nil {
+			continue
+		}
+		var id string
+		if v, ok := view["agentId"]; ok && json.Unmarshal(v, &id) != nil {
+			continue
+		}
+		if name := names[id]; name != "" {
+			view["agentName"], err = json.Marshal(name)
+			if err != nil {
+				return err
+			}
+		} else {
+			delete(view, "agentName")
+		}
+		apps[i], err = json.Marshal(view)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *api) listAppReleases(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, exists := a.store.getEntity("app", id); !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "应用不存在"})
+		return
+	}
+	offset := max(0, atoiDefault(r.URL.Query().Get("offset"), 0))
+	limit := min(100, max(1, atoiDefault(r.URL.Query().Get("limit"), 25)))
+	tx, err := a.store.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署记录失败"})
+		return
+	}
+	defer tx.Rollback()
+	const releaseFilter = ` FROM entities WHERE kind='release' AND json_extract(data,'$.appId')=?`
+	var total int64
+	if err := tx.QueryRow(`SELECT COUNT(*)`+releaseFilter, id).Scan(&total); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署记录总数失败"})
+		return
+	}
+	rows, err := tx.Query(`SELECT data`+releaseFilter+` ORDER BY seq DESC LIMIT ? OFFSET ?`, id, limit, offset)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署记录失败"})
+		return
+	}
+	defer rows.Close()
+	items := []json.RawMessage{}
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "部署记录损坏"})
+			return
+		}
+		items = append(items, json.RawMessage(data))
+	}
+	if err := rows.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取部署记录失败"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "结束部署记录读取失败"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 }
 
 // listAudit 处理 GET /api/audit?offset=&limit=:倒序(最近在前)分页审计,返回 {items,total}。

@@ -198,7 +198,7 @@ func init() {
 					target := root
 					if c.DataPath != "" {
 						var ok bool
-						if target, ok = jsonPathAction(root, c.DataPath); !ok {
+						if target, ok = core.LookupJSONPath(root, core.SplitJSONPath(c.DataPath)); !ok {
 							return workflow.Outcome{Vars: vars}, fmt.Errorf("响应中不存在数据路径 %q", c.DataPath)
 						}
 					}
@@ -210,7 +210,7 @@ func init() {
 					}
 				}
 				for _, e := range c.Extract {
-					v, ok := jsonPathAction(root, e.Path)
+					v, ok := core.LookupJSONPath(root, core.SplitJSONPath(e.Path))
 					if !ok || v == nil {
 						return workflow.Outcome{Vars: vars}, fmt.Errorf("响应中不存在路径 %q", e.Path)
 					}
@@ -394,32 +394,6 @@ type NotifyConfig struct {
 type WorkflowConfig struct {
 	Workflow string            `json:"workflow"`
 	Params   map[string]string `json:"params"` // 参数名 → 变量表达式
-}
-
-// ---------------------------------------------------------------- JSON 点路径（与 steps/http.go 同款轻量实现）
-
-func jsonPathAction(v any, path string) (any, bool) {
-	if path == "" || path == "$" {
-		return v, true
-	}
-	for _, s := range strings.Split(strings.TrimPrefix(path, "$."), ".") {
-		switch cur := v.(type) {
-		case map[string]any:
-			var ok bool
-			if v, ok = cur[s]; !ok {
-				return nil, false
-			}
-		case []any:
-			var i int
-			if _, err := fmt.Sscanf(s, "%d", &i); err != nil || i < 0 || i >= len(cur) {
-				return nil, false
-			}
-			v = cur[i]
-		default:
-			return nil, false
-		}
-	}
-	return v, true
 }
 
 func jsonScalarAction(v any) any {

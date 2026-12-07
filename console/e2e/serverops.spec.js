@@ -52,20 +52,34 @@ test('运维连接默认不保活和保存密码，显式保存后需本地口�
   await localPassphrase.fill(passphrase);
   await dialog.getByRole('button', { name: '连接', exact: true }).click();
   await expect(page.getByText('已连接 · 保活')).toBeVisible();
-  await expect(page.locator('.serverops-files').getByText('文件', { exact: true })).toBeVisible();
+  await expect(page.getByText('文件 · target.fixture')).toBeVisible();
+  await expect(page.getByText(/管理员提供的目标机 SFTP/)).toBeVisible();
   await expect.poll(() => page.evaluate(() => Object.entries(localStorage)
     .find(([key]) => key.startsWith('mc:ssh-credential:'))?.[1] || '')).toContain('"v":1');
   const stored = await page.evaluate(() => JSON.stringify(localStorage));
   expect(stored).not.toContain(password);
   expect(stored).not.toContain(passphrase);
 
-  await expect(page.locator('.serverops-term').getByText('已连接', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '常用命令' })).toBeEnabled();
   terminalSocket.close({ code: 1001 });
   await expect(page.getByText('终端连接中断')).toBeVisible();
-  await expect(page.locator('.serverops-files').getByText('文件', { exact: true })).toBeVisible();
+  await expect(page.getByText('文件 · target.fixture')).toBeVisible();
   await page.getByRole('button', { name: '重连终端' }).click();
-  await expect(page.locator('.serverops-term').getByText('已连接', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '常用命令' })).toBeEnabled();
   expect(connections).toHaveLength(1);
+
+  await page.getByRole('button', { name: '常用命令' }).click();
+  await dialog.getByLabel('操作', { exact: true }).selectOption('firewall-add');
+  await dialog.getByLabel('端口', { exact: true }).fill('8443');
+  await dialog.getByLabel('防火墙', { exact: true }).selectOption('firewalld');
+  const copy = dialog.getByRole('button', { name: '复制命令' });
+  await expect(copy).toBeDisabled();
+  await dialog.getByLabel(/我确认目标主机和端口/).check();
+  await expect(dialog.getByLabel('命令预览')).toHaveValue(/--add-port=8443\/tcp/);
+  await expect(copy).toBeEnabled();
+  await dialog.getByLabel('端口', { exact: true }).fill('9663');
+  await expect(copy).toBeDisabled();
+  await dialog.getByRole('button', { name: '关闭', exact: true }).last().click();
 
   await page.getByRole('button', { name: '断开', exact: true }).click();
   await page.getByRole('banner').getByRole('button', { name: '连接', exact: true }).click();

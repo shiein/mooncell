@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -306,11 +307,12 @@ func init() {
 					out := rc.Out(core.PortMain)
 					return rc.In(core.PortMain).Each(ctx, func(b core.Batch) error { return out.Send(ctx, b) })
 				}
-				flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+				var f *os.File
 				if c.Append {
-					flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+					f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+				} else {
+					f, err = stageCSVOutput(rc, p)
 				}
-				f, err := os.OpenFile(p, flag, 0o644)
 				if err != nil {
 					return fmt.Errorf("打开文件失败：%w", err)
 				}
@@ -372,4 +374,48 @@ func init() {
 			}), nil
 		},
 	}))
+}
+
+func stageCSVOutput(rc *core.RunContext, path string) (*os.File, error) {
+	if rc.StageOutput == nil {
+		return nil, errors.New("运行环境不能发布 CSV 输出")
+	}
+	mode := os.FileMode(0o644)
+	var existing bool
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("CSV 输出目标必须是普通文件")
+		}
+		mode = info.Mode().Perm()
+		existing = true
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".mc-etl-csv-*")
+	if err != nil {
+		return nil, err
+	}
+	staged := filepath.Join(dir, "output.csv")
+	rc.StageOutput(func() error {
+		return os.Rename(staged, path)
+	}, func() {
+		if err := os.RemoveAll(dir); err != nil {
+			rc.Log.Warn("清理 CSV 临时文件失败：%v", err)
+		}
+	})
+	f, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return nil, err
+	}
+	if existing {
+		if err := f.Chmod(mode); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return f, nil
 }

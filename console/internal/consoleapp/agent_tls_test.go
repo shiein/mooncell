@@ -1,10 +1,51 @@
 package consoleapp
 
-import "testing"
+import (
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestTLSAgentPolicyAppliesToExistingRegistration(t *testing.T) {
+	s := testStore(t)
+	defer s.Close()
+	if err := s.addAgent("fixture", "fixture", "http://192.0.2.1:9100", "fixture-token"); err != nil {
+		t.Fatal(err)
+	}
+	a := &api{store: s, requireTLSAgents: true}
+	if _, _, err := a.resolveAgentByID("fixture").get("/api/ping"); !errors.Is(err, errAgentTLSRequired) {
+		t.Fatalf("unexpected error for stored plaintext Agent: %v", err)
+	}
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"name":"fixture","addr":"https://192.0.2.1:9100"}`))
+	req.SetPathValue("id", "fixture")
+	a.editAgent(res, req)
+	row, ok := s.getAgent("fixture")
+	if res.Code != http.StatusOK || !ok || row.Addr != "https://192.0.2.1:9100" || row.Token != "fixture-token" ||
+		!strings.HasPrefix(a.resolveAgentByID("fixture").base, "https://") {
+		t.Fatalf("HTTPS migration or cache invalidation failed: %d", res.Code)
+	}
+}
+
+func TestTLSAgentUsesConfiguredRoots(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(target.Certificate())
+	cl := newAgentClient(AgentConfig{Addr: target.URL, roots: roots, requireTLS: true})
+	if status, _, err := cl.get("/api/ping"); err != nil || status != http.StatusOK {
+		t.Fatalf("custom Agent CA failed: %d, %v", status, err)
+	}
+}
 
 func TestAgentBaseScheme(t *testing.T) {
 	cases := []struct{ addr, want string }{
-		{"10.0.0.5:9100", "http://10.0.0.5:9100"},    // 裸 host:port 默认 http(向后兼容)
+		{"10.0.0.5:9100", "http://10.0.0.5:9100"}, // 裸 host:port 默认 http(向后兼容)
 		{"http://10.0.0.5:9100", "http://10.0.0.5:9100"},
 		{"https://10.0.0.5:9100", "https://10.0.0.5:9100"}, // 显式 https 原样
 	}

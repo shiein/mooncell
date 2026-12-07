@@ -1,10 +1,13 @@
 package consoleapp
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io/fs"
 	"log"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -77,7 +80,9 @@ type LegacyArtifactConfig struct {
 // 共享 token 明文过网即近 root 暴露。默认 false(不破坏现有 http 远端 Agent);置 true 需先把远端 Agent
 // 切到 https(见 agent 侧 security.tls_cert/tls_key)或反代 TLS 终端。
 type SecurityConfig struct {
-	RequireTLSAgents bool `toml:"require_tls_agents"`
+	RequireTLSAgents bool   `toml:"require_tls_agents"`
+	AgentCAFile      string `toml:"agent_ca_file"`
+	agentRoots       *x509.CertPool
 }
 
 // DataResourceConfig:数据资源模块配置。ImportMaxMB 是 CSV/XLSX 导入上限。
@@ -123,13 +128,17 @@ type CabinetConfig struct {
 
 // AgentConfig 是 Console 连接 Agent 的地址与共享 token(单机版默认指向本机 Agent)。
 type AgentConfig struct {
-	Addr  string `toml:"addr"`
-	Token string `toml:"token"`
+	Addr       string `toml:"addr"`
+	Token      string `toml:"token"`
+	requireTLS bool
+	roots      *x509.CertPool
 }
 
 type ServerConfig struct {
-	Addr string `toml:"addr"`
-	Port int    `toml:"port"`
+	Addr    string `toml:"addr"`
+	Port    int    `toml:"port"`
+	TLSCert string `toml:"tls_cert"`
+	TLSKey  string `toml:"tls_key"`
 }
 
 type DatabaseConfig struct {
@@ -194,6 +203,25 @@ func loadConfig(path string) *Config {
 	if reason := unsafeConsoleConfigReason(cfg); reason != "" {
 		log.Fatalf("[config] 拒绝以不安全配置对外启动: %s", reason)
 	}
+	if cfg.Server.TLSCert != "" {
+		if _, err := tls.LoadX509KeyPair(cfg.Server.TLSCert, cfg.Server.TLSKey); err != nil {
+			log.Fatalf("[config] 加载 Console TLS 证书失败: %v", err)
+		}
+	}
+	if cfg.Security.AgentCAFile != "" {
+		pem, err := os.ReadFile(cfg.Security.AgentCAFile)
+		if err != nil {
+			log.Fatalf("[config] 读取 Agent CA 失败: %v", err)
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			log.Fatalf("[config] 读取系统 CA 失败: %v", err)
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			log.Fatal("[config] security.agent_ca_file 没有可用的 PEM 证书")
+		}
+		cfg.Security.agentRoots = roots
+	}
 	return cfg
 }
 
@@ -213,6 +241,9 @@ func externalBind(addr string) bool {
 }
 
 func unsafeConsoleConfigReason(cfg *Config) string {
+	if (cfg.Server.TLSCert == "") != (cfg.Server.TLSKey == "") {
+		return "server.tls_cert 与 tls_key 必须同时配置"
+	}
 	if cfg.Security.RequireTLSAgents && isPlaintextNonLoopback(cfg.Agent.Addr) {
 		return "security.require_tls_agents 开启时默认 Agent 地址不能是非 loopback 明文 http"
 	}

@@ -423,6 +423,35 @@ input[type="file"].input::file-selector-button:hover { background: var(--primary
 .table tbody tr { transition: background .1s; }
 .table tbody tr:hover { background: var(--muted); }
 .table .mono { font-size: 12px; }
+.table-page { display: flex; flex-direction: column; height: 100%; }
+.table-page > * { flex: none; }
+.table-page > .page-head { flex-wrap: wrap; }
+.table-page > .table-scroll {
+  flex: 0 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+}
+.table-scroll:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.table-scroll .table { border-collapse: separate; border-spacing: 0; }
+.table-scroll .table th { position: sticky; top: 0; z-index: 1; background: var(--card); }
+
+@media (max-height: 440px) {
+  .table-page > .table-scroll { min-height: 100px; }
+}
+
+.app-list-table { min-width: 980px; }
+.app-agent-name {
+  display: block; max-width: 15rem; color: var(--fg-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.app-name-cell { display: flex; align-items: center; gap: 12px; min-width: 240px; }
+.app-name-info { flex: 1; min-width: 6rem; overflow-wrap: anywhere; }
+.app-row-tags { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
+.app-tag-text { display: block; max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-row-tags .app-tag-text { max-width: 6rem; }
+.app-tag-filters { display: flex; flex: 1 1 190px; min-width: 0; align-items: center; gap: 6px; padding: 2px; overflow-x: auto; }
+.app-tag-filters .btn { flex: none; }
+.app-tag-editor { display: grid; gap: 10px; justify-items: start; }
+.app-tag-editor-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.app-tag-editor-row .btn { flex: none; }
 
 /* ---------- dialog ----------
    portal 到 body 后仍用 fixed 盖满视口；遮罩用主题感知半透明，避免背后整页被压成脏灰。
@@ -467,7 +496,7 @@ input[type="file"].input::file-selector-button:hover { background: var(--primary
 .toast {
   background: var(--card); border: 1px solid var(--border); border-radius: 10px;
   box-shadow: var(--shadow-lg); padding: 11px 16px; font-size: 13px; min-width: 240px; max-width: 360px;
-  display: flex; align-items: center; gap: 9px; animation: mc-slide-in .25s cubic-bezier(.2,.9,.3,1.1);
+  display: flex; align-items: center; gap: 9px; overflow-wrap: anywhere; animation: mc-slide-in .25s cubic-bezier(.2,.9,.3,1.1);
 }
 @keyframes mc-slide-in { from { opacity: 0; transform: translateX(30px); } }
 
@@ -492,7 +521,9 @@ input[type="file"].input::file-selector-button:hover { background: var(--primary
   display: flex; align-items: center; gap: 14px; padding: 0 24px;
 }
 .content { flex: 1; overflow-y: auto; padding: 24px 28px 48px; }
-.content-inner { max-width: 1200px; margin: 0 auto; }
+.content-inner { max-width: 1680px; margin: 0 auto; }
+.content-table-page { padding-bottom: 24px; }
+.content-table-page > .content-inner { height: 100%; }
 
 /* ---------- pipeline ---------- */
 .step-row { display: flex; gap: 14px; position: relative; }
@@ -756,6 +787,7 @@ html[data-dr-fullscreen="1"] .shell {
 @media (prefers-reduced-motion: no-preference) {
   /* 页面切换:内容区按 page key 重挂载时轻微上浮淡入 */
   .content-inner { animation: mc-page-in .28s cubic-bezier(.2,.7,.3,1) both; }
+  .content-table-page > .content-inner { animation: none; }
   /* 通用入场:登录卡、预检结论等带 .fade-up 的元素 */
   .fade-up { animation: mc-fade-up .32s cubic-bezier(.2,.7,.3,1) both; }
   /* 弹窗:遮罩淡入 + 对话框上浮微缩放 */
@@ -766,10 +798,147 @@ html[data-dr-fullscreen="1"] .shell {
   button.card:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
 }
 
+/* Application logs */
+.app-log-toolbar, .app-log-mode, .app-log-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.app-log-toolbar { flex-wrap: wrap; margin-bottom: 8px; }
+.app-live-log-source { flex: 0 1 210px; max-width: 100%; min-width: 0; }
+.app-live-log-source .select-wrap, .app-live-log-source select { min-width: 0; width: 100%; }
+.app-live-log-filter { flex: 1 1 145px; max-width: 245px; position: relative; }
+.app-live-log-output { height: clamp(275px, calc(100vh - 258px), 1080px); }
+.app-log-status {
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--muted-fg);
+  font-size: 11.5px;
+}
+body.app-logs-expanded .content-inner { animation: none; }
+.app-log-view[data-expanded="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.app-log-view[data-expanded="true"] .app-live-log,
+.app-log-view[data-expanded="true"] .history-log-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.app-log-view[data-expanded="true"] .app-live-log-output {
+  flex: 1;
+  min-height: 145px;
+  height: auto;
+}
+.app-log-view[data-expanded="true"] .history-log-rows {
+  max-height: none;
+  min-height: 100px;
+}
+.history-log-controls {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.history-log-controls > label {
+  display: grid;
+  gap: 4px;
+  min-width: 110px;
+  max-width: min(100%, 280px);
+  color: var(--fg-secondary);
+  font-size: 12px;
+}
+.history-log-controls > .history-log-keyword { flex: 1 1 190px; }
+.history-log-controls .select-wrap,
+.history-log-controls .select-el { min-width: 0; width: 100%; }
+.history-log-meta, .history-log-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  margin: 12px 0;
+  font-size: 12px;
+  color: var(--muted-fg);
+}
+.history-log-pages { justify-content: flex-end; }
+.history-log-feedback {
+  padding: 9px 12px;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.history-log-feedback[role="alert"] { color: var(--error); background: var(--error-soft); }
+.history-log-rows {
+  overflow: auto;
+  max-height: 60vh;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.history-log-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 175px) 48px minmax(140px, 1fr) auto;
+  gap: 8px;
+  align-items: start;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font: 12px/1.5 var(--font-mono);
+}
+.history-log-row:last-child { border-bottom: 0; }
+.history-log-row[data-target="true"] { background: var(--info-soft); box-shadow: inset 3px 0 var(--info); }
+.history-log-location {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  color: var(--muted-fg);
+  overflow-wrap: anywhere;
+}
+.history-log-location strong { color: var(--fg-secondary); }
+.history-log-level { color: var(--muted-fg); }
+.history-log-level.lv-warn { color: var(--warn); }
+.history-log-level.lv-error { color: var(--error); }
+.history-log-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-log-text mark { background: var(--warn-soft); color: var(--fg); }
+.history-log-note { color: var(--muted-fg); }
+.history-context-btn { font-family: var(--font-sans); }
+
 .serverops-connect-fields { display: grid; gap: 12px; }
 .serverops-credential-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-
+.serverops-command-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.serverops-command-preview { resize: vertical; min-height: 76px; font-size: 12px; }
+.serverops-terminal-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  flex: none;
+}
 .serverops-connect-option { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
 .serverops-connect-option input { flex: none; margin-top: 3px; }
 .serverops-connect-option small { display: block; margin-top: 3px; color: var(--muted-fg); }
 .serverops-field-error { color: var(--error); font-size: 12.5px; }
+.serverops-file-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+@media (max-width: 700px) {
+  .history-log-controls > label { flex: 1 1 145px; max-width: 100%; }
+  .history-log-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 8px; }
+  .history-log-text { grid-column: 1 / -1; grid-row: 2; }
+}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -85,7 +84,7 @@ func init() {
 			paths := make([][]string, len(c.Fields))
 			for i, f := range c.Fields {
 				opts[i] = core.ConvertOptions{Layout: goLayout(f.Format)}
-				paths[i] = splitPath(f.Path)
+				paths[i] = core.SplitJSONPath(f.Path)
 			}
 			method := strings.ToUpper(strings.TrimSpace(c.Method))
 			if method == "" {
@@ -173,39 +172,6 @@ func httpSchema(fields []HTTPField) (*core.Schema, error) {
 	return core.NewSchema(fs...)
 }
 
-// splitPath 把 "a.b[0].c" 形式的点路径切成段（数字段 = 数组下标）。
-func splitPath(p string) []string {
-	if p == "" || p == "$" {
-		return nil
-	}
-	p = strings.TrimPrefix(p, "$.")
-	p = strings.TrimPrefix(p, "$")
-	var segs []string
-	for _, part := range strings.Split(p, ".") {
-		if part == "" {
-			continue
-		}
-		for len(part) > 0 {
-			i := strings.IndexByte(part, '[')
-			if i < 0 {
-				segs = append(segs, part)
-				break
-			}
-			if i > 0 {
-				segs = append(segs, part[:i])
-			}
-			j := strings.IndexByte(part[i:], ']')
-			if j < 0 {
-				segs = append(segs, part[i:])
-				break
-			}
-			segs = append(segs, part[i+1:i+j])
-			part = part[i+j+1:]
-		}
-	}
-	return segs
-}
-
 func redactHTTPURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -220,28 +186,6 @@ func redactHTTPURL(raw string) string {
 		u.RawQuery = q.Encode()
 	}
 	return u.String()
-}
-
-// jsonPath 按点路径取值：map 段取键、数组段取数字下标；取不到返回 (nil,false)。
-func jsonPath(v any, segs []string) (any, bool) {
-	for _, s := range segs {
-		switch cur := v.(type) {
-		case map[string]any:
-			var ok bool
-			if v, ok = cur[s]; !ok {
-				return nil, false
-			}
-		case []any:
-			i, err := strconv.Atoi(s)
-			if err != nil || i < 0 || i >= len(cur) {
-				return nil, false
-			}
-			v = cur[i]
-		default:
-			return nil, false
-		}
-	}
-	return v, true
 }
 
 // fetch 发一页请求并按 dataPath 展开为元素列表。
@@ -310,7 +254,7 @@ func fetch(ctx context.Context, rc *core.RunContext, cli *http.Client, c *HTTPIn
 	if err := dec.Decode(&root); err != nil {
 		return nil, fmt.Errorf("响应不是 JSON：%w", err)
 	}
-	target, ok := jsonPath(root, splitPath(c.DataPath))
+	target, ok := core.LookupJSONPath(root, core.SplitJSONPath(c.DataPath))
 	if c.DataPath != "" && !ok {
 		return nil, fmt.Errorf("响应中不存在数据路径 %q", c.DataPath)
 	}
@@ -328,7 +272,7 @@ func fetch(ctx context.Context, rc *core.RunContext, cli *http.Client, c *HTTPIn
 func httpRow(elem any, s *core.Schema, paths [][]string, opts []core.ConvertOptions) (core.Row, error) {
 	row := make(core.Row, s.Len())
 	for i := 0; i < s.Len(); i++ {
-		v, ok := jsonPath(elem, paths[i])
+		v, ok := core.LookupJSONPath(elem, paths[i])
 		if !ok || v == nil {
 			continue
 		}

@@ -31,7 +31,7 @@ async function buildPrefixProof(file, endOffset, chunkSize) {
   return out;
 }
 
-export function FileTree({ resourceId, sessionId, onTransfer }) {
+export function FileTree({ resourceId, sessionId, connectedHost, onTransfer }) {
   const [cwd, setCwd] = React.useState('');
   const [entries, setEntries] = React.useState([]);
   const [loading, setLoading] = React.useState(false);
@@ -51,7 +51,9 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
       setCwd(d.path || p);
       setEntries(d.entries || []);
     } catch (e) {
-      setError(e.message || '读取目录失败');
+      setError(e.code === 'SFTP_UNAVAILABLE'
+        ? '当前连接无法打开 SFTP。若通过堡垒机进入目标主机，请使用管理员提供的目标机 SFTP 地址或代理入口。'
+        : e.message || '读取目录失败');
       setEntries([]);
     } finally {
       setLoading(false);
@@ -298,7 +300,9 @@ export function FileTree({ resourceId, sessionId, onTransfer }) {
         display: 'flex', alignItems: 'center', gap: 6, padding: '8px 10px',
         borderBottom: '1px solid var(--border)', flex: 'none', flexWrap: 'wrap',
       }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600 }}>文件</span>
+        <span className="serverops-file-label" title={connectedHost ? `SFTP 对应此 SSH 连接的资源地址 ${connectedHost}` : undefined}>
+          文件{connectedHost ? ` · ${connectedHost}` : ''}
+        </span>
         <div style={{ flex: 1 }} />
         <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--muted-fg)', cursor: 'pointer' }}
           title="开启后上传完成时用原子 rename 覆盖同名文件">

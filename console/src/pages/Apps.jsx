@@ -1,17 +1,21 @@
 // Mooncell — 应用列表 + 新建应用向导(JSON Schema 动态表单 + 预检)
 import React from 'react';
-import { useMC, DEPLOY_TYPES, isProcessType, timeAgo, STAGES, stageOf } from '../lib/data.js';
-import { Dialog, Btn, Field, Select, Switch, Checkbox, Icon, Spinner, TypeBadge, StatusBadge, Badge, EmptyState, confirmDialog } from '../components/primitives.jsx';
+import { useMC, DEPLOY_TYPES, isProcessType, timeAgo, fmtTime, STAGES, stageOf } from '../lib/data.js';
+import { Dialog, Btn, Field, Select, Switch, Checkbox, Icon, Spinner, TypeBadge, StatusBadge, Badge, EmptyState, confirmDialog, toast } from '../components/primitives.jsx';
 import { DeployDialog } from '../components/pipeline.jsx';
 import { PageHead } from '../components/Shell.jsx';
-import { listAgentNodes, precheckApp, getAgentCapabilities } from '../lib/api.js';
+import { JavaLaunchPreview } from '../components/JavaLaunchPreview.jsx';
+import { AppAgentRecoveryDialog, AppUnlockDialog } from '../components/AppUnlockDialog.jsx';
+import { AppTagsDialog } from '../components/AppTagsDialog.jsx';
+import { listAgentNodes, precheckApp, getAgentCapabilities, appTrashPage } from '../lib/api.js';
 
 // APP_SCHEMAS 只描述各 type 的「特有字段」;工作目录 / 健康检查这类进程类通用字段由下方
 // 统一渲染(与编辑表单 ConfigTab 字段对齐,杜绝新建/编辑漂移)。
 const APP_SCHEMAS = {
   "java-jar": [
     { key: "path", label: "JAR 目标路径(完整文件路径,含文件名)", ph: "/srv/apps/my-app/app.jar", mono: true, required: true },
-    { key: "jvm", label: "JVM 参数", ph: "-Xms512m -Xmx2g", mono: true },
+    { key: "jvm", label: "JVM 参数", ph: "-Xms512m -Xmx2g", hint: "传给 Java，位于 -jar 之前。", mono: true },
+    { key: "appArgs", label: "应用参数", ph: "--spring.config.location=file:/srv/apps/my-app/application.yml", hint: "传给应用，位于 JAR 路径之后。", mono: true },
     { key: "user", label: "启动用户", ph: "appuser" },
     { key: "logs", label: "日志文件路径(用于在线 tail,需具体文件、不支持通配/~)", ph: "/srv/apps/my-app/logs/app.log", mono: true },
   ],
@@ -133,16 +137,18 @@ function CreateAppDialog({ open, onClose }) {
     // path 即落盘路径,与预检完全一致(binPathOf);interp 是运行时(python 支持 venv、node 自定义路径)。
     const path = binPathOf(id);
     const interp = type === "python" ? (form.interp || "") : type === "node" ? (form.nodePath || "") : "";
+    const workdir = type === "java-jar" ? (form.workdir || "").trim() : (form.workdir || `/srv/apps/${id}`);
     const res = await store.addApp({
       id: id + "-" + Math.random().toString(36).slice(2, 5),
       name: form.name || "未命名应用", type, runner: selectedRunner(),
       status: "stopped", version: "—", pid: null, port: +(form.port || (type === "tongweb-war" ? 0 : 8080)),
-      path, interp, workdir: type === "tongweb-war" ? "" : (form.workdir || `/srv/apps/${id}`),
+      path, interp, workdir: type === "tongweb-war" ? "" : workdir,
       // 健康检查默认按类型收敛:进程类/tomcat 无目标时默认「端口探活」;static-nginx 无独立进程,
       // 端口是 nginx 对外服务口——默认「无」(不探活),否则后端 validateAppConfig 会以「端口探活须填有效端口」拒绝落库。
       health: form.health || "", healthType: type === "tongweb-war" ? "HTTP 200" : (form.healthType || (form.health ? "HTTP 200" : (isProcessType(type) || type === "tomcat-war") ? "端口探活" : "无")),
       logPaths: type === "tongweb-war" ? [] : [form.logs || `/srv/apps/${id}/logs/app.log`],
       jvm: type === "tongweb-war" ? "" : (form.jvm || form.args || ""), user: type === "tongweb-war" || selectedRunner() === "nohup" ? "" : (form.user || "appuser"),
+      ...(type === "java-jar" ? { appArgs: form.appArgs || "" } : {}),
       agentId: form.agentId || "default",
       stage: form.stage || "prod",
       reload: !!form.reload,
@@ -249,10 +255,14 @@ function CreateAppDialog({ open, onClose }) {
                 onChange={(e) => setForm({ ...form, [f.key]: e.target.value })} />
             </Field>
           ))}
+          {type === "java-jar" ? (
+            <JavaLaunchPreview path={form.path} runner={selectedRunner()} pm2Name={form.pm2Name}
+              jvm={form.jvm} appArgs={form.appArgs} status="首次部署时生效。" />
+          ) : null}
           {/* 进程类通用字段:工作目录 + 健康检查(与编辑表单 ConfigTab 对齐)。 */}
           {isProcessType(type) ? (
-            <Field label="工作目录" hint="进程启动时的 cwd;留空默认 /srv/apps/<应用id>">
-              <input className="input mono" style={{ fontSize: 12.5 }} placeholder={`/srv/apps/${appId()}`}
+            <Field label="工作目录" hint={type === "java-jar" ? "留空使用 JAR 所在目录。" : "留空使用 /srv/apps/<应用id>。"}>
+              <input className="input mono" style={{ fontSize: 12.5 }} placeholder={type === "java-jar" ? "JAR 所在目录" : `/srv/apps/${appId()}`}
                 value={form.workdir || ""} onChange={(e) => setForm({ ...form, workdir: e.target.value })} />
             </Field>
           ) : null}
@@ -350,21 +360,141 @@ function CreateAppDialog({ open, onClose }) {
   );
 }
 
+function AppTrash({ onBack }) {
+  const store = useMC();
+  const [offset, setOffset] = React.useState(0);
+  const [page, setPage] = React.useState(null);
+  const [revision, setRevision] = React.useState(0);
+  const [error, setError] = React.useState("");
+  const [restoring, setRestoring] = React.useState("");
+  const [restoreTarget, setRestoreTarget] = React.useState(null);
+  React.useEffect(() => {
+    const request = new AbortController();
+    setError("");
+    setPage(null);
+    appTrashPage(offset, request.signal).then((result) => {
+      if (request.signal.aborted) return;
+      if (offset && !result.items.length) setOffset(Math.max(0, offset - 50));
+      else setPage(result);
+    }).catch((err) => { if (!request.signal.aborted) setError(err.message); });
+    return () => request.abort();
+  }, [offset, revision]);
+
+  const restore = async (item) => {
+    const agreed = await confirmDialog({
+      title: "还原应用",
+      message: `将「${item.name}」的配置和部署记录恢复到应用列表。需要上线时，请重新部署或选择 Agent 上的备份。`,
+      confirmText: "还原",
+    });
+    if (!agreed) return;
+    setRestoring(item.id);
+    setError("");
+    try {
+      await store.restoreDeletedApp(item.id);
+      setRevision((v) => v + 1);
+    } catch (err) {
+      if (err.code === "APP_TRASH_AGENT_REQUIRED") setRestoreTarget(item);
+      else setError(err.message);
+    } finally {
+      setRestoring("");
+    }
+  };
+
+  return (
+    <div className="table-page">
+      <PageHead title="应用回收站" desc="查看已删除的应用配置和历史版本，按需还原到应用列表。"
+        actions={<Btn onClick={onBack}>返回应用列表</Btn>} />
+      {error ? <div className="card card-pad" role="alert">{error} <Btn size="sm" onClick={() => setRevision((v) => v + 1)}>刷新</Btn></div> : null}
+      {page ? <>
+        <div className="card table-scroll" tabIndex={0} role="region" aria-label="回收站应用表格">
+          {page.items.length ? (
+            <table className="table">
+              <thead><tr><th>应用</th><th>类型</th><th>Runner</th><th>版本</th><th>删除时间</th><th>删除人</th><th>操作</th></tr></thead>
+              <tbody>{page.items.map((item) => (
+                <tr key={item.id}>
+                  <td><div style={{ fontWeight: 600 }}>{item.name || item.id}</div><small className="mono">{item.id}</small></td>
+                  <td><TypeBadge type={item.type} /></td>
+                  <td>{item.runner || "—"}</td><td className="mono">{item.version || "—"}</td>
+                  <td>{fmtTime(item.deletedAt)}</td><td>{item.deletedBy || "—"}</td>
+                  <td><Btn size="sm" disabled={!!restoring} onClick={() => restore(item)}>
+                    {restoring === item.id ? "正在还原…" : "还原"}
+                  </Btn></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          ) : <EmptyState icon="trash" title="回收站为空" />}
+        </div>
+        {offset || page.hasMore ? (
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+            <Btn size="sm" disabled={!offset || !!restoring} onClick={() => setOffset(Math.max(0, offset - 50))}>上一页</Btn>
+            <Btn size="sm" disabled={!page.hasMore || !!restoring} onClick={() => setOffset(offset + 50)}>下一页</Btn>
+          </div>
+        ) : null}
+      </> : !error ? <Spinner /> : null}
+      {restoreTarget ? <AppAgentRecoveryDialog name={restoreTarget.name}
+        onClose={() => setRestoreTarget(null)}
+        onSubmit={async (agentId) => {
+          await store.restoreDeletedApp(restoreTarget.id, agentId);
+          setRestoreTarget(null);
+          setRevision((v) => v + 1);
+        }} /> : null}
+    </div>
+  );
+}
+
+function AppAgentCell({ app }) {
+  const id = app.agentId || "default";
+  const name = app.agentName || (id === "default" ? "本机 Agent" : id);
+  return <td><span className="app-agent-name" title={name === id ? id : `${name} · ${id}`}>{name}</span></td>;
+}
+
+const tagsOf = (app) => Array.isArray(app.tags) ? app.tags : [];
+
+function AppRowTags({ app, onEdit }) {
+  const tags = tagsOf(app);
+  if (!tags.length && !onEdit) return null;
+  return (
+    <div className="app-row-tags">
+      {tags.slice(0, 2).map((tag) => (
+        <Badge key={tag}><span className="app-tag-text" title={tag}>{tag}</span></Badge>
+      ))}
+      {tags.length > 2 ? <span className="badge" title={tags.slice(2).join("、")}>+{tags.length - 2}</span> : null}
+      {onEdit ? (
+        <Btn size="sm" variant="ghost" icon="tag" title="管理标签" aria-label={`管理 ${app.name} 的标签`}
+          onClick={(event) => { event.stopPropagation(); onEdit(app); }} />
+      ) : null}
+    </div>
+  );
+}
+
 function AppsPage() {
   const store = useMC();
   const { apps } = store;
   const [q, setQ] = React.useState("");
   const [typeF, setTypeF] = React.useState("all");
   const [stageF, setStageF] = React.useState("all");
+  const [tagF, setTagF] = React.useState(null);
+  const [tagApp, setTagApp] = React.useState(null);
   const [sel, setSel] = React.useState(() => new Set());
   const [busy, setBusy] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [deployApp, setDeployApp] = React.useState(null);
+  const [viewTrash, setViewTrash] = React.useState(false);
+  const [lockOptions, setLockOptions] = React.useState(null);
   const canWrite = store.can("write");
+  const canManage = store.can("manage");
+  const tableRef = React.useRef(null);
+  const tags = React.useMemo(() => [...new Set(apps.flatMap(tagsOf))]
+    .sort((a, b) => a.localeCompare(b, "zh-CN")), [apps]);
+  const activeTag = tags.includes(tagF) ? tagF : null;
+  React.useEffect(() => {
+    if (tagF && !activeTag) setTagF(null);
+  }, [tagF, activeTag]);
 
   const list = apps.filter((a) =>
     (typeF === "all" || a.type === typeF) &&
     (stageF === "all" || stageOf(a) === stageF) &&
+    (!activeTag || tagsOf(a).includes(activeTag)) &&
     (!q.trim() || a.name.includes(q) || a.id.includes(q.toLowerCase()))
   );
   // 批量启停仅对进程类应用(systemd/pm2/nohup 有真机 lifecycle);static/tomcat/tongweb 不可批量启停。
@@ -379,18 +509,30 @@ function AppsPage() {
     return n;
   });
   const clearSel = () => setSel(new Set());
+  const toggleTagFilter = (tag) => {
+    setTagF(activeTag === tag ? null : tag);
+    clearSel();
+    if (tableRef.current) tableRef.current.scrollTop = 0;
+  };
+  const editTags = async (app) => {
+    if (await store.ensureAppUnlocked(app, "编辑标签")) setTagApp(app);
+  };
 
-  const onDelete = async (a) => {
-    const containerManaged = a.type === "tomcat-war" || a.type === "tongweb-war";
-    const ok = await confirmDialog({
-      title: "删除应用",
-      message: containerManaged
-        ? `确认删除应用「${a.name}」?\n\n这只会删除 Mooncell 中的应用记录；共享容器和目标 WAR 会保留，不会停止或下线业务。\n应用记录删除后不可恢复。`
-        : `确认删除应用「${a.name}」?\n\n这会停止并移除目标机上的服务(Runner: ${a.runner}),并删除该应用记录。\n此操作不可恢复。`,
-      confirmText: "删除", tone: "danger",
-    });
-    if (!ok) return;
-    await store.deleteApp(a);
+  const [deleteTarget, setDeleteTarget] = React.useState(null);
+
+  const onLock = async (a) => {
+    if (a.operationLocked) {
+      if (await store.ensureAppUnlocked(a)) {
+        if (a.operationUnlocked) setLockOptions(a);
+        else toast(`「${a.name}」本次登录已解锁`, { icon: "lockOpen" });
+      }
+      return;
+    }
+    if (await confirmDialog({
+      title: "锁定应用",
+      message: `是否使用 Agent 连接密钥锁定「${a.name}」？部署、还原、启停、暂停日志跟随和修改配置前需要解锁。解锁在本次登录期间有效。删除时单独验证密钥。`,
+      confirmText: "确认锁定", icon: "lock",
+    })) await store.lockApp(a);
   };
 
   const bulkLifecycle = async (on) => {
@@ -414,13 +556,18 @@ function AppsPage() {
     stopped: apps.filter((a) => a.status === "stopped").length,
   };
 
-  return (
-    <div>
-      <PageHead title="应用 Applications" desc={`${apps.length} 个应用 · ${counts.running} 运行 / ${counts.failed} 异常 / ${counts.stopped} 停止`}
-        actions={store.can("manage") ? <Btn variant="primary" icon="plus" onClick={() => setCreating(true)}>新建应用</Btn> : null} />
+  if (viewTrash && store.can("manage")) return <AppTrash onBack={() => setViewTrash(false)} />;
 
-      <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
-        <div style={{ position: "relative", width: 280 }}>
+  return (
+    <div className="table-page">
+      <PageHead title="应用 Applications" desc={`${apps.length} 个应用 · ${counts.running} 运行 / ${counts.failed} 异常 / ${counts.stopped} 停止`}
+        actions={store.can("manage") ? <>
+          <Btn icon="trash" onClick={() => { clearSel(); setViewTrash(true); }}>回收站</Btn>
+          <Btn variant="primary" icon="plus" onClick={() => setCreating(true)}>新建应用</Btn>
+        </> : null} />
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 14 }}>
+        <div style={{ position: "relative", width: 280, maxWidth: "100%" }}>
           <Icon name="search" size={14} style={{ position: "absolute", left: 10, top: 10, color: "var(--muted-fg)" }} />
           <input className="input" style={{ paddingLeft: 32 }} placeholder="搜索应用名 / ID …" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
@@ -432,10 +579,20 @@ function AppsPage() {
           <Select value={stageF} onChange={setStageF}
             options={[{ value: "all", label: "全部环境" }, ...Object.entries(STAGES).map(([k, s]) => ({ value: k, label: s.label }))]} />
         </div>
+        {tags.length > 0 ? (
+          <div className="app-tag-filters" role="group" aria-label="按标签筛选">
+            {tags.map((tag) => (
+              <Btn key={tag} size="sm" variant={activeTag === tag ? "primary" : "outline"}
+                aria-pressed={activeTag === tag} title={tag} onClick={() => toggleTagFilter(tag)}>
+                <span className="app-tag-text">{tag}</span>
+              </Btn>
+            ))}
+          </div>
+        ) : null}
       </div>
 
       {canWrite && selApps.length > 0 ? (
-        <div className="card" style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", marginBottom: 14 }}>
+        <div className="card" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, padding: "10px 14px", marginBottom: 14 }}>
           <span style={{ fontSize: 13, fontWeight: 600 }}>已选 {selApps.length} 个</span>
           <Btn size="sm" icon="play" disabled={busy} onClick={() => bulkLifecycle(true)}>批量启动</Btn>
           <Btn size="sm" icon="stop" disabled={busy} onClick={() => bulkLifecycle(false)}>批量停止</Btn>
@@ -444,12 +601,12 @@ function AppsPage() {
         </div>
       ) : null}
 
-      <div className="card" style={{ overflow: "hidden" }}>
-        <table className="table">
+      <div ref={tableRef} className="card table-scroll" tabIndex={0} role="region" aria-label="应用表格">
+        <table className="table app-list-table">
           <thead><tr>
             {canWrite ? <th style={{ width: 34 }}><Checkbox checked={allSelected} onChange={toggleAll}
               disabled={selectable.length === 0} ariaLabel="全选可启停应用" /></th> : null}
-            <th>应用</th><th>类型</th><th>Runner</th><th>状态</th><th>版本</th><th>端口</th><th>最近部署</th><th style={{ width: 170 }}></th>
+            <th>应用</th><th>部署 Agent</th><th>类型</th><th>Runner</th><th>状态</th><th>版本</th><th>端口</th><th>最近部署</th><th style={{ width: 188 }}></th>
           </tr></thead>
           <tbody>
             {list.map((a) => (
@@ -459,12 +616,26 @@ function AppsPage() {
                     ariaLabel={`选择 ${a.name}`} /> : null}
                 </td> : null}
                 <td>
-                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                    <span style={{ fontWeight: 600 }}>{a.name}</span>
-                    <Badge tone={STAGES[stageOf(a)].tone}>{STAGES[stageOf(a)].label}</Badge>
+                  <div className="app-name-cell">
+                    <div className="app-name-info">
+                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7 }}>
+                        <span style={{ fontWeight: 600 }}>{a.name}</span>
+                        <Badge tone={STAGES[stageOf(a)].tone}>{STAGES[stageOf(a)].label}</Badge>
+                        {isProcessType(a.type) && a.status === "running" && a.lastCheckActive && a.lastCheck ? <>
+                          {a.mem && a.mem !== "—" ? <span title={`常驻内存 RSS · 采样于 ${fmtTime(a.lastCheck)}`}>
+                            <Badge>内存 <span className="mono">{a.mem}</span></Badge>
+                          </span> : null}
+                          {a.cpuHost && a.cpuHost !== "—" ? <span title={`进程平均占整机 CPU · 采样于 ${fmtTime(a.lastCheck)}`}>
+                            <Badge>CPU <span className="mono">{a.cpuHost}</span></Badge>
+                          </span> : null}
+                        </> : null}
+                      </div>
+                      <div className="mono" style={{ fontSize: 11, color: "var(--muted-fg)", marginTop: 1 }}>{a.path?.split(" ")[0]}</div>
+                    </div>
+                    <AppRowTags app={a} onEdit={canManage ? editTags : null} />
                   </div>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--muted-fg)", marginTop: 1 }}>{a.path.split(" ")[0]}</div>
                 </td>
+                <AppAgentCell app={a} />
                 <td><TypeBadge type={a.type} /></td>
                 <td><span className="code-chip">{a.runner}</span></td>
                 <td><StatusBadge status={a.status} /></td>
@@ -473,8 +644,15 @@ function AppsPage() {
                 <td><span style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>{a.lastDeploy ? timeAgo(a.lastDeploy) : "从未部署"}</span></td>
                 <td onClick={(e) => e.stopPropagation()}>
                   <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                    {store.can("write") ? <Btn size="sm" icon="upload" onClick={() => setDeployApp(a)}>部署</Btn> : null}
-                    {store.can("manage") ? <Btn variant="ghost" size="sm" icon="trash" title="删除应用" onClick={() => onDelete(a)}></Btn> : null}
+                    {store.can("write") ? <Btn size="sm" icon="upload" onClick={async () => { if (await store.ensureAppUnlocked(a, "部署")) setDeployApp(a); }}>部署</Btn> : null}
+                    {store.can("manage") ? <Btn variant="ghost" size="sm" icon="trash" title="删除应用" onClick={() => setDeleteTarget(a)}></Btn> : null}
+                    {store.can("manage") || a.operationLocked ? (
+                      <Btn variant="ghost" size="sm" icon={a.operationLocked && !a.operationUnlocked ? "lock" : "lockOpen"}
+                        style={a.operationUnlocked ? { color: "var(--success)" } : a.operationLocked ? { color: "var(--warn)" } : undefined}
+                        title={a.operationUnlocked ? "管理应用锁" : a.operationLocked ? "解锁应用" : "锁定应用"}
+                        aria-label={a.operationUnlocked ? "管理应用锁" : a.operationLocked ? "解锁应用" : "锁定应用"}
+                        onClick={() => onLock(a)} />
+                    ) : null}
                     <Btn variant="ghost" size="sm" icon="chevronR" onClick={() => store.nav("app-detail", { appId: a.id })}></Btn>
                   </div>
                 </td>
@@ -487,6 +665,28 @@ function AppsPage() {
 
       <CreateAppDialog open={creating} onClose={() => setCreating(false)} />
       <DeployDialog app={deployApp} open={!!deployApp} onClose={() => setDeployApp(null)} />
+      {tagApp ? <AppTagsDialog app={tagApp} onClose={() => setTagApp(null)}
+        onSave={(labels) => store.updateAppTags(tagApp.id, labels)} /> : null}
+      {deleteTarget ? <AppUnlockDialog app={deleteTarget} onDone={() => setDeleteTarget(null)}
+        onDelete={(key) => store.deleteApp(deleteTarget, key)}
+        deleteMessage={deleteTarget.type === "tomcat-war" || deleteTarget.type === "tongweb-war"
+          ? `将「${deleteTarget.name}」移入回收站，共享容器及在役 WAR 会保留。`
+          : `将「${deleteTarget.name}」下线并移入回收站，可从回收站恢复配置和部署记录。`} /> : null}
+      {lockOptions ? <Dialog open title={`应用锁 · ${lockOptions.name}`}
+        desc="本次登录已解锁。重新锁定只影响当前会话。"
+        width={465} onClose={() => setLockOptions(null)}
+        foot={<>
+          <Btn variant="ghost" onClick={() => setLockOptions(null)}>关闭</Btn>
+          {store.can("manage") ? <Btn onClick={async () => {
+            setLockOptions(null);
+            if (await confirmDialog({ title: "取消应用锁定", message: "确认关闭此应用的密钥保护？", confirmText: "取消锁定" })) {
+              await store.changeAppLock(lockOptions, true);
+            }
+          }}>取消锁定</Btn> : null}
+          <Btn variant="primary" icon="lock" onClick={async () => {
+            if (await store.changeAppLock(lockOptions, false)) setLockOptions(null);
+          }}>重新锁定</Btn>
+        </>} /> : null}
     </div>
   );
 }

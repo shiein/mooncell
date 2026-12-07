@@ -43,9 +43,7 @@ func (c Config) normalized(dbPath string) Config {
 	if dbPath != "" {
 		dir = filepath.Dir(strings.SplitN(dbPath, "?", 2)[0])
 	}
-	if c.KeyFile == "" {
-		c.KeyFile = filepath.Join(dir, "mooncell-etl.key")
-	}
+	c.KeyFile = KeyFilePath(dbPath, c.KeyFile)
 	if c.FileRoot == "" {
 		c.FileRoot = filepath.Join(dir, "etl-files")
 	}
@@ -62,6 +60,14 @@ func (c Config) normalized(dbPath string) Config {
 		c.KeepPerDefinition = 200
 	}
 	return c
+}
+
+// KeyFilePath resolves the stable credential key path used by runs and backups.
+func KeyFilePath(dbPath, configured string) string {
+	if configured != "" {
+		return configured
+	}
+	return filepath.Join(filepath.Dir(strings.SplitN(dbPath, "?", 2)[0]), "mooncell-etl.key")
 }
 
 // AuditFunc 写入 Console 审计。

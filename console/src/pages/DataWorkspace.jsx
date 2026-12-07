@@ -5,6 +5,7 @@ import CodeMirror from '@uiw/react-codemirror';
 import { sql } from '@codemirror/lang-sql';
 import { format as formatSQL } from 'sql-formatter';
 import { useMC } from '../lib/data.js';
+import { findStatementRange } from '../lib/sql-editor.js';
 import {
   Btn, Icon, Spinner, EmptyState, Dialog, toast, Badge, Field, confirmDialog,
 } from '../components/primitives.jsx';
@@ -90,6 +91,8 @@ function friendlyWorkspaceError(e) {
       return e.message || '请先开启自动提交，或使用 SQL 完成编辑';
     case 'DATA_RESOURCE_READ_ONLY':
       return e.message || '当前为只读授权，无法执行写操作';
+    case 'SQL_MULTIPLE_STATEMENTS':
+      return '本次包含多条语句。请选择一条执行，可以保留原来的换行和缩进。';
     case 'DANGEROUS_SQL':
       return e.message || '危险操作需二次确认';
     case 'QUERY_CANCELED':
@@ -131,87 +134,6 @@ function cellDisplay(v) {
   return String(v);
 }
 
-function findStatementRange(source, cursor) {
-  const ranges = [];
-  let start = 0;
-  let state = 'normal';
-  let dollarTag = '';
-  let blockDepth = 0;
-  for (let i = 0; i < source.length; i += 1) {
-    const c = source[i];
-    const next = source[i + 1];
-    if (state === 'line') {
-      if (c === '\n') state = 'normal';
-      continue;
-    }
-    if (state === 'block') {
-      if (c === '/' && next === '*') { blockDepth += 1; i += 1; continue; }
-      if (c === '*' && next === '/') {
-        blockDepth -= 1;
-        i += 1;
-        if (blockDepth <= 0) {
-          blockDepth = 0;
-          state = 'normal';
-        }
-      }
-      continue;
-    }
-    if (state === 'single') {
-      if (c === '\\' && next !== undefined) { i += 1; continue; }
-      if (c === "'" && next === "'") { i += 1; continue; }
-      if (c === "'") state = 'normal';
-      continue;
-    }
-    if (state === 'double') {
-      if (c === '"' && next === '"') { i += 1; continue; }
-      if (c === '"') state = 'normal';
-      continue;
-    }
-    if (state === 'backtick') {
-      if (c === '`' && next === '`') { i += 1; continue; }
-      if (c === '`') state = 'normal';
-      continue;
-    }
-    if (state === 'dollar') {
-      if (source.startsWith(dollarTag, i)) {
-        i += dollarTag.length - 1;
-        state = 'normal';
-      }
-      continue;
-    }
-    if ((c === '-' && next === '-') || c === '#') {
-      state = 'line';
-      if (c === '-') i += 1;
-      continue;
-    }
-    if (c === '/' && next === '*') { state = 'block'; blockDepth = 1; i += 1; continue; }
-    if (c === "'") { state = 'single'; continue; }
-    if (c === '"') { state = 'double'; continue; }
-    if (c === '`') { state = 'backtick'; continue; }
-    if (c === '$') {
-      const match = source.slice(i).match(/^(\$\$|\$[A-Za-z_][A-Za-z0-9_]*\$)/);
-      if (match) {
-        dollarTag = match[1];
-        state = 'dollar';
-        i += dollarTag.length - 1;
-        continue;
-      }
-    }
-    if (c === ';') {
-      ranges.push({ from: start, to: i + 1 });
-      start = i + 1;
-    }
-  }
-  if (start < source.length) ranges.push({ from: start, to: source.length });
-  const selected = ranges.find((r) => cursor >= r.from && cursor <= r.to) || ranges[ranges.length - 1];
-  if (!selected) return { from: 0, to: source.length, sql: source.trim() };
-  let from = selected.from;
-  let to = selected.to;
-  while (from < to && /\s/.test(source[from])) from += 1;
-  while (to > from && /\s/.test(source[to - 1])) to -= 1;
-  return { from, to, sql: source.slice(from, to) };
-}
-
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -231,10 +153,11 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
   const [wsId] = React.useState(initialWorkspace?.workspaceId || null);
   const [autoCommit, setAutoCommit] = React.useState(initialWorkspace?.autoCommit !== false);
   const [txState, setTxState] = React.useState(initialWorkspace?.txState || 'none');
-  const [sqlText, setSqlText] = React.useState('SELECT 1');
+  const [sqlText, setSqlText] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [result, setResult] = React.useState(null);
   const [msg, setMsg] = React.useState('');
+  const [multipleStatements, setMultipleStatements] = React.useState(false);
   // 结果区就地编辑：按行进入（仅单表 + 主键 + 写权限）
   const [editingRows, setEditingRows] = React.useState(() => new Set()); // 正在编辑的行下标
   const [draftRows, setDraftRows] = React.useState([]); // 与 result.rows 对齐的可编辑副本
@@ -350,8 +273,21 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
         sql: view.state.sliceDoc(selection.from, selection.to).trim(),
       };
     }
-    return findStatementRange(view.state.doc.toString(), selection.head);
-  }, [sqlText]);
+    return findStatementRange(view.state.doc.toString(), selection.head, resource.dbType);
+  }, [sqlText, resource.dbType]);
+
+  const selectCurrentStatement = () => {
+    const view = editorRef.current;
+    if (!view) return;
+    const { from, to, sql: statement } = findStatementRange(
+      view.state.doc.toString(), view.state.selection.main.from, resource.dbType,
+    );
+    if (!statement) return;
+    view.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true });
+    view.focus();
+    setMultipleStatements(false);
+    setMsg('已选中一条语句，请检查后点击执行');
+  };
 
   const resetEditState = React.useCallback((res) => {
     setEditingRows(new Set());
@@ -374,7 +310,12 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     resetPage = false,
   } = {}) => {
     const target = fixedSQL || editorTarget().sql;
-    if (!wsId || !target) return false;
+    if (!wsId) return false;
+    setMultipleStatements(false);
+    if (!target) {
+      setMsg('请在编辑器中输入或选中一条 SQL');
+      return false;
+    }
     const controller = new AbortController();
     runControllerRef.current = controller;
     setBusy(true);
@@ -401,7 +342,9 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
       setResult(res);
       resetEditState(res);
       setTxState(res.txState || 'none');
-      if (res.statementType && res.statementType !== 'SELECT') {
+      if (res.statementType === 'DDL') {
+        setMsg(`DDL 执行成功 · ${res.durationMs}ms`);
+      } else if (res.statementType && res.statementType !== 'SELECT') {
         setMsg(`${res.statementType} · 影响 ${res.affectedRows ?? 0} 行 · ${res.durationMs}ms`);
       } else {
         let extra = '';
@@ -448,6 +391,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
       const friendly = friendlyWorkspaceError(e);
       setResult(null);
       setMsg(friendly);
+      setMultipleStatements(e.code === 'SQL_MULTIPLE_STATEMENTS');
       // 取消/超时不弹 error toast（信息已在状态栏）
       if (!silentToast && e.code !== 'QUERY_CANCELED') {
         toast(friendly, { tone: 'error' });
@@ -1101,7 +1045,9 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
                 <span className="dr-toolbar-sep" />
               </React.Fragment>
             ) : null}
-            <Btn size="sm" variant="primary" icon="play" disabled={busy || !wsId} onClick={() => runSQL(false, '', { resetPage: true })}>执行</Btn>
+            <Btn size="sm" variant="primary" icon="play" disabled={busy || !wsId}
+              title="执行选中的 SQL，未选中时执行光标所在的一条语句。语句可以跨行。"
+              onClick={() => runSQL(false, '', { resetPage: true })}>执行</Btn>
             <Btn size="sm" variant="ghost" icon="stop" disabled={!busy}
               onClick={() => {
                 // 只调服务端 cancel，等 execute 返回 QUERY_CANCELED + txState；
@@ -1132,15 +1078,16 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
 
           <div className="card dr-editor-card" style={{ flexBasis: editorHeight }}>
             <CodeMirror value={sqlText} height={`${editorHeight}px`} theme={dark ? 'dark' : 'light'}
+              placeholder="输入 SQL。语句可以跨行。"
               extensions={[sql()]} onCreateEditor={(view) => { editorRef.current = view; }}
-              onChange={(value) => setSqlText(value)}
+              onChange={(value) => { setSqlText(value); setMultipleStatements(false); }}
               basicSetup={{ lineNumbers: true, foldGutter: true }} />
           </div>
           <div className="dr-resizer dr-resizer-y" onMouseDown={(e) => beginResize('editor', e)} />
 
           <div className="card dr-result-card">
             <div className="dr-result-status">
-              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span title={msg || undefined} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {msg || '结果'}
                 {canWrite && result?.editable?.reason ? (
                   <span style={{ marginLeft: 8, color: 'var(--warn)' }} title={result.editable.reason}>
@@ -1148,6 +1095,9 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
                   </span>
                 ) : null}
               </span>
+              {multipleStatements ? (
+                <Btn size="sm" variant="outline" disabled={busy} onClick={selectCurrentStatement}>选中一条语句</Btn>
+              ) : null}
               {busy ? <Spinner size={13} /> : null}
               {canWrite && !autoCommit && result?.editable?.primaryKeys?.length ? (
                 <span style={{ fontSize: 11, color: 'var(--muted-fg)' }} title="关闭自动提交时不可就地编辑">就地编辑已禁用</span>
@@ -1437,6 +1387,7 @@ function StructureContent({ state }) {
 
 function ImportContent({ state, setState, onFile, onSheet }) {
   const targetColumns = state.structure?.columns || [];
+  const rawValueColumns = new Set(targetColumns.filter((column) => column.xlsxRawValue).map((column) => column.name));
   return (
     <div className="dr-import">
       <Field label="文件" hint="仅支持 CSV、XLSX，大小限制由 Console 配置决定">
@@ -1476,7 +1427,11 @@ function ImportContent({ state, setState, onFile, onSheet }) {
             <table className="table">
               <tbody>{(state.preview.preview || []).map((row, rowIndex) => (
                 <tr key={rowIndex}>{row.map((cell, index) => (
-                  rowIndex === 0 ? <th key={index}>{cell}</th> : <td key={index}>{cell}</td>
+                  rowIndex === 0 ? <th key={index}>{cell}</th> : <td key={index}>{
+                    state.preview.rawPreview && rawValueColumns.has(state.mapping[index])
+                      ? state.preview.rawPreview[rowIndex]?.[index] ?? ''
+                      : cell
+                  }</td>
                 ))}</tr>
               ))}</tbody>
             </table>

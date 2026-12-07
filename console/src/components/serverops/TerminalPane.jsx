@@ -4,6 +4,7 @@ import React from 'react';
 import { Btn, Spinner, toast } from '../primitives.jsx';
 import { terminalWsUrl } from '../../lib/serverops-api.js';
 import { createZmodemBridge } from './zmodem-bridge.js';
+import { CommandDialog } from './CommandDialog.jsx';
 
 export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxMB = 512 }) {
   const hostRef = React.useRef(null);
@@ -17,6 +18,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
   const [search, setSearch] = React.useState('');
   const [status, setStatus] = React.useState('connecting'); // connecting | ready | closed
   const [zmInfo, setZmInfo] = React.useState(''); // 传输提示
+  const [commands, setCommands] = React.useState(false);
 
   React.useEffect(() => { onDisconnectedRef.current = onDisconnected; }, [onDisconnected]);
   React.useEffect(() => { zmodemMaxRef.current = zmodemMaxMB; }, [zmodemMaxMB]);
@@ -138,8 +140,10 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
           setZmInfo('');
           toast(`${info.direction === 'upload' ? 'rz' : 'sz'} 完成 · ${info.name || ''}`);
         },
+        onIdle: () => { if (!disposed) term.focus(); },
         onError: (err) => {
           setZmInfo('');
+          if (!disposed) term.focus();
           if (err && err.message && err.message !== '已取消' && err.message !== '未选择文件') {
             toast(err.message || 'ZMODEM 失败', { tone: 'error' });
           }
@@ -203,9 +207,13 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
 
       term.onData((data) => {
         if (ws.readyState !== WebSocket.OPEN) return;
+        if (zmBridge?.isBusy()) {
+          if (data === '\x03') zmBridge.interrupt();
+          return;
+        }
         const encoded = textEnc.encode(data);
-        // ZMODEM 进行中或大段粘贴：切片分帧并走背压队列，防止超过 WS 帧上限或阻塞。
-        if ((zmBridge && zmBridge.isBusy()) || encoded.length > WS_CHUNK_BYTES) {
+        // 大段粘贴：切片分帧并走背压队列，防止超过 WS 帧上限或阻塞。
+        if (encoded.length > WS_CHUNK_BYTES) {
           sendBinaryBackpressured(encoded).catch(() => {});
           return;
         }
@@ -281,10 +289,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-      <div style={{
-        display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
-        borderBottom: '1px solid var(--border)', background: 'var(--card)', flex: 'none',
-      }}>
+      <div className="serverops-terminal-tools">
         <span style={{
           fontSize: 12,
           color: status === 'ready' ? 'var(--success)' : status === 'closed' ? 'var(--error)' : 'var(--muted-fg)',
@@ -295,6 +300,8 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
           <span style={{ fontSize: 11.5, color: 'var(--primary)' }} title="ZMODEM 进行中">{zmInfo}</span>
         ) : null}
         <div style={{ flex: 1 }} />
+        <Btn size="sm" variant="outline" icon="terminal" disabled={!ready || !!zmInfo}
+          onClick={() => setCommands(true)}>常用命令</Btn>
         <input className="input" style={{ width: 160, padding: '4px 8px', fontSize: 12 }}
           placeholder="搜索终端…" value={search} onChange={(e) => setSearch(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter') doSearch(e.shiftKey ? -1 : 1); }} />
@@ -304,6 +311,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
           rz/sz
         </span>
       </div>
+      {commands ? <CommandDialog onClose={() => setCommands(false)} /> : null}
       {/* 终端容器独立：遮罩用 absolute，避免挤占 xterm 尺寸导致 COLUMNS 错误 */}
       <div style={{ flex: 1, minHeight: 0, position: 'relative', background: 'var(--console-bg)' }}>
         <div ref={hostRef} style={{ position: 'absolute', inset: 0, padding: 4 }} />

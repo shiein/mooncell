@@ -146,12 +146,15 @@ function Shell({ page, onNav, crumbs, theme, onTheme, user, role, onLogout, chil
   // 单一 Agent 状态源,顶栏与左卡共用一份轮询(避免双份 poller),二者显示天然一致。
   // enabled=false 时 hook 不发任何 admin-only Agent 请求,普通用户不会产生无意义的 403 轮询。
   const agent = useAgent(role === "admin");
+  const tablePage = page === "apps" || page === "audit";
   return (
     <div className="shell">
       <Sidebar page={page} onNav={onNav} user={user} role={role} onLogout={onLogout} agent={agent} features={features} />
       <div className="main">
         <Topbar crumbs={crumbs} theme={theme} onTheme={onTheme} right={topRight} agent={agent} role={role} />
-        <div className="content"><div className="content-inner" key={page}>{children}</div></div>
+        <div className={tablePage ? "content content-table-page" : "content"}>
+          <div className="content-inner" key={page}>{children}</div>
+        </div>
       </div>
     </div>
   );
@@ -159,7 +162,7 @@ function Shell({ page, onNav, crumbs, theme, onTheme, user, role, onLogout, chil
 
 function PageHead({ title, desc, actions }) {
   return (
-    <div style={{ display: "flex", alignItems: "flex-end", gap: 16, marginBottom: 20 }}>
+    <div className="page-head" style={{ display: "flex", alignItems: "flex-end", gap: 16, marginBottom: 20 }}>
       <div style={{ flex: 1 }}>
         <h2 style={{ fontSize: 20, letterSpacing: "-0.015em" }}>{title}</h2>
         {desc ? <p style={{ fontSize: 13, color: "var(--muted-fg)", marginTop: 3 }}>{desc}</p> : null}

@@ -30,18 +30,18 @@ func init() {
 	register(&postgres{id: "kingbase", label: "KingbaseES", driver: "kingbase", port: 54321})
 }
 
-func (d *postgres) ID() string               { return d.id }
-func (d *postgres) Label() string            { return d.label }
-func (d *postgres) DefaultPort() int         { return d.port }
-func (d *postgres) DriverName() string       { return d.driver }
-func (d *postgres) HasCatalog() bool         { return true }
-func (d *postgres) Internal() bool           { return false }
-func (d *postgres) MaxParams() int           { return 65535 }
-func (d *postgres) VersionSQL() string       { return "SELECT version()" }
-func (d *postgres) Quote(s string) string    { return quoteDouble(s) }
+func (d *postgres) ID() string                { return d.id }
+func (d *postgres) Label() string             { return d.label }
+func (d *postgres) DefaultPort() int          { return d.port }
+func (d *postgres) DriverName() string        { return d.driver }
+func (d *postgres) HasCatalog() bool          { return true }
+func (d *postgres) Internal() bool            { return false }
+func (d *postgres) MaxParams() int            { return 65535 }
+func (d *postgres) VersionSQL() string        { return "SELECT version()" }
+func (d *postgres) Quote(s string) string     { return quoteDouble(s) }
 func (d *postgres) FoldIdent(s string) string { return s } // 保留用户输入大小写
-func (d *postgres) Placeholder(i int) string { return fmt.Sprintf("$%d", i) }
-func (d *postgres) Lexer() sqltext.Options   { return sqltext.Options{DollarQuotes: true} }
+func (d *postgres) Placeholder(i int) string  { return fmt.Sprintf("$%d", i) }
+func (d *postgres) Lexer() sqltext.Options    { return sqltext.Options{DollarQuotes: true} }
 
 func (d *postgres) Qualified(t TableRef) string {
 	if t.Schema == "" {
@@ -185,7 +185,7 @@ func (d *postgres) UpsertSQL(t TableRef, cols, keys, set []string, nrows int, do
 }
 
 // ParamCast：派生行集（UNION ALL/VALUES）的首行参数决定列类型——文本绑定的参数
-//（如 decimal 走字符串）会被推断为 TEXT，与 numeric 列赋值冲突；gokb 更是把全部参数
+// （如 decimal 走字符串）会被推断为 TEXT，与 numeric 列赋值冲突；gokb 更是把全部参数
 // 当无类型发送。CAST 到列原生类型（服务器元数据给出）消除歧义。
 func (d *postgres) ParamCast(f core.Field) string {
 	return f.NativeType

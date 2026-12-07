@@ -77,7 +77,8 @@ func Run(distFS fs.FS, version string, args []string) {
 	if agentBinDir == "" {
 		agentBinDir = "agentbin"
 	}
-	a := &api{store: store, agent: newAgentClient(cfg.Agent), clients: map[string]*agentClient{}, cabinetDir: cfg.Cabinet.Dir, anonUpload: cfg.Cabinet.AnonUpload, cabinetMaxBytes: cabinetMaxBytes, agentBinDir: agentBinDir, demoSeed: cfg.Demo.Seed, maxUpload: maxUpload, uploads: map[string]*uploadSession{}, busy: map[string]int{}, appMu: map[string]*sync.Mutex{}, appEpoch: map[string]uint64{}, requireTLSAgents: cfg.Security.RequireTLSAgents}
+	cfg.Agent.requireTLS, cfg.Agent.roots = cfg.Security.RequireTLSAgents, cfg.Security.agentRoots
+	a := &api{store: store, upgradeConfig: cfg, agentRoots: cfg.Security.agentRoots, agent: newAgentClient(cfg.Agent), clients: map[string]*agentClient{}, cabinetDir: cfg.Cabinet.Dir, anonUpload: cfg.Cabinet.AnonUpload, cabinetMaxBytes: cabinetMaxBytes, agentBinDir: agentBinDir, demoSeed: cfg.Demo.Seed, maxUpload: maxUpload, uploads: map[string]*uploadSession{}, busy: map[string]int{}, appMu: map[string]*sync.Mutex{}, appEpoch: map[string]uint64{}, requireTLSAgents: cfg.Security.RequireTLSAgents}
 
 	// 数据资源模块服务：密码首次连接输入，仅保存在当前 Mooncell 登录会话的内存连接中。
 	dataResSvc := dataresource.NewService(store.db)
@@ -225,17 +226,30 @@ func Run(distFS fs.FS, version string, args []string) {
 	mux.HandleFunc("GET /api/agent/apps/{id}/status", appOp(a.agentAppStatus))
 	mux.HandleFunc("POST /api/agent/apps/{id}/lifecycle", appOp(a.agentLifecycle))
 	mux.HandleFunc("DELETE /api/agent/apps/{id}", adminOnly(a.agentUndeploy))
-	mux.HandleFunc("DELETE /api/apps/{id}", adminOnly(a.appDelete)) // 权威删除:Agent 下线 + 删元数据 + 审计
+	mux.HandleFunc("DELETE /api/apps/{id}", adminOnly(a.appDelete))
+	mux.HandleFunc("GET /api/apps/trash", adminOnly(a.listAppTrash))
+	mux.HandleFunc("POST /api/apps/trash/{id}/restore", adminOnly(a.restoreAppTrash))
+	mux.HandleFunc("GET /api/apps", anyLogin(a.listApps))
+	mux.HandleFunc("GET /api/apps/{id}/lock", appOp(a.appLockStatus))
+	mux.HandleFunc("POST /api/apps/{id}/lock", adminOnly(a.lockAppOperations))
+	mux.HandleFunc("DELETE /api/apps/{id}/lock", adminOnly(a.disableAppLock))
+	mux.HandleFunc("POST /api/apps/{id}/relock", appOp(a.relockAppSession))
+	mux.HandleFunc("POST /api/apps/{id}/lock/recover", adminOnly(a.recoverAppLock))
+	mux.HandleFunc("POST /api/apps/{id}/unlock", appOp(a.unlockAppOperations))
+	mux.HandleFunc("GET /api/apps/{id}/releases", appOp(a.listAppReleases))
 	mux.HandleFunc("GET /api/agent/apps/{id}/backups", appOp(a.agentListBackups))
 	mux.HandleFunc("POST /api/agent/apps/{id}/restore/stream", appOp(a.agentRestoreStream))
 	mux.HandleFunc("GET /api/agent/apps/{id}/logs/stream", appOp(a.agentLogStream))
 	mux.HandleFunc("GET /api/agent/apps/{id}/logs/download", appOp(a.agentLogDownload))
 	mux.HandleFunc("GET /api/agent/apps/{id}/logs/file/stream", appOp(a.agentLogFileStream))
+	mux.HandleFunc("GET /api/agent/apps/{id}/logs/history/files", appOp(a.agentLogHistory("files")))
+	mux.HandleFunc("GET /api/agent/apps/{id}/logs/history", appOp(a.agentLogHistory("")))
 
 	// 业务数据:hydrate 按角色过滤应用;写配置/实体限 admin。
 	mux.HandleFunc("POST /api/data", anyLogin(a.hydrate))
 	mux.HandleFunc("GET /api/audit", adminOnly(a.listAudit))
 	mux.HandleFunc("PUT /api/apps/{id}/config", adminOnly(a.putAppConfig))
+	mux.HandleFunc("PUT /api/apps/{id}/tags", adminOnly(a.putAppTags))
 	mux.HandleFunc("PUT /api/data/{kind}/{id}", adminOnly(a.putEntity))
 	mux.HandleFunc("DELETE /api/data/{kind}/{id}", adminOnly(a.deleteEntity))
 
@@ -302,6 +316,7 @@ func Run(distFS fs.FS, version string, args []string) {
 	// 多 Agent 管理:仅 admin
 	mux.HandleFunc("GET /api/agents", adminOnly(a.listAgents))
 	mux.HandleFunc("POST /api/agents", adminOnly(a.addAgent))
+	mux.HandleFunc("PUT /api/agents/{id}", adminOnly(a.editAgent))
 	mux.HandleFunc("DELETE /api/agents/{id}", adminOnly(a.deleteAgent))
 	mux.HandleFunc("GET /api/agents/{id}/ping", adminOnly(a.pingAgent))
 	mux.HandleFunc("GET /api/agents/{id}/metrics", adminOnly(a.listAgentMetrics))
@@ -351,9 +366,16 @@ func Run(distFS fs.FS, version string, args []string) {
 			log.Printf("[server] 优雅退出超时/失败: %v", err)
 		}
 	}()
-	log.Printf("Mooncell Console 运行于 http://%s", addr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("[server] %v", err)
+	var serveErr error
+	if cfg.Server.TLSCert != "" {
+		log.Printf("Mooncell Console 运行于 https://%s", addr)
+		serveErr = srv.ListenAndServeTLS(cfg.Server.TLSCert, cfg.Server.TLSKey)
+	} else {
+		log.Printf("Mooncell Console 运行于 http://%s", addr)
+		serveErr = srv.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatalf("[server] %v", serveErr)
 	}
 }
 

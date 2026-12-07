@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -92,6 +93,41 @@ func TestPrecheckProcessPortOccupiedFails(t *testing.T) {
 	}
 	if ok, _ := c["ok"].(bool); ok {
 		t.Fatalf("进程类应用端口被占用应判 fail,却得到 ok=true,detail=%v", c["detail"])
+	}
+}
+
+func TestPrecheckAllowsPortOwnedByExistingNohupApp(t *testing.T) {
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dir := t.TempDir()
+	pid := strconv.Itoa(os.Getpid())
+	// Report the test process as the listener using the same ss output parsed on Linux.
+	if err := os.WriteFile(filepath.Join(dir, "ss"), []byte("#!/bin/sh\nprintf 'test pid="+pid+"\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	cfg := DeployConfig{BinPath: filepath.Join(dir, "app.jar")}
+	state, err := json.Marshal(nohupState{Pid: os.Getpid(), StartTime: procStartTime(pid)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nohupPidFile(cfg), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &agent{cfg: &Config{Paths: PathsConfig{DeployRoots: []string{dir}}}}
+	query := url.Values{"binPath": {cfg.BinPath}, "port": {itoa(ln.Addr().(*net.TCPAddr).Port)}, "runner": {"nohup"}}
+	for _, managed := range []bool{false, true} {
+		if managed {
+			query.Set("managedApp", "app")
+		}
+		w := httptest.NewRecorder()
+		a.precheck(w, httptest.NewRequest(http.MethodGet, "/api/precheck?"+query.Encode(), nil))
+		if check := findCheck(t, w.Body.Bytes(), "端口"); check == nil || check["ok"] != managed {
+			t.Fatalf("managed=%t, checks=%s", managed, w.Body.String())
+		}
 	}
 }
 

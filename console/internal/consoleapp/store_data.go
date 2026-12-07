@@ -25,8 +25,7 @@ func (s *Store) countEntities() (int, error) {
 }
 
 // loadEntities 按 kind 分组返回实体(原始 JSON),按插入顺序(seq)排列。
-// 非 audit 实体全量返回(数量有界:app 按数量、cabinet 有 TTL 清理、backup 受 backupKeep 限制);
-// audit 为 append-only 无限增长,只取最近 auditLimit 条(更早记录经 GET /api/audit 分页查)。
+// 审计和发布历史只带最近一窗，更早记录经独立接口分页。
 // auditLimit<=0 时退化为全量(供清理/统计等内部调用)。
 func (s *Store) loadEntities(auditLimit int) (map[string][]json.RawMessage, error) {
 	out := map[string][]json.RawMessage{}
@@ -46,7 +45,10 @@ func (s *Store) loadEntities(auditLimit int) (map[string][]json.RawMessage, erro
 		}
 		return rows.Err()
 	}
-	if err := collect("SELECT kind, data FROM entities WHERE kind != 'audit' ORDER BY seq"); err != nil {
+	if err := collect("SELECT kind, data FROM entities WHERE kind NOT IN ('audit','release') ORDER BY seq"); err != nil {
+		return nil, err
+	}
+	if err := collect(`SELECT kind, data FROM entities WHERE kind='release' ORDER BY seq DESC LIMIT 100`); err != nil {
 		return nil, err
 	}
 	if auditLimit > 0 {

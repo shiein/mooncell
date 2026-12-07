@@ -21,7 +21,7 @@ func TestApplyMonitorStateEpochGuard(t *testing.T) {
 	defer a.unmarkBusy("app1")
 
 	// 较晚返回的陈旧巡检结果(active=true)带 e0,应被代际校验丢弃,不翻动 stopped。
-	a.applyMonitorState(monApp{ID: "app1", Name: "应用1", Runner: "systemd"}, true, "123", "1%", "10MB", e0)
+	a.applyMonitorState(monApp{ID: "app1", Name: "应用1", Runner: "systemd"}, agentLifecycleState{Active: new(true), Pid: "123", Cpu: "1%", Mem: "10MB"}, e0)
 	if got := appStatus(t, s, "app1"); got != "stopped" {
 		t.Fatalf("陈旧巡检回写应被代际校验丢弃,status 应仍为 stopped,实际 %s", got)
 	}
@@ -36,7 +36,7 @@ func TestApplyMonitorStateEpochMatchApplies(t *testing.T) {
 	putApp(t, s, "app1", "running")
 	e0 := a.appEpochOf("app1")
 	// 无操作介入,代际不变:探到不活动应正常判 failed。
-	a.applyMonitorState(monApp{ID: "app1", Name: "应用1", Runner: "systemd"}, false, "", "", "", e0)
+	a.applyMonitorState(monApp{ID: "app1", Name: "应用1", Runner: "systemd"}, agentLifecycleState{Active: new(false)}, e0)
 	if got := appStatus(t, s, "app1"); got != "failed" {
 		t.Fatalf("代际一致时巡检应正常生效,running→不活动 应判 failed,实际 %s", got)
 	}

@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+const defaultAgentName = "本机 Agent"
 
 // 多 Agent:Console 在配置内置一个默认 Agent(id="default"),并可注册更多远端 Agent(存 DB)。
 // 代理类接口按查询参数 ?agent=<id> 路由到目标 Agent;空或 "default" 走配置内置的。
@@ -31,14 +34,17 @@ func (a *api) resolveAgentByID(id string) *agentClient {
 	if !ok {
 		return nil
 	}
-	c := newAgentClient(AgentConfig{Addr: row.Addr, Token: row.Token})
+	c := newAgentClient(AgentConfig{Addr: row.Addr, Token: row.Token, requireTLS: a.requireTLSAgents, roots: a.agentRoots})
+	if a.clients == nil {
+		a.clients = make(map[string]*agentClient)
+	}
 	a.clients[id] = c
 	return c
 }
 
 // listAgents 处理 GET /api/agents:默认 Agent + 注册的远端 Agent(均不含 token)。
 func (a *api) listAgents(w http.ResponseWriter, r *http.Request) {
-	out := []AgentRow{{ID: "default", Name: "本机 Agent", Addr: strings.TrimPrefix(a.agent.base, "http://")}}
+	out := []AgentRow{{ID: "default", Name: defaultAgentName, Addr: strings.TrimPrefix(a.agent.base, "http://")}}
 	rows, err := a.store.listAgents()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取 Agent 失败"})
@@ -55,7 +61,7 @@ func (a *api) addAgent(w http.ResponseWriter, r *http.Request) {
 		Addr  string `json:"addr"`
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 		return
 	}
@@ -81,6 +87,52 @@ func (a *api) addAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"id": id})
 }
 
+func (a *api) editAgent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct{ Name, Addr, Token string }
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	body.Name, body.Addr = strings.TrimSpace(body.Name), strings.TrimSpace(body.Addr)
+	if body.Name == "" || !validAgentAddr(body.Addr) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写名称与合法的 Agent 地址"})
+		return
+	}
+	if a.requireTLSAgents && isPlaintextNonLoopback(body.Addr) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errAgentTLSRequired.Error()})
+		return
+	}
+	a.clientsMu.Lock()
+	defer a.clientsMu.Unlock()
+	old, exists := a.store.getAgent(id)
+	if !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "远端 Agent 不存在"})
+		return
+	}
+	if body.Token == "" {
+		before, _ := url.Parse(agentBase(old.Addr))
+		after, _ := url.Parse(agentBase(body.Addr))
+		if before == nil || after == nil || !strings.EqualFold(before.Hostname(), after.Hostname()) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "更换主机时请填写该 Agent 的共享 token"})
+			return
+		}
+		body.Token = old.Token
+	}
+	result, err := a.store.db.Exec(`UPDATE agents SET name=?, addr=?, token=? WHERE id=?`, body.Name, body.Addr, body.Token, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新 Agent 失败"})
+		return
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "远端 Agent 不存在"})
+		return
+	}
+	delete(a.clients, id)
+	a.store.appendAudit(a.sessionUser(r), "更新 Agent 配置", body.Name+"("+body.Addr+")", "成功")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // deleteAgent 处理 DELETE /api/agents/{id}(admin):移除注册的远端 Agent(default 不可删)。
 func (a *api) deleteAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -88,6 +140,8 @@ func (a *api) deleteAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置默认 Agent 不可删除"})
 		return
 	}
+	a.appConfigMu.Lock()
+	defer a.appConfigMu.Unlock()
 	// 引用检查:删掉仍被应用引用的 Agent 会让这些应用集体失去部署/日志/启停入口,先拦。
 	refs, err := a.store.appsReferencingAgent(id)
 	if err != nil {
@@ -115,12 +169,7 @@ func (a *api) deleteAgent(w http.ResponseWriter, r *http.Request) {
 // pingAgent 处理 GET /api/agents/{id}/ping:连通性测试(经 Console 转发到目标 Agent /api/ping)。
 func (a *api) pingAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var cl *agentClient
-	if id == "default" {
-		cl = a.agent
-	} else if row, ok := a.store.getAgent(id); ok {
-		cl = newAgentClient(AgentConfig{Addr: row.Addr, Token: row.Token})
-	}
+	cl := a.resolveAgentByID(id)
 	if cl == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Agent 不存在"})
 		return

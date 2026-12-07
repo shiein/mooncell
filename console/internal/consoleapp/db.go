@@ -63,7 +63,8 @@ func openDB(cfg *Config) *Store {
 			lease_id   TEXT    NOT NULL DEFAULT '',
 			username   TEXT    NOT NULL,
 			created_at INTEGER NOT NULL,
-			expires_at INTEGER NOT NULL
+			expires_at INTEGER NOT NULL,
+			app_unlocks TEXT NOT NULL DEFAULT '{}'
 		);
 		CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 		CREATE TABLE IF NOT EXISTS entities (
@@ -73,6 +74,8 @@ func openDB(cfg *Config) *Store {
 			data TEXT NOT NULL,
 			UNIQUE(kind, id)
 		);
+		CREATE INDEX IF NOT EXISTS idx_entities_release_app ON entities(json_extract(data,'$.appId'), seq DESC)
+			WHERE kind='release';
 		CREATE TABLE IF NOT EXISTS agents (
 			id         TEXT    PRIMARY KEY,
 			name       TEXT    NOT NULL,
@@ -89,6 +92,13 @@ func openDB(cfg *Config) *Store {
 			created_at  INTEGER NOT NULL,
 			PRIMARY KEY (op, app_id, release_id)
 		);
+		CREATE TABLE IF NOT EXISTS app_trash (
+			id TEXT PRIMARY KEY,
+			data TEXT NOT NULL,
+			deleted_at INTEGER NOT NULL,
+			deleted_by TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_app_trash_deleted ON app_trash(deleted_at DESC, id);
 		CREATE TABLE IF NOT EXISTS metrics (
 			agent_id TEXT    NOT NULL,
 			ts       INTEGER NOT NULL,
@@ -752,6 +762,7 @@ func migrateSessionLeaseIDs(db *sql.DB) error {
 		return err
 	}
 	hasLeaseID := false
+	hasAppUnlocks := false
 	for rows.Next() {
 		var cid int
 		var name, typ string
@@ -764,12 +775,20 @@ func migrateSessionLeaseIDs(db *sql.DB) error {
 		if name == "lease_id" {
 			hasLeaseID = true
 		}
+		if name == "app_unlocks" {
+			hasAppUnlocks = true
+		}
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
 	if !hasLeaseID {
 		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasAppUnlocks {
+		if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN app_unlocks TEXT NOT NULL DEFAULT '{}'`); err != nil {
 			return err
 		}
 	}

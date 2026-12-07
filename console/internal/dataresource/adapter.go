@@ -18,21 +18,21 @@ import (
 type MetadataNodeKind string
 
 const (
-	NodeRoot             MetadataNodeKind = "root"               // 根：代表数据库本身
-	NodeSchema           MetadataNodeKind = "schema"             // schema/owner
-	NodeTablesFolder     MetadataNodeKind = "tables_folder"      // 虚拟分组：表
-	NodeViewsFolder      MetadataNodeKind = "views_folder"       // 虚拟分组：视图（含物化视图）
-	NodeFunctionsFolder  MetadataNodeKind = "functions_folder"   // 虚拟分组：函数
-	NodeProceduresFolder MetadataNodeKind = "procedures_folder"  // 虚拟分组：存储过程
-	NodeSequencesFolder  MetadataNodeKind = "sequences_folder"   // 虚拟分组：序列
-	NodeTriggersFolder   MetadataNodeKind = "triggers_folder"    // 虚拟分组：触发器
-	NodeTable            MetadataNodeKind = "table"              // 表
-	NodeView             MetadataNodeKind = "view"               // 视图
-	NodeMatView          MetadataNodeKind = "matview"            // 物化视图
-	NodeFunction         MetadataNodeKind = "function"           // 函数
-	NodeProcedure        MetadataNodeKind = "procedure"          // 存储过程
-	NodeSequence         MetadataNodeKind = "sequence"           // 序列
-	NodeTrigger          MetadataNodeKind = "trigger"            // 触发器
+	NodeRoot             MetadataNodeKind = "root"              // 根：代表数据库本身
+	NodeSchema           MetadataNodeKind = "schema"            // schema/owner
+	NodeTablesFolder     MetadataNodeKind = "tables_folder"     // 虚拟分组：表
+	NodeViewsFolder      MetadataNodeKind = "views_folder"      // 虚拟分组：视图（含物化视图）
+	NodeFunctionsFolder  MetadataNodeKind = "functions_folder"  // 虚拟分组：函数
+	NodeProceduresFolder MetadataNodeKind = "procedures_folder" // 虚拟分组：存储过程
+	NodeSequencesFolder  MetadataNodeKind = "sequences_folder"  // 虚拟分组：序列
+	NodeTriggersFolder   MetadataNodeKind = "triggers_folder"   // 虚拟分组：触发器
+	NodeTable            MetadataNodeKind = "table"             // 表
+	NodeView             MetadataNodeKind = "view"              // 视图
+	NodeMatView          MetadataNodeKind = "matview"           // 物化视图
+	NodeFunction         MetadataNodeKind = "function"          // 函数
+	NodeProcedure        MetadataNodeKind = "procedure"         // 存储过程
+	NodeSequence         MetadataNodeKind = "sequence"          // 序列
+	NodeTrigger          MetadataNodeKind = "trigger"           // 触发器
 )
 
 // objectGroupNodes 在业务 schema 下按类型分组（表/视图/函数等），系统 schema 已在 listSchemas 过滤。
@@ -107,6 +107,7 @@ type ColumnInfo struct {
 	IsNullable   bool   `json:"isNullable"`
 	DefaultValue string `json:"defaultValue,omitempty"`
 	Comment      string `json:"comment,omitempty"`
+	XLSXRawValue bool   `json:"xlsxRawValue,omitempty"`
 }
 
 // ConstraintInfo 描述约束。

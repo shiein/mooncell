@@ -288,6 +288,10 @@ func (s *Service) ExecuteInWorkspaceHandler(w http.ResponseWriter, r *http.Reque
 				writeErrTx(w, http.StatusGone, apiErr.Code, apiErr.Message, txState)
 				return
 			}
+			if apiErr.Code == "SQL_MULTIPLE_STATEMENTS" || apiErr.Code == "SQL_AUTOCOMMIT_REQUIRED" {
+				writeErrTx(w, http.StatusBadRequest, apiErr.Code, apiErr.Message, txState)
+				return
+			}
 			writeErrTx(w, http.StatusForbidden, apiErr.Code, apiErr.Message, txState)
 			return
 		}

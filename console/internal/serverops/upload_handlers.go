@@ -114,7 +114,11 @@ func (s *Service) InitUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "创建远端临时文件失败", true)
 		return
 	}
-	_ = f.Close()
+	if err := f.Close(); err != nil {
+		_ = sc.Remove(tempPath)
+		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "关闭远端临时文件失败", true)
+		return
+	}
 
 	now := time.Now().UnixMilli()
 	tr := FileTransfer{
@@ -282,7 +286,11 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "打开远端临时文件失败", true)
 		return
 	}
-	defer f.Close()
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
 
 	// 写入前校验远端 part 文件未被外部截断/替换，防止 Seek 产生全 NUL 稀疏空洞。
 	st, err := f.Stat()
@@ -306,10 +314,18 @@ func (s *Service) UploadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	closeErr := f.Close()
+	f = nil
+	if closeErr != nil {
+		// 远端可能已留下未确认字节；保留原 DB offset，由续传核对并截断。
+		writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "远端关闭文件失败，请重新连接后续传", true)
+		return
+	}
+
 	now := time.Now().UnixMilli()
 	newSize := offset + int64(len(buf))
 	if err := recordTransferChunk(s.db, tid, offset, int64(len(buf)), got, newSize, now); err != nil {
-		_ = f.Truncate(offset)
+		// 文件句柄已关闭。续传会把远端长度恢复到 SQLite 中确认的 offset。
 		writeErr(w, http.StatusInternalServerError, CodeDBError, "更新进度失败", true)
 		return
 	}
@@ -487,9 +503,13 @@ func (s *Service) ResumeUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		truncErr := f.Truncate(tr.TransferredSize)
-		_ = f.Close()
+		closeErr := f.Close()
 		if truncErr != nil {
 			writeErr(w, http.StatusUnprocessableEntity, CodeRemotePartChanged, "远端临时文件截断失败", false)
+			return
+		}
+		if closeErr != nil {
+			writeErr(w, http.StatusBadGateway, CodeSSHConnectionFailed, "关闭远端临时文件失败，请重新连接后续传", true)
 			return
 		}
 	default:
