@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"log"
 	"os"
 	"strings"
@@ -282,11 +283,17 @@ type UserInfo struct {
 }
 
 func (s *Store) userRole(username string) string {
-	var role string
-	if err := s.db.QueryRow("SELECT role FROM users WHERE username = ?", username).Scan(&role); err != nil {
-		return ""
-	}
+	role, _ := s.lookupUserRole(username)
 	return role
+}
+
+func (s *Store) lookupUserRole(username string) (string, error) {
+	var role string
+	err := s.db.QueryRow("SELECT role FROM users WHERE username = ?", username).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return role, err
 }
 
 func (s *Store) listUsers() ([]UserInfo, error) {
@@ -521,6 +528,7 @@ func (s *Store) deleteUser(username string) (bool, error) {
 			"DELETE FROM saved_sql WHERE username = ?",
 			"DELETE FROM server_resource_grants WHERE username = ?",
 			"DELETE FROM etl_grants WHERE username = ?",
+			"DELETE FROM etl_connection_grants WHERE username = ?",
 		} {
 			if _, err := tx.Exec(stmt, username); err != nil {
 				return false, err

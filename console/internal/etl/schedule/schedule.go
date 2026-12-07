@@ -6,6 +6,7 @@ package schedule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -147,8 +148,8 @@ func Describe(spec string) string {
 
 // ---------------------------------------------------------------- 触发循环
 
-// FireFunc 由 service 实现：按调度创建一次运行。返回 error 只用于日志。
-type FireFunc func(ctx context.Context, s store.Schedule, firedAt time.Time) error
+// FireFunc 原子推进调度并创建运行，或按重叠策略只推进调度。
+type FireFunc func(ctx context.Context, fire store.ScheduleFire) error
 
 // Scheduler 周期扫描到期调度并触发。单 Console 实例假设下用 CAS 防止同一时刻重复触发。
 type Scheduler struct {
@@ -163,11 +164,20 @@ type Scheduler struct {
 	done     chan struct{}
 	ctxMu    sync.Mutex
 	loopCtx  context.Context
+	retries  map[string]scheduleRetry
+}
+
+type scheduleRetry struct {
+	due, updated int64
+	at           time.Time
+	failures     int
+	firedAt      int64
+	advanceOnly  bool
 }
 
 // New 创建调度器。
 func New(st *store.Store, fire FireFunc) *Scheduler {
-	return &Scheduler{st: st, fire: fire, tick: 5 * time.Second, stop: make(chan struct{}), done: make(chan struct{})}
+	return &Scheduler{st: st, fire: fire, tick: 5 * time.Second, stop: make(chan struct{}), done: make(chan struct{}), retries: map[string]scheduleRetry{}}
 }
 
 // Pause / Resume 用于 Console 自更新 draining：Pause 等待进行中的扫描退出，Resume 恢复后补查期间错过触发。
@@ -241,7 +251,7 @@ func (s *Scheduler) recoverMisfiresLocked(ctx context.Context) {
 	}
 	now := time.Now()
 	for _, sc := range list {
-		if !sc.Enabled || s.paused.Load() {
+		if !sc.Enabled || s.paused.Load() || sc.NextFireAt > now.UnixMilli() {
 			continue
 		}
 		next, err := Next(sc.Cron, sc.Timezone, now)
@@ -249,22 +259,14 @@ func (s *Scheduler) recoverMisfiresLocked(ctx context.Context) {
 			log.Printf("[etl] 调度 %s 的 cron 无效：%v", sc.ID, err)
 			continue
 		}
-		missed := sc.NextFireAt > 0 && sc.NextFireAt < now.UnixMilli()
-		firedAt := sc.LastFireAt
+		missed := sc.NextFireAt > 0
+		fire := store.ScheduleFire{Schedule: sc, FiredAt: sc.LastFireAt, Next: next}
 		if missed && sc.Misfire == "run_once" {
-			firedAt = now.UnixMilli()
-		}
-		if s.paused.Load() {
-			return
-		}
-		if ok, _ := s.st.MarkFired(sc.ID, sc.NextFireAt, firedAt, next); !ok {
-			continue
-		}
-		if missed && sc.Misfire == "run_once" {
+			fire.FiredAt = now.UnixMilli()
 			log.Printf("[etl] 调度「%s」在停机期间错过触发，按策略补跑一次", sc.Name)
-			if err := s.fire(ctx, sc, now); err != nil {
-				log.Printf("[etl] 补跑失败：%v", err)
-			}
+			s.processFire(ctx, now, fire, false)
+		} else {
+			s.processFire(ctx, now, fire, true)
 		}
 	}
 }
@@ -280,6 +282,7 @@ func (s *Scheduler) scan(ctx context.Context, now time.Time) {
 		log.Printf("[etl] 读取调度失败：%v", err)
 		return
 	}
+	live := make(map[string]bool, len(list))
 	for _, sc := range list {
 		if s.paused.Load() {
 			return
@@ -287,19 +290,50 @@ func (s *Scheduler) scan(ctx context.Context, now time.Time) {
 		if !sc.Enabled || sc.NextFireAt == 0 || sc.NextFireAt > now.UnixMilli() {
 			continue
 		}
+		live[sc.ID] = true
 		next, err := Next(sc.Cron, sc.Timezone, now)
 		if err != nil {
 			continue
 		}
-		if s.paused.Load() {
-			return
-		}
-		ok, err := s.st.MarkFired(sc.ID, sc.NextFireAt, now.UnixMilli(), next)
-		if err != nil || !ok {
-			continue
-		}
-		if err := s.fire(ctx, sc, now); err != nil {
-			log.Printf("[etl] 调度「%s」触发失败：%v", sc.Name, err)
+		s.processFire(ctx, now, store.ScheduleFire{Schedule: sc, FiredAt: now.UnixMilli(), Next: next}, false)
+	}
+	for id := range s.retries {
+		if !live[id] {
+			delete(s.retries, id)
 		}
 	}
+}
+
+// processFire 在 scanMu 下串行处理到期点。存储失败有退避，耗尽后只推进该到期点。
+func (s *Scheduler) processFire(ctx context.Context, now time.Time, fire store.ScheduleFire, skip bool) {
+	sc := fire.Schedule
+	retry, ok := s.retries[sc.ID]
+	if !ok || retry.due != sc.NextFireAt || retry.updated != sc.UpdatedAt {
+		retry = scheduleRetry{due: sc.NextFireAt, updated: sc.UpdatedAt, firedAt: fire.FiredAt}
+	}
+	retry.advanceOnly = retry.advanceOnly || skip
+	if now.Before(retry.at) {
+		return
+	}
+	fire.FiredAt = retry.firedAt
+	var err error
+	if retry.advanceOnly {
+		err = s.st.MarkFired(fire)
+	} else {
+		err = s.fire(ctx, fire)
+	}
+	if err == nil || errors.Is(err, store.ErrConflict) {
+		delete(s.retries, sc.ID)
+		return
+	}
+	retry.failures = min(retry.failures+1, 5)
+	retry.at = now.Add(s.tick * (1 << (retry.failures - 1)))
+	if retry.failures == 5 && !retry.advanceOnly {
+		retry.advanceOnly = true
+		retry.firedAt = sc.LastFireAt
+		log.Printf("[etl] 调度「%s」已用尽触发重试，存储恢复后将跳过本次：%v", sc.Name, err)
+	} else {
+		log.Printf("[etl] 调度「%s」处理失败，将在 %s 后重试：%v", sc.Name, retry.at.Sub(now), err)
+	}
+	s.retries[sc.ID] = retry
 }

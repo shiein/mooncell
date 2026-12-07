@@ -43,9 +43,10 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	// 限制请求体，避免超大 body。
 	r.Body = http.MaxBytesReader(w, r.Body, maxPasswordReq)
 	var body struct {
-		Password string `json:"password"`
-		Cols     int    `json:"cols"`
-		Rows     int    `json:"rows"`
+		Password  string `json:"password"`
+		Cols      int    `json:"cols"`
+		Rows      int    `json:"rows"`
+		KeepAlive *bool  `json:"keepAlive"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, "请求格式错误", false)
@@ -58,15 +59,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	if providedPassword {
 		pw = []byte(body.Password)
 	} else {
-		// 优先复用当前登录会话已有的活动 SSH 连接，避免重复占用会话槽。
-		if existing := s.sess.FindReusable(user, resourceID, loginSessionID); existing != nil {
-			existing.Touch()
-			s.touchLoginSessionFromRequest(r)
-			writeOK(w, SessionCreateResponse{
-				SessionID: existing.ID, ResourceID: resourceID, ExpiresAt: existing.ExpiresAt.UnixMilli(),
-			})
-			return
-		}
+		// 各工作台建立独立 SSH 会话，共用当前 Mooncell 登录的凭据租约。
 		var found bool
 		pw, leaseVer, found = s.creds.GetWithVersion(loginSessionID, resourceID)
 		if !found {
@@ -175,6 +168,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:       now,
 		ExpiresAt:       expires,
 		IdleTimeout:     s.cfg.idleTimeout(),
+		KeepAlive:       body.KeepAlive != nil && *body.KeepAlive,
 		InitialCols:     body.Cols,
 		InitialRows:     body.Rows,
 		ResourceGen:     rGen,
@@ -209,11 +203,15 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request) {
 	// 主动活动：滑动 Mooncell 登录会话。
 	s.touchLoginSessionFromRequest(r)
 
-	writeOK(w, SessionCreateResponse{
-		SessionID:  sess.ID,
-		ResourceID: resourceID,
-		ExpiresAt:  expires.UnixMilli(),
-	})
+	writeOK(w, sessionCreateResponse(sess))
+}
+
+func sessionCreateResponse(sess *Session) SessionCreateResponse {
+	out := SessionCreateResponse{SessionID: sess.ID, ResourceID: sess.ResourceID, KeepAlive: sess.KeepAlive}
+	if !sess.KeepAlive {
+		out.ExpiresAt = sess.ExpiresAt.UnixMilli()
+	}
+	return out
 }
 
 // DeleteSession DELETE /api/server-resources/{id}/sessions/{sid}

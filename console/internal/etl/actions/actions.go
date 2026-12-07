@@ -327,7 +327,16 @@ func init() {
 				return workflow.Outcome{}, err
 			}
 			ec.Log.Detail("查询：%s", oneLine(text))
-			rows, err := h.DB.QueryContext(ctx, text, args...)
+			text, err = sqltext.ValidateSingleStatement(text, h.Dialect.Lexer())
+			if err != nil {
+				return workflow.Outcome{}, err
+			}
+			tx, release, err := conn.BeginReadOnly(ctx, h)
+			if err != nil {
+				return workflow.Outcome{}, err
+			}
+			defer release()
+			rows, err := tx.QueryContext(ctx, text, args...)
 			if err != nil {
 				return workflow.Outcome{}, err
 			}

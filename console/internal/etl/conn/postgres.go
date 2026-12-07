@@ -59,8 +59,8 @@ func (d *postgres) DSN(c Config, password string) (string, error) {
 	if ssl == "" {
 		ssl = "disable"
 	}
-	if ssl != "disable" && ssl != "require" {
-		return "", fmt.Errorf("不支持的 SSL 模式 %q", ssl)
+	if err := ValidateSSLMode(d.ID(), ssl); err != nil {
+		return "", err
 	}
 	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s connect_timeout=%d",
 		pgQuote(c.Host), c.Port, pgQuote(c.Username), pgQuote(password), pgQuote(c.Database), ssl,

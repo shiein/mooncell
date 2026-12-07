@@ -35,14 +35,15 @@ const (
 
 // Workspace 是一个工作台的内存状态。
 type Workspace struct {
-	ID             string
-	ResourceID     string
-	Username       string
-	LoginSessionID string
-	AutoCommit     bool
-	ReadOnly       bool // 用户对该资源为 read 授权时为 true；手工事务必须以只读事务创建
-	TxState        TxState
-	Tx             Transaction // 活动事务（nil 表示无）
+	ID                   string
+	ResourceID           string
+	Username             string
+	LoginSessionID       string
+	credentialGeneration uint64
+	AutoCommit           bool
+	ReadOnly             bool // 用户对该资源为 read 授权时为 true；手工事务必须以只读事务创建
+	TxState              TxState
+	Tx                   Transaction // 活动事务（nil 表示无）
 	// txCtx/txCancel：手工事务生命周期与单次 HTTP 请求解耦。
 	// database/sql 的 BeginTx(ctx) 在 ctx 取消时会主动 rollback；若用请求 ctx 开启事务，
 	// 请求结束后 defer cancel 会静默毁掉 ws.Tx，导致「执行成功但提交已回滚」。
@@ -209,16 +210,21 @@ func (wm *WorkspaceManager) CreateWorkspace(resourceID, username string, adapter
 }
 
 func (wm *WorkspaceManager) CreateWorkspaceForSession(resourceID, username, loginSessionID string, adapter DataSourceAdapter, readOnly bool) *Workspace {
+	return wm.createWorkspaceForCredential(resourceID, username, loginSessionID, adapter, readOnly, 0)
+}
+
+func (wm *WorkspaceManager) createWorkspaceForCredential(resourceID, username, loginSessionID string, adapter DataSourceAdapter, readOnly bool, credential uint64) *Workspace {
 	ws := &Workspace{
-		ID:             newID(),
-		ResourceID:     resourceID,
-		Username:       username,
-		LoginSessionID: loginSessionID,
-		AutoCommit:     true,
-		ReadOnly:       readOnly,
-		TxState:        TxNone,
-		Adapter:        adapter,
-		LastActivity:   time.Now(),
+		ID:                   newID(),
+		ResourceID:           resourceID,
+		Username:             username,
+		LoginSessionID:       loginSessionID,
+		credentialGeneration: credential,
+		AutoCommit:           true,
+		ReadOnly:             readOnly,
+		TxState:              TxNone,
+		Adapter:              adapter,
+		LastActivity:         time.Now(),
 	}
 	wm.mu.Lock()
 	wm.workspaces[ws.ID] = ws
@@ -330,10 +336,10 @@ func (wm *WorkspaceManager) InvalidateLoginSession(loginSessionID string) {
 	}, true)
 }
 
-func (wm *WorkspaceManager) InvalidateLoginSessionResource(loginSessionID, resourceID string) {
+func (wm *WorkspaceManager) invalidatePreviousCredentials(loginSessionID, resourceID string, generation uint64) {
 	wm.invalidateMatching(func(ws *Workspace) bool {
-		return ws.LoginSessionID == loginSessionID && ws.ResourceID == resourceID
-	}, true)
+		return ws.LoginSessionID == loginSessionID && ws.ResourceID == resourceID && ws.credentialGeneration < generation
+	}, false)
 }
 
 // InvalidateResource 回滚并删除某资源上的全部工作台（资源更新/删除时调用）。

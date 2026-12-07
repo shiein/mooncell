@@ -122,14 +122,22 @@ func (s *Store) SetConnectionTest(id string, ok bool, msg string) error {
 
 // DeleteConnection 删除连接。
 func (s *Store) DeleteConnection(id string) error {
-	res, err := s.db.Exec(`DELETE FROM etl_connections WHERE id=?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM etl_connections WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.Exec(`DELETE FROM etl_connection_grants WHERE connection_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // References 返回文档中引用了该 ID（连接或转换）的定义名，删除前提示用。按 JSON 文本匹配。

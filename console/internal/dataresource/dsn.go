@@ -60,6 +60,8 @@ func mysqlDSN(r DataResource, password string) string {
 	cfg.Addr = net.JoinHostPort(strings.Trim(r.Host, "[]"), strconv.Itoa(r.Port))
 	cfg.DBName = r.DatabaseName
 	cfg.ParseTime = true
+	// 就地编辑以匹配行数判断并发冲突；匹配但值等价的 UPDATE 也应返回 1。
+	cfg.ClientFoundRows = true
 	// 默认关闭客户端拼参：走二进制协议预编译绑定，避免扩大转义边界依赖。
 	cfg.InterpolateParams = false
 	if r.SSLMode == "require" {

@@ -100,3 +100,34 @@ func TestDMConnectionRefusesUnenforceableSSL(t *testing.T) {
 		t.Fatalf("使用服务器策略应保留支持：%v", err)
 	}
 }
+
+func TestInvalidationRetainsLeasedHandleUntilRelease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "original.db")
+	p := NewPool(func(_ context.Context, id string) (Config, string, error) {
+		return Config{ID: id, DBType: "sqlite", Database: path}, "", nil
+	})
+	defer p.Close()
+	ctx, release := p.Lease(t.Context())
+	defer release()
+	old, err := p.Get(ctx, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "replacement.db")
+	p.Invalidate("c")
+	leased, err := p.Get(ctx, "c")
+	if err != nil || leased != old {
+		t.Fatalf("lease lost its original connection: %v", err)
+	}
+	if err := old.DB.PingContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next, err := p.Get(t.Context(), "c")
+	if err != nil || next == old {
+		t.Fatalf("new operation did not use updated config: %v", err)
+	}
+	release()
+	if err := old.DB.PingContext(t.Context()); err == nil {
+		t.Fatal("retired handle should close after the last lease")
+	}
+}

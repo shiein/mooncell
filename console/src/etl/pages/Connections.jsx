@@ -4,6 +4,7 @@ import { Icon, Btn, Spinner, Dialog, Field, Select, Badge, toast, confirmDialog 
 import { etlApi, loadCatalog } from '../api.js';
 import { forgetConnections } from '../components.jsx';
 import { fmtAgo } from '../util.js';
+import { listUsers } from '../../lib/api.js';
 
 const DIALECT_STYLE = {
   postgres: { short: 'PG', bg: 'var(--info-soft)', fg: 'var(--info)' },
@@ -14,9 +15,15 @@ const DIALECT_STYLE = {
 
 export function ConnectionsPage({ isAdmin }) {
   const [list, setList] = React.useState(null);
+  const [loadError, setLoadError] = React.useState('');
   const [editing, setEditing] = React.useState(null);
+  const [grantTarget, setGrantTarget] = React.useState(null);
   const [testing, setTesting] = React.useState({});
-  const load = React.useCallback(() => { forgetConnections(); etlApi.connections().then(setList).catch(() => setList([])); }, []);
+  const load = React.useCallback(() => {
+    forgetConnections();
+    setLoadError('');
+    etlApi.connections().then(setList).catch((err) => setLoadError(err.message));
+  }, []);
   React.useEffect(() => { load(); }, [load]);
 
   const test = async (c) => {
@@ -48,12 +55,13 @@ export function ConnectionsPage({ isAdmin }) {
         <span style={{ flex: 1 }}></span>
         {isAdmin ? <Btn variant="primary" icon="plus" onClick={() => setEditing({})}>新建连接</Btn> : null}
       </div>
-      {!list ? <div className="etl-list-empty" style={{ padding: 40 }}><Spinner /></div> : null}
-      {list && !list.length ? (
+      {loadError ? <div className="card card-pad" role="alert">{loadError} <Btn onClick={load}>重试</Btn></div> : null}
+      {!list && !loadError ? <div className="etl-list-empty" style={{ padding: 40 }}><Spinner /></div> : null}
+      {list && !list.length && !loadError ? (
         <div className="card etl-empty">
           <div style={{ display: 'inline-flex', padding: 14, borderRadius: 14, background: 'var(--info-soft)', color: 'var(--info)' }}><Icon name="database" size={22} /></div>
-          <h3>还没有连接</h3>
-          <p>支持 PostgreSQL、MySQL、达梦 DM8、KingbaseES。连接只用于数据集成，与「数据资源」互不影响。</p>
+          <h3>{isAdmin ? '还没有连接' : '暂无已授权的连接'}</h3>
+          <p>{isAdmin ? '支持 PostgreSQL、MySQL、达梦 DM8、KingbaseES。' : '可由管理员在此处为你分配连接权限。'}</p>
           {isAdmin ? <Btn variant="outline" icon="plus" style={{ marginTop: 14 }} onClick={() => setEditing({})}>新建连接</Btn> : null}
         </div>
       ) : null}
@@ -82,6 +90,7 @@ export function ConnectionsPage({ isAdmin }) {
                     <React.Fragment>
                       <Btn variant="ghost" size="sm" icon={testing[c.id] ? undefined : 'activity'} title="测试" disabled={testing[c.id]} onClick={() => test(c)}>{testing[c.id] ? <Spinner size={11} /> : null}</Btn>
                       <Btn variant="ghost" size="sm" icon="pencil" title="编辑" onClick={() => setEditing(c)}></Btn>
+                      <Btn variant="ghost" size="sm" icon="shield" title="连接授权" aria-label={`授权 ${c.name}`} onClick={() => setGrantTarget(c)} />
                       <Btn variant="ghost" size="sm" icon="trash" title="删除" onClick={() => del(c)}></Btn>
                     </React.Fragment>
                   ) : null}
@@ -92,7 +101,62 @@ export function ConnectionsPage({ isAdmin }) {
         </div>
       ) : null}
       {editing ? <ConnectionDialog initial={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} /> : null}
+      {grantTarget ? <ConnectionGrantsDialog connection={grantTarget} onClose={() => setGrantTarget(null)} /> : null}
     </div>
+  );
+}
+
+function ConnectionGrantsDialog({ connection, onClose }) {
+  const [users, setUsers] = React.useState(null);
+  const [grants, setGrants] = React.useState({});
+  const [error, setError] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+  React.useEffect(() => {
+    let alive = true;
+    Promise.all([listUsers(), etlApi.connectionGrants(connection.id)]).then(([all, modes]) => {
+      if (!Array.isArray(all)) throw new Error('读取用户失败');
+      if (alive) {
+        setUsers(all.filter((u) => u.role !== 'admin'));
+        setGrants(modes);
+      }
+    }).catch((err) => { if (alive) setError(err.message); });
+    return () => { alive = false; };
+  }, [connection.id]);
+
+  const save = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      const wanted = Object.fromEntries(users.filter((u) => grants[u.username])
+        .map((u) => [u.username, grants[u.username]]));
+      await etlApi.saveConnectionGrants(connection.id, wanted);
+      toast('连接授权已保存');
+      onClose();
+    } catch (err) {
+      setError(err.message);
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open title={`连接授权 · ${connection.name}`} onClose={onClose} noClose={saving}
+      desc="普通用户需同时有定义和连接权限。读写包含执行 SQL、表输出和清表。"
+      foot={<>
+        <Btn variant="ghost" disabled={saving} onClick={onClose}>取消</Btn>
+        <Btn variant="primary" disabled={saving || !users} onClick={save}>保存授权</Btn>
+      </>}>
+      {error ? <p role="alert" style={{ color: 'var(--error)' }}>{error}</p> : null}
+      {!users && !error ? <Spinner /> : null}
+      {users?.length === 0 ? <p>暂无普通用户</p> : null}
+      <div style={{ display: 'grid', gap: 8 }}>
+        {users?.map(({ username }) => (
+          <Field key={username} label={username}>
+            <Select value={grants[username] || 'none'} onChange={(mode) => setGrants((prev) => ({ ...prev, [username]: mode }))}
+              options={[{ value: 'none', label: '未授权' }, { value: 'read', label: '只读' }, { value: 'write', label: '读写' }]} />
+          </Field>
+        ))}
+      </div>
+    </Dialog>
   );
 }
 
@@ -139,7 +203,8 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
           <Field label="数据库类型">
             <Select value={f.dbType} onChange={(dbType) => {
               const d = dialects.find((x) => x.id === dbType);
-              set({ dbType, port: d ? d.defaultPort : f.port });
+              const sslMode = dbType === 'dm' ? 'disable' : dbType === 'mysql' && f.sslMode === 'verify-full' ? 'require' : f.sslMode;
+              set({ dbType, sslMode, port: d ? d.defaultPort : f.port });
             }} options={(dialects.length ? dialects : [{ id: 'postgres', label: 'PostgreSQL' }]).map((d) => ({ value: d.id, label: d.label }))} />
           </Field>
         </div>
@@ -164,6 +229,7 @@ function ConnectionDialog({ initial, onClose, onSaved }) {
             <Select value={f.sslMode || 'disable'} onChange={(sslMode) => set({ sslMode })} options={[
               { value: 'disable', label: isDM ? '由服务器决定' : '不加密' },
               ...(!isDM || unsupportedSSL ? [{ value: 'require', label: isDM ? '要求加密（不支持）' : '要求加密' }] : []),
+              ...(['postgres', 'kingbase'].includes(f.dbType) ? [{ value: 'verify-full', label: '校验证书及主机名' }] : []),
             ]} />
           </Field>
           <Field label="时区" hint="解释无时区的时间">

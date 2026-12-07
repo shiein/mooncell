@@ -111,14 +111,36 @@ func (s *Store) DeleteSchedule(id string) error {
 	return nil
 }
 
-// MarkFired 记录一次触发并写入下次触发时间（CAS：next_fire_at 必须仍是 expectNext，防止重复触发）。
-func (s *Store) MarkFired(id string, expectNext, firedAt, next int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE etl_schedules SET last_fire_at=?, next_fire_at=? WHERE id=? AND next_fire_at=?`, firedAt, next, id, expectNext)
+// ScheduleFire 描述一次触发及其预期的调度记录。
+type ScheduleFire struct {
+	Schedule Schedule
+	FiredAt  int64
+	Next     int64
+}
+
+// MarkFired 推进没有产生运行记录的调度（重叠跳过等）。
+func (s *Store) MarkFired(fire ScheduleFire) error {
+	return markFired(s.db, fire)
+}
+
+func markFired(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, fire ScheduleFire) error {
+	sc := fire.Schedule
+	res, err := db.Exec(`UPDATE etl_schedules SET last_fire_at=?, next_fire_at=?
+		WHERE id=? AND next_fire_at=? AND updated_at=? AND enabled=1`,
+		fire.FiredAt, fire.Next, sc.ID, sc.NextFireAt, sc.UpdatedAt)
 	if err != nil {
-		return false, err
+		return err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- 持久状态

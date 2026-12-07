@@ -29,6 +29,8 @@ systemd / pm2 / Tomcat 容器 / nginx 目录
 
 单机可同机部署;架构上一台 Console 天然支持管多台 Agent。设计细节见 [docs/deploy-platform-design-v1.md](docs/deploy-platform-design-v1.md)。
 
+数据资源的只读授权约束 Mooncell 工作台中的操作。配置只读资源时，请使用数据库侧仅授予所需读权限的账号，并限制该账号可调用的函数和外部连接能力。数据库本身负责限制其他客户端直连的权限。使用 PostgreSQL 或 Kingbase 时，可选用 `verify-full` 校验服务端证书及主机名，并为 Console 配置受信的 CA。
+
 ### 源码结构
 
 ```text

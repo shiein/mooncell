@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -87,7 +88,8 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 	for _, c := range structure.Columns {
 		colTypeMap[c.Name] = c.DataType
 	}
-	isPG := dbTypeOfAdapter(adapter) == DriverPostgreSQL
+	dbType := dbTypeOfAdapter(adapter)
+	isPG := dbType == DriverPostgreSQL
 
 	qual := qualifyTable(adapter, schema, table)
 	start := time.Now()
@@ -145,7 +147,7 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 			if !ok {
 				return nil, fmt.Errorf("第 %d 条更新缺少列 %s 的原值，请重新查询后再编辑", i+1, real)
 			}
-			onv, err := normalizeEditValueForCol(ov, colTypeMap[real])
+			onv, err := normalizeEditPredicate(ov, colTypeMap[real], dbType)
 			if err != nil {
 				return nil, fmt.Errorf("第 %d 条更新列 %s 原值: %w", i+1, col, err)
 			}
@@ -175,7 +177,10 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 		if err != nil {
 			return nil, adapter.NormalizeError(err).toError()
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("读取第 %d 条更新的匹配行数: %w", i+1, err)
+		}
 		if n == 0 {
 			return nil, fmt.Errorf("第 %d 条更新未命中行（数据可能已被他人修改，请重新查询）", i+1)
 		}
@@ -209,7 +214,7 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 			if !ok {
 				return nil, fmt.Errorf("第 %d 条删除缺少列 %s 的原值，请重新查询后再删除", i+1, col)
 			}
-			nv, err := normalizeEditValueForCol(val, column.DataType)
+			nv, err := normalizeEditPredicate(val, column.DataType, dbType)
 			if err != nil {
 				return nil, fmt.Errorf("第 %d 条删除列 %s: %w", i+1, col, err)
 			}
@@ -230,7 +235,10 @@ func applyRowEditsGuarded(ctx context.Context, adapter DataSourceAdapter, schema
 		if err != nil {
 			return nil, adapter.NormalizeError(err).toError()
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("读取第 %d 条删除的匹配行数: %w", i+1, err)
+		}
 		if n == 0 {
 			return nil, fmt.Errorf("第 %d 条删除未命中行（数据可能已被他人修改，请重新查询）", i+1)
 		}
@@ -272,7 +280,7 @@ func buildPKWhere(adapter DataSourceAdapter, primaryKeys []string, colTypes map[
 		if !ok {
 			return "", nil, fmt.Errorf("缺少主键值: %s", pk)
 		}
-		nv, err := normalizeEditValueForCol(val, colTypes[pk])
+		nv, err := normalizeEditPredicate(val, colTypes[pk], dbTypeOfAdapter(adapter))
 		if err != nil {
 			return "", nil, err
 		}
@@ -324,6 +332,20 @@ func resolveColumnName(structure ObjectStructure, name string) (string, error) {
 		return "", fmt.Errorf("未知列: %s", name)
 	}
 	return match, nil
+}
+
+func normalizeEditPredicate(v any, dataType, dbType string) (any, error) {
+	value, err := normalizeEditValueForCol(v, dataType)
+	if err != nil || value == nil || dbType != DriverMySQL || !strings.EqualFold(strings.TrimSpace(dataType), "float") {
+		return value, err
+	}
+	// 驱动将 FLOAT 读成 float32，JSON 按最短往返字符串保存。比较时用相同精度恢复，再以数值绑定。
+	switch value.(type) {
+	case string, int64, float64, float32:
+		return strconv.ParseFloat(fmt.Sprint(value), 32)
+	default:
+		return nil, fmt.Errorf("FLOAT 原值必须为数值")
+	}
 }
 
 func normalizeEditValue(v any) (any, error) {

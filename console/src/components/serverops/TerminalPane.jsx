@@ -31,6 +31,13 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
     let zmBridge;
     let ro;
     let fitTimers = [];
+    let notified = false;
+    let readyOnce = false;
+    const notifyDisconnected = (message) => {
+      if (notified) return;
+      notified = true;
+      onDisconnectedRef.current?.(message);
+    };
 
     const fitAndNotify = () => {
       if (disposed || !fitAddon || !term) return null;
@@ -159,6 +166,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === 'ready') {
+              readyOnce = true;
               setReady(true);
               setStatus('ready');
               // ready 后连接遮罩移除，必须再 fit 一次并通知远端 COLUMNS
@@ -169,8 +177,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
             } else if (msg.type === 'exit' || msg.type === 'error') {
               setStatus('closed');
               if (msg.message) term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
-              const cb = onDisconnectedRef.current;
-              cb && cb(msg);
+              notifyDisconnected(msg);
             }
           } catch (_) { /* ignore */ }
           return;
@@ -187,8 +194,7 @@ export function TerminalPane({ resourceId, sessionId, onDisconnected, zmodemMaxM
         if (disposed) return;
         setStatus('closed');
         setReady(false);
-        const cb = onDisconnectedRef.current;
-        cb && cb({ type: 'exit' });
+        notifyDisconnected({ type: readyOnce ? 'detached' : 'exit' });
       };
 
       ws.onerror = () => {

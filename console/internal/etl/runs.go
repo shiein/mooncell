@@ -29,7 +29,9 @@ type TriggerOptions struct {
 	User       string
 	ResumeOf   string
 	// Serial：同一定义的运行串行执行（调度重叠策略 queue）。
-	Serial bool
+	Serial       bool
+	scheduleFire *store.ScheduleFire
+	actor        *runActor
 }
 
 // runManager 负责运行的排队、并发上限、取消、事件广播与日志落库。
@@ -202,6 +204,10 @@ func (s *Service) Trigger(defID string, opts TriggerOptions) (store.Run, error) 
 		}
 	} else {
 		if def, err = s.st.GetDefinition(defID); err != nil {
+			if opts.scheduleFire != nil && errors.Is(err, store.ErrNotFound) {
+				sc := opts.scheduleFire.Schedule
+				return s.recordScheduledFailure(opts, store.Definition{ID: defID, Kind: sc.TargetKind, Name: sc.TargetName}, fmt.Errorf("调度目标不存在：%w", err))
+			}
 			return store.Run{}, err
 		}
 		snapshot, revision = def.Doc, def.Revision
@@ -209,16 +215,30 @@ func (s *Service) Trigger(defID string, opts TriggerOptions) (store.Run, error) 
 		if def.Kind == "workflow" {
 			collected, err := s.collectRefs(def.Doc)
 			if err != nil {
+				if opts.scheduleFire != nil && (errors.Is(err, store.ErrNotFound) || errors.Is(err, errInvalidScheduleDefinition)) {
+					return s.recordScheduledFailure(opts, def, err)
+				}
 				return store.Run{}, err
 			}
 			refs, _ = json.Marshal(collected)
 		}
 	}
 	params, _ := json.Marshal(orEmpty(opts.Params))
-	run, err := s.st.CreateRun(store.Run{
+	run := store.Run{
 		Kind: def.Kind, DefinitionID: def.ID, DefinitionName: def.Name, Revision: revision, Trigger: opts.Trigger,
 		ScheduleID: opts.ScheduleID, ResumeOf: opts.ResumeOf, Params: params, Snapshot: snapshot, Refs: refs, TriggeredBy: opts.User,
-	})
+	}
+	if err := s.authorizeRun(opts.actor, run); err != nil {
+		if opts.scheduleFire != nil && (errors.Is(err, errETLAccess) || errors.Is(err, store.ErrNotFound)) {
+			return s.recordScheduledFailure(opts, def, err)
+		}
+		return store.Run{}, err
+	}
+	if opts.scheduleFire != nil {
+		run, err = s.st.CreateScheduledRun(run, *opts.scheduleFire)
+	} else {
+		run, err = s.st.CreateRun(run)
+	}
 	if err != nil {
 		return run, err
 	}
@@ -236,6 +256,15 @@ func (s *Service) Trigger(defID string, opts TriggerOptions) (store.Run, error) 
 	s.execWG.Add(1)
 	go s.execute(ctx, a, opts, leave)
 	return run, nil
+}
+
+func (s *Service) recordScheduledFailure(opts TriggerOptions, def store.Definition, cause error) (store.Run, error) {
+	params, _ := json.Marshal(orEmpty(opts.Params))
+	return s.st.CreateScheduledRun(store.Run{
+		Kind: def.Kind, DefinitionID: def.ID, DefinitionName: def.Name, Revision: def.Revision,
+		Trigger: opts.Trigger, ScheduleID: opts.ScheduleID, TriggeredBy: opts.User, Params: params,
+		Snapshot: def.Doc, Status: store.RunFailed, Error: cause.Error(),
+	}, *opts.scheduleFire)
 }
 
 func orEmpty(m map[string]core.Value) map[string]core.Value {
@@ -284,6 +313,12 @@ func (s *Service) execute(ctx context.Context, a *activeRun, opts TriggerOptions
 	}
 	defer func() { <-s.runs.sem }()
 
+	if err := s.authorizeRun(opts.actor, a.run); err != nil {
+		s.finish(a, store.RunFailed, err)
+		return
+	}
+	ctx, releaseConnectionLease := s.pool.Lease(ctx)
+	defer releaseConnectionLease()
 	if err := s.st.StartRun(a.run.ID); err != nil {
 		s.finish(a, store.RunFailed, err)
 		return
@@ -470,11 +505,13 @@ type runRef struct {
 }
 
 // collectRefs 收集作业定义引用的全部定义文档（含被引作业的传递引用）。
+var errInvalidScheduleDefinition = errors.New("作业定义无法解析")
+
 func (s *Service) collectRefs(doc json.RawMessage) (map[string]runRef, error) {
 	out := map[string]runRef{}
 	wf, err := workflow.Decode(doc)
 	if err != nil {
-		return nil, err // 与执行时同样的解码失败，尽早暴露
+		return nil, fmt.Errorf("%w：%v", errInvalidScheduleDefinition, err)
 	}
 	queue := workflow.CollectRefs(wf)
 	for len(queue) > 0 {
@@ -491,7 +528,7 @@ func (s *Service) collectRefs(doc json.RawMessage) (map[string]runRef, error) {
 		if d.Kind == "workflow" { // 传递引用（嵌套作业项声明 Refs 时生效）
 			sub, err := workflow.Decode(d.Doc)
 			if err != nil {
-				return nil, fmt.Errorf("解析作业引用的定义失败（%s）：%w", d.Name, err)
+				return nil, fmt.Errorf("%w（%s）：%v", errInvalidScheduleDefinition, d.Name, err)
 			}
 			queue = append(queue, workflow.CollectRefs(sub)...)
 		}
@@ -1044,7 +1081,8 @@ func (h *hub) close() {
 // ---------------------------------------------------------------- 调度触发
 
 // fireSchedule 按重叠策略创建运行。
-func (s *Service) fireSchedule(ctx context.Context, sc store.Schedule, firedAt time.Time) error {
+func (s *Service) fireSchedule(ctx context.Context, fire store.ScheduleFire) error {
+	sc := fire.Schedule
 	if s.isDraining() {
 		return errors.New("Console 正在升级，本次触发跳过")
 	}
@@ -1057,15 +1095,19 @@ func (s *Service) fireSchedule(ctx context.Context, sc store.Schedule, firedAt t
 	case "queue":
 		if active > 1 { // 至多 1 个运行中 + 1 个排队
 			log.Printf("[etl] 调度「%s」：已有运行与排队，本次跳过", sc.Name)
-			return nil
+			return s.st.MarkFired(fire)
 		}
 	default: // skip
 		if active > 0 {
 			log.Printf("[etl] 调度「%s」：上一次运行尚未结束，本次跳过", sc.Name)
-			return nil
+			return s.st.MarkFired(fire)
 		}
 	}
-	_, err = s.Trigger(sc.TargetID, TriggerOptions{Trigger: "schedule", ScheduleID: sc.ID, Params: sc.Params,
-		User: "调度:" + sc.Name, Serial: sc.Overlap == "queue"})
+	opts := TriggerOptions{Trigger: "schedule", ScheduleID: sc.ID, Params: sc.Params,
+		User: "调度:" + sc.Name, Serial: sc.Overlap == "queue", scheduleFire: &fire}
+	if s.userRole != nil {
+		opts.actor = &runActor{user: sc.CreatedBy}
+	}
+	_, err = s.Trigger(sc.TargetID, opts)
 	return err
 }

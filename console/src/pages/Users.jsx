@@ -285,7 +285,7 @@ function CreateUserDialog({ open, onClose, onCreated, apps, etlOn }) {
         <Field label="授权访问的应用" hint="可多选;未选则登录后看不到任何应用">
           <AppPicker apps={apps} selected={appIds} onChange={setAppIds} />
         </Field>
-        <Field label="数据资源授权" hint="只读须该资源最近测试通过只读事务认证。PostgreSQL/Kingbase 可见范围为整个库的所有 schema，实际权限由数据库账号决定；推荐资源使用只读账号">
+        <Field label="数据资源授权" hint="只读需通过事务认证，并使用数据库侧仅授予所需读权限的账号。Mooncell 的授权范围仅限工作台，账号及函数权限由数据库控制。">
           <DataResourceGrantPicker resources={resources} grants={drGrants} onChange={setDrGrants} />
         </Field>
         {etlOn ? (
@@ -362,7 +362,7 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn }) {
         <Field label="授权访问的应用">
           <AppPicker apps={apps} selected={appIds} onChange={setAppIds} />
         </Field>
-        <Field label="数据资源授权" hint="只读须该资源最近测试通过只读事务认证。PostgreSQL/Kingbase 可见范围为整个库的所有 schema，实际权限由数据库账号决定；推荐资源使用只读账号">
+        <Field label="数据资源授权" hint="只读需通过事务认证，并使用数据库侧仅授予所需读权限的账号。Mooncell 的授权范围仅限工作台，账号及函数权限由数据库控制。">
           <DataResourceGrantPicker resources={resources} grants={drGrants} onChange={setDrGrants} />
         </Field>
         {etlOn ? (

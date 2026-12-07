@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 
 // 数据集成定义级授权（P3.16）：use=只读+运行 / edit=可写 / 无授权=入口隐藏+403。
 const ADMIN = { user: 'admin', pass: '1qaz@WSX' };
@@ -30,6 +31,42 @@ async function setEtlGrants(page, username, grants) {
   const resp = await page.request.put(`/api/users/${encodeURIComponent(username)}`, { data: { etlGrants: grants } });
   expect(resp.ok()).toBeTruthy();
 }
+
+test('连接授权由管理员分配，普通编辑者只看到获准的连接', async ({ page, browser }) => {
+  await loginAs(page, ADMIN.user, ADMIN.pass);
+  const plan = await makePipeline(page, '连接授权测试');
+  const username = 'e2e-connection-editor';
+  const password = randomUUID();
+  const user = await page.request.post('/api/users', { data: {
+    username, password, etlGrants: [{ definitionId: plan.id, accessMode: 'edit' }],
+  } });
+  expect(user.ok()).toBeTruthy();
+  for (const name of ['获准连接', '未授权连接']) {
+    const result = await page.request.post('/api/etl/connections', { data: {
+      name, dbType: 'postgres', host: '127.0.0.1', port: 1, database: 'fixture', username: 'fixture', password: randomUUID(),
+    } });
+    expect(result.ok(), await result.text()).toBeTruthy();
+  }
+  await page.getByRole('navigation').getByRole('button', { name: '数据集成' }).click();
+  await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.getByRole('button', { name: '授权 获准连接' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('combobox').selectOption('read');
+  await dialog.getByRole('button', { name: '保存授权' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const context = await browser.newContext();
+  const editor = await context.newPage();
+  try {
+    await loginAs(editor, username, password);
+    const result = await editor.request.get('/api/etl/connections');
+    expect(result.ok()).toBeTruthy();
+    const { connections } = await result.json();
+    expect(connections.map(({ name }) => name)).toEqual(['获准连接']);
+  } finally {
+    await context.close();
+  }
+});
 
 test('定义级授权：use 只读可运行、edit 可写、无授权隐藏且 403', async ({ page, browser }) => {
   await loginAs(page, ADMIN.user, ADMIN.pass);

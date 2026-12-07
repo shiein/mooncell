@@ -25,6 +25,7 @@ type Session struct {
 	CreatedAt      time.Time
 	ExpiresAt      time.Time // 绝对过期（max session hours）
 	IdleTimeout    time.Duration
+	KeepAlive      bool // 已建立 PTY 时，以所属 Mooncell 登录会话为上限
 	// 创建会话时客户端声明的 PTY 尺寸，terminal WS 首帧使用。
 	InitialCols     int
 	InitialRows     int
@@ -331,23 +332,6 @@ func (m *SessionManager) get(sessionID, username, resourceID, loginSessionID str
 	return s
 }
 
-func (m *SessionManager) FindReusable(username, resourceID, loginSessionID string) *Session {
-	m.mu.Lock()
-	var candidates []*Session
-	for _, s := range m.sessions {
-		if !s.closed.Load() && s.Username == username && s.ResourceID == resourceID && s.LoginSessionID == loginSessionID {
-			candidates = append(candidates, s)
-		}
-	}
-	m.mu.Unlock()
-	for _, c := range candidates {
-		if valid := m.GetForLogin(c.ID, username, resourceID, loginSessionID); valid != nil {
-			return valid
-		}
-	}
-	return nil
-}
-
 // ReapTimedOut 关闭所有绝对过期或 idle 超时的会话，返回关闭数量。
 // 由 Service 后台周期调用，不依赖后续 API 访问才触发回收。
 func (m *SessionManager) ReapTimedOut() int {
@@ -368,6 +352,14 @@ func (m *SessionManager) ReapTimedOut() int {
 
 // isTimedOut 判断绝对过期或 idle 超时（持锁外可读原子字段）。
 func (s *Session) isTimedOut(now time.Time) bool {
+	if s.KeepAlive {
+		s.mu.Lock()
+		attached := s.sshSession != nil
+		s.mu.Unlock()
+		if attached {
+			return false
+		}
+	}
 	if now.After(s.ExpiresAt) {
 		return true
 	}
@@ -404,6 +396,16 @@ func (m *SessionManager) CloseAll() {
 // Close 关闭 SSH/SFTP 并注销。可重复调用。
 func (s *Session) Close() {
 	s.closeIfTerminal(nil)
+}
+
+func (s *Session) detachTerminal(terminal *ssh.Session) {
+	s.mu.Lock()
+	if s.sshSession == terminal {
+		s.sshSession = nil
+		s.Touch()
+	}
+	s.mu.Unlock()
+	_ = terminal.Close()
 }
 
 // closeIfTerminal 只允许当前 PTY 的退出关闭整个会话；nil 表示显式关闭会话。

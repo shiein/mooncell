@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -394,6 +395,58 @@ func TestWorkspaceClosePreservesSessionPoolUntilLoginInvalidation(t *testing.T) 
 	svc.InvalidateLoginSession("login-a")
 	if _, err := pool.GetSessionDB("res-lease", "login-a"); err == nil {
 		t.Fatal("登录会话失效后必须关闭内存连接租约")
+	}
+}
+
+func TestUnverifiedReplacementKeepsWorkspaceTransaction(t *testing.T) {
+	svc := NewService(testDB(t))
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	const id, user, login = "fixture-db", "admin", "fixture-login"
+	res := DataResource{ID: id, Name: "fixture", DBType: DriverPostgreSQL, Host: "127.0.0.1", Port: port, DatabaseName: "fixture", Username: "fixture", SSLMode: "disable"}
+	if err := CreateDataResource(svc.db, res); err != nil {
+		t.Fatal(err)
+	}
+	db, adapter := openTestSQLite(t)
+	defer svc.pools.CloseAll()
+	svc.pools.pools[sessionPoolKey(id, login)] = poolEntry{db: db, resourceID: id, username: user, loginSessionID: login}
+	ws := svc.workspaces.CreateWorkspaceForSession(id, user, login, adapter, false)
+	if _, err := db.Exec("CREATE TABLE fixture_tx (id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.workspaces.SetAutoCommit(ws, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.workspaces.ExecuteInWorkspace(t.Context(), ws, "INSERT INTO fixture_tx VALUES (1)", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	r := WithSession(httptest.NewRequest("POST", "/", strings.NewReader(`{"password":"fixture-unverified"}`)), user, "admin", login)
+	r.SetPathValue("id", id)
+	w := httptest.NewRecorder()
+	svc.CreateWorkspaceHandler(w, r)
+	if w.Code != http.StatusBadRequest || ws.isClosed() || ws.TxState != TxActive {
+		t.Fatalf("failed replacement affected open transaction: status=%d tx=%s", w.Code, ws.TxState)
+	}
+	if current, err := svc.pools.GetSessionDB(id, login); err != nil || current != db {
+		t.Fatalf("previous connection not retained: %v", err)
+	}
+	if _, err := svc.workspaces.CommitWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMySQLFloatPredicateUsesStoredPrecision(t *testing.T) {
+	got, err := normalizeEditPredicate(json.Number("1.1"), "FLOAT", DriverMySQL)
+	if err != nil || got != float64(float32(1.1)) {
+		t.Fatalf("expected exact FLOAT storage value, got %v, %v", got, err)
+	}
+	got, err = normalizeEditPredicate(json.Number("1.50"), "DECIMAL", DriverMySQL)
+	if err != nil || got != "1.50" {
+		t.Fatalf("DECIMAL must keep exact text, got %v, %v", got, err)
 	}
 }
 

@@ -61,6 +61,13 @@ func Migrate(db *sql.DB) error {
 			last_test_at   INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_etl_connections_name ON etl_connections(LOWER(name));
+		CREATE TABLE IF NOT EXISTS etl_connection_grants (
+			connection_id TEXT NOT NULL,
+			username TEXT NOT NULL,
+			access_mode TEXT NOT NULL CHECK(access_mode IN ('read','write')),
+			PRIMARY KEY (connection_id, username)
+		);
+		CREATE INDEX IF NOT EXISTS idx_etl_connection_grants_user ON etl_connection_grants(username);
 
 		CREATE TABLE IF NOT EXISTS etl_grants (
 			username      TEXT NOT NULL,

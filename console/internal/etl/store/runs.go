@@ -85,21 +85,48 @@ func scanRun(sc interface{ Scan(...any) error }) (Run, error) {
 
 // CreateRun 新建 queued 状态的运行。
 func (s *Store) CreateRun(r Run) (Run, error) {
+	return createRun(s.db, r)
+}
+
+// CreateScheduledRun makes advancing the schedule and recording its run one transaction.
+func (s *Store) CreateScheduledRun(r Run, fire ScheduleFire) (Run, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return r, err
+	}
+	defer tx.Rollback()
+	if err := markFired(tx, fire); err != nil {
+		return r, err
+	}
+	r, err = createRun(tx, r)
+	if err != nil {
+		return r, err
+	}
+	return r, tx.Commit()
+}
+
+func createRun(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, r Run) (Run, error) {
 	if r.ID == "" {
 		r.ID = NewID("run_")
 	}
-	r.Status = RunQueued
 	r.QueuedAt = now()
+	if r.Status == RunFailed {
+		r.FinishedAt = r.QueuedAt
+	} else {
+		r.Status = RunQueued
+	}
 	if len(r.Params) == 0 {
 		r.Params = json.RawMessage("{}")
 	}
 	if len(r.Refs) == 0 {
 		r.Refs = json.RawMessage("{}")
 	}
-	_, err := s.db.Exec(`INSERT INTO etl_runs (id, kind, definition_id, definition_name, revision, trigger, schedule_id, resume_of, status,
-		params_json, snapshot_json, refs_json, triggered_by, queued_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := db.Exec(`INSERT INTO etl_runs (id, kind, definition_id, definition_name, revision, trigger, schedule_id, resume_of, status,
+		params_json, snapshot_json, refs_json, triggered_by, queued_at, error, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.Kind, r.DefinitionID, r.DefinitionName, r.Revision, r.Trigger, r.ScheduleID, r.ResumeOf, r.Status,
-		string(r.Params), string(r.Snapshot), string(r.Refs), r.TriggeredBy, r.QueuedAt)
+		string(r.Params), string(r.Snapshot), string(r.Refs), r.TriggeredBy, r.QueuedAt, r.Error, r.FinishedAt)
 	return r, err
 }
 

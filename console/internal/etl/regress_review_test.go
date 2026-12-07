@@ -48,7 +48,14 @@ func TestRegressQueueWaitsForInflightRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitRun(t, s, manual.ID, running)
-	if err := s.fireSchedule(context.Background(), store.Schedule{ID: "sc", TargetID: def.ID, Overlap: "queue", Name: "q"}, time.Now()); err != nil {
+	now := time.Now()
+	sc, err := s.st.SaveSchedule(store.Schedule{TargetID: def.ID, Overlap: "queue", Name: "q",
+		Cron: "@daily", Enabled: true, NextFireAt: now.Add(time.Hour).UnixMilli()}, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.fireSchedule(context.Background(), store.ScheduleFire{Schedule: sc, FiredAt: now.UnixMilli(),
+		Next: now.Add(24 * time.Hour).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
 	var queued store.Run

@@ -31,12 +31,15 @@ type Config struct {
 	Database      string  `json:"database"`
 	DefaultSchema string  `json:"defaultSchema"`
 	Username      string  `json:"username"`
-	SSLMode       string  `json:"sslMode"` // disable | require
+	SSLMode       string  `json:"sslMode"` // disable | require | verify-full (PostgreSQL / Kingbase)
 	Options       Options `json:"options"`
 }
 
 // ValidateSSLMode 校验连接可兑现的 SSL 策略。
 func ValidateSSLMode(dbType, mode string) error {
+	if mode == "verify-full" && (dbType == "postgres" || dbType == "kingbase") {
+		return nil
+	}
 	if mode != "" && mode != "disable" && mode != "require" {
 		return fmt.Errorf("SSL 模式无效")
 	}

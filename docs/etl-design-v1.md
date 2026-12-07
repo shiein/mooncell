@@ -511,17 +511,18 @@ type Dialect interface {
 | 方法 路径 | 说明 | 普通用户 |
 |---|---|---|
 | `GET overview` · `GET catalog` | 概览（按授权过滤）· 组件 / 函数 / 方言目录 | 授权项可见 |
-| `GET connections` · `GET connections/{id}` | 连接列表 / 详情（`SecretCipher` 永不序列化，`hasPassword` 布尔代替） | 只读元数据 |
+| `GET connections` · `GET connections/{id}` | 连接列表 / 详情（`SecretCipher` 永不序列化，`hasPassword` 布尔代替） | `edit` 且持有对应连接授权 |
 | `POST/PUT/DELETE connections` · `POST …/test` | 连接 CRUD 与测试 | admin 专属 |
-| `GET connections/{id}/schemas` · `…/tables?schema=` · `…/columns?schema=&table=` | 设计器选择器（活库元数据，只读） | 任一授权即可 |
+| `GET/PUT connections/{id}/grants` | 查看或修改连接的只读、读写授权 | admin 专属 |
+| `GET connections/{id}/schemas` · `…/tables?schema=` · `…/columns?schema=&table=` | 设计器选择器（活库元数据，只读） | `edit` 且持有对应连接授权 |
 | `GET definitions` | 列表（每项带 `access`） | 仅授权定义 |
 | `POST definitions` · `POST definitions/import*` | 新建 / 导入 | admin 专属 |
 | `GET/PUT/DELETE definitions/{id}` · `POST …/duplicate` | 定义 CRUD（PUT 带 `revision` 乐观锁） | `use` 可读；其余 `edit` |
 | `GET definitions/{id}/versions` · `POST …/versions/{rev}/restore` | 历史版本 | 读 `use` / 恢复 `edit` |
 | `GET definitions/{id}/export` | 导出 JSON 包（`format=mooncell-etl-export`；凭据不随包） | `use` |
-| `POST definitions/validate` | 编译：问题列表 + 每条连线的 schema | 任一授权 |
-| `POST pipelines/preview` | 数据预览（真实执行读，等价任意连接读权限） | 任一 `edit` 授权 |
-| `POST definitions/{id}/run` | 手动运行（参数覆盖） | `use` |
+| `POST definitions/validate` | 编译：问题列表 + 每条连线的 schema | `edit` 且持有文档使用的连接授权 |
+| `POST pipelines/preview` | 数据预览（真实执行读） | `edit` 且持有文档使用的连接授权 |
+| `POST definitions/{id}/run` | 手动运行（参数覆盖） | `use`，并核验引用定义及连接权限 |
 | `GET runs` · `GET runs/{id}` · `GET runs/{id}/logs` · `GET runs/{id}/events` | 运行记录与实时事件 | `use`（按定义过滤） |
 | `POST runs/{id}/cancel` · `POST runs/{id}/resume` | 取消 / 续跑 | `use`（按运行所属定义） |
 | `GET/POST schedules` · `PUT/DELETE schedules/{id}` · `GET schedules/preview?cron=&tz=` | 调度（列表按授权过滤并带 `access`） | 读 `use` / 写 `edit` |
@@ -557,13 +558,14 @@ src/etl/
 
 * **定义级授权（P3.16）**：`etl_grants(username, definition_id, access_mode)`，模式 `use`/`edit`；`admin` 隐式全量不落库。
   * `use`：查看定义与历史版本、运行/取消/续跑、查看运行记录与日志、导出。
-  * `edit`：`use` 之上再加保存/删除/复制/恢复版本、维护调度；数据预览要求持有任一 `edit`（可改定义者即可经任意连接读数据，属有意边界）。
+  * `edit`：`use` 之上再增加保存、删除、复制、恢复版本和维护调度。数据预览同时要求定义编辑和所用连接的授权。
   * 列表接口只回授权项；单条操作未授权统一 `403`。撤销授权即时生效（下次请求即拒绝，会话不缓存）。
   * 用户管理页按定义下发授权（`etlGrants` 随用户创建/编辑同事务提交；删除用户/定义级联清理）。`features.etl` 仅对 admin 或持有任一授权的普通用户下发 `true`，导航与路由据此 fail-closed。
   * 非管理员复制定义得到的副本自动授予本人 `edit`（否则复制完立刻无权查看）；新建与导入仍为 admin 专属。
   * **引用授权边界（R1-m4）**：`DELETE definitions/{id}?force=1` 删除仍被引用的定义时，非管理员必须对**每一个**引用方持有 `edit`，缺一即 403 且不删；保存作业定义时解码 `CollectRefs`，非管理员引用的每条 pipeline/workflow 须 ≥`use`，防止把未授权定义偷渡进执行路径。概览（overview）对非管理员：definitions/recent runs/active 全部按授权过滤（recent 在 SQL 层、LIMIT 之前过滤），`connections` 恒为 0；取消与续跑运行均写审计（含操作人与定义名）。
-* **连接凭据**：`SecretCipher` 永不出 API（`json:"-"`），`hasPassword` 布尔代替；连接的新建/修改/删除/测试 admin 专属；schemas/tables/columns 活库元数据浏览对任一授权用户开放（只读，供设计器选择器用）。
-* SQL 由管理员编写、在管理员配置的连接上执行——这是产品能力而非注入面；但**变量值进入 SQL 一律走绑定参数**，文本替换仅限白名单格式。
+* **连接授权**：管理员在「数据集成 → 连接」按用户分配只读或读写。只读用于表输入、数据库查询和 SQL 取值。表输出、更新、删除和 SQL 执行等节点需要读写授权，其中可能包含 DDL、DML 和清表。应用升级后，普通用户原有定义授权仍保留，相应连接需显式授权。定时任务按创建者当前权限运行。
+* **连接凭据**：API 只返回 `hasPassword`，连接配置及测试由管理员管理。只读用途建议配置专用的低权限数据库账号，限制可调用的函数和外部连接能力。PostgreSQL 和 Kingbase 支持 `verify-full`。
+* SQL 参数由驱动绑定。管理员可在定义中使用 `#{}` 标识符替换，普通用户编辑或运行的 SQL 使用固定的表名和模式名。
 * **文件根边界（R1-B1）**：`[etl] file_root` 是文件类步骤的唯一可访问目录，默认 `<数据库目录>/etl-files`，启动时创建为 `0750`。`csv_input`/`csv_output` 的 `path` 一律解释为 `file_root` 下的相对路径：绝对路径、含 `..` 越界、解析符号链接后落在根外（对 output 校验父目录与已存在的目标文件本身）——编译期与运行期双重拒绝，对管理员同样生效；运行环境缺 `file_root` 时文件步骤 fail-closed。由此普通用户即使持有 `edit` 也只能读写这一受控目录，无法经预览/运行读写 `mooncell-etl.key` 等任意文件。
 * **HTTP 出方向防护（R1-m3）**：`http_input`、`http`、`notify` 走 `core.GuardedHTTPClient`——`DialContext` 先解析主机、逐个校验 IP，再复查连接对端地址，默认拒绝回环（127.0.0.0/8、::1）、链路本地（169.254.0.0/16、fe80::/10）与未指定地址（0.0.0.0/::），防 DNS 重绑定与 302 跳转绕过；私有网段放行（内网接口调用是正当场景）。`[etl] http_allow_loopback = true` 可放开回环，供确有需要的部署。
 * 审计：连接增删改、定义保存/删除/复制/导入导出/恢复版本、手动运行/取消/续跑、调度增删改写入现有审计日志（`数据集成·…`）；授权变更走用户管理的创建/编辑审计。

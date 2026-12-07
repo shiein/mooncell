@@ -79,9 +79,8 @@ func (s *Service) snapshotAccessGeneration(username, loginSessionID, resourceID 
 	}
 }
 
-func (s *Service) accessGenerationCurrent(want accessGeneration, username, loginSessionID, resourceID string) bool {
-	s.generationMu.Lock()
-	defer s.generationMu.Unlock()
+// accessGenerationMatches 由持有 generationMu 的调用方使用。
+func (s *Service) accessGenerationMatches(want accessGeneration, username, loginSessionID, resourceID string) bool {
 	return s.loginGen[loginSessionID] == want.login &&
 		s.userGen[username] == want.user &&
 		s.grantGen[dataResourceGrantKey(username, resourceID)] == want.grant &&
@@ -94,13 +93,10 @@ func (s *Service) createWorkspaceIfCurrent(
 ) (*Workspace, bool) {
 	s.generationMu.Lock()
 	defer s.generationMu.Unlock()
-	if s.loginGen[loginSessionID] != want.login ||
-		s.userGen[username] != want.user ||
-		s.grantGen[dataResourceGrantKey(username, resourceID)] != want.grant ||
-		s.credentialGen[dataResourceGrantKey(loginSessionID, resourceID)] != want.credential {
+	if !s.accessGenerationMatches(want, username, loginSessionID, resourceID) {
 		return nil, false
 	}
-	return s.workspaces.CreateWorkspaceForSession(resourceID, username, loginSessionID, adapter, readOnly), true
+	return s.workspaces.createWorkspaceForCredential(resourceID, username, loginSessionID, adapter, readOnly, want.credential), true
 }
 
 func (s *Service) bumpLoginGeneration(loginSessionID string) {
@@ -130,13 +126,19 @@ func (s *Service) bumpGrantGeneration(username, resourceID string) {
 	s.generationMu.Unlock()
 }
 
-func (s *Service) bumpCredentialGeneration(loginSessionID, resourceID string) {
+// advanceCredentialGeneration 在通过数据库认证后才推进凭据代次。
+func (s *Service) advanceCredentialGeneration(want *accessGeneration, username, loginSessionID, resourceID string) bool {
 	s.generationMu.Lock()
+	defer s.generationMu.Unlock()
+	if !s.accessGenerationMatches(*want, username, loginSessionID, resourceID) {
+		return false
+	}
 	if s.credentialGen == nil {
 		s.credentialGen = map[string]uint64{}
 	}
 	s.credentialGen[dataResourceGrantKey(loginSessionID, resourceID)]++
-	s.generationMu.Unlock()
+	want.credential++
+	return true
 }
 
 // auditLog 记录审计（如果回调已设置）。
@@ -248,17 +250,13 @@ func (s *Service) InvalidateLoginSession(loginSessionID string) {
 	}
 }
 
-// InvalidateLoginSessionResource 用于同一登录会话显式输入新密码重连。
-func (s *Service) InvalidateLoginSessionResource(loginSessionID, resourceID string) {
-	s.bumpCredentialGeneration(loginSessionID, resourceID)
+// retireWorkspaceCredentials 只使已替换代次的工作台失效，保留新池和新工作台。
+func (s *Service) retireWorkspaceCredentials(loginSessionID, resourceID string, generation uint64) {
 	s.invalidateImports(func(session *ImportSession) bool {
 		return session.LoginSessionID == loginSessionID && session.ResourceID == resourceID
 	})
 	if s.workspaces != nil {
-		s.workspaces.InvalidateLoginSessionResource(loginSessionID, resourceID)
-	}
-	if s.pools != nil {
-		s.pools.CloseSessionDB(resourceID, loginSessionID)
+		s.workspaces.invalidatePreviousCredentials(loginSessionID, resourceID, generation)
 	}
 }
 

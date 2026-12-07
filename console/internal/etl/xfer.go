@@ -201,8 +201,18 @@ func (h *handlers) exportDefinition(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	connByID := map[string]store.Connection{}
+	var grants map[string]string
+	if !isAdmin(r) {
+		grants, err = h.s.st.GrantedConnections(userOf(r))
+		if err != nil {
+			failErr(w, err)
+			return
+		}
+	}
 	for _, c := range conns {
-		connByID[c.ID] = c
+		if grants == nil || grants[c.ID] != "" {
+			connByID[c.ID] = c
+		}
 	}
 	doc, stripped := stripExportSecrets(d.Doc)
 	out := exportDoc{

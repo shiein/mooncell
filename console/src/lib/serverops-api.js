@@ -1,5 +1,5 @@
 // 服务器运维 API 客户端。
-// 密码只经 createSession 传给 Console 的会话内存租约，不得写入 URL / localStorage。
+// 密码仅作为创建会话的 POST 请求体发送；本地保存由独立的加密模块负责。
 
 async function jsonFetch(url, opts = {}) {
   const r = await fetch(url, { credentials: 'same-origin', ...opts });
@@ -67,11 +67,11 @@ export async function confirmHostKey(id, { algorithm, sha256, updatedAt }) {
  * 创建或复用 SSH 会话。password 为空时由服务端尝试当前登录会话的内存凭据租约。
  * PASSWORD_REQUIRED 返回 428，不会触发全局 401 退出。
  */
-export async function createServerSession(resourceId, { password, cols, rows }) {
+export async function createServerSession(resourceId, { password, keepAlive, cols, rows }) {
   return jsonFetch(`/api/server-resources/${encodeURIComponent(resourceId)}/sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password, cols: cols || 120, rows: rows || 36 }),
+    body: JSON.stringify({ password, keepAlive, cols: cols || 120, rows: rows || 36 }),
   });
 }
 

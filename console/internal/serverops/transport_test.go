@@ -76,7 +76,7 @@ func TestDialSSHBoundsHandshake(t *testing.T) {
 	}
 }
 
-func TestReplacingTerminalKeepsSharedSSHConnection(t *testing.T) {
+func TestTerminalDetachKeepsSSHConnectionAndRejectsSecondPTY(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -134,8 +134,12 @@ func TestReplacingTerminalKeepsSharedSSHConnection(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	session := &Session{ID: "s", ResourceID: "r", Username: "op", LoginSessionID: "login",
-		client: client, ctx: ctx, cancel: cancel, ExpiresAt: time.Now().Add(time.Hour)}
+		client: client, ctx: ctx, cancel: cancel, ExpiresAt: time.Now().Add(time.Hour), KeepAlive: true}
 	s.sess.Register(session)
+	afterLimit := time.Now().Add(2 * time.Hour)
+	if !session.isTimedOut(afterLimit) {
+		t.Fatal("SSH 会话在终端打开前仍应过期")
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = WithSession(r, "op", "admin", "login")
 		r.SetPathValue("id", session.ResourceID)
@@ -153,35 +157,50 @@ func TestReplacingTerminalKeepsSharedSSHConnection(t *testing.T) {
 			t.Fatalf("期望 %s，收到 %q (%v)", want, frame, err)
 		}
 	}
-	openTab := func() *websocket.Conn {
+	openTab := func(want string) *websocket.Conn {
 		t.Helper()
 		tab, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = tab.CloseNow() })
-		readControl(tab, "ready")
+		readControl(tab, want)
 		return tab
 	}
-	first := openTab()
-	second := openTab()
-	if _, _, err := first.Read(wsCtx); err == nil {
-		t.Fatal("被替换的终端应关闭")
-	}
-	if err := second.Write(wsCtx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+	first := openTab("ready")
+	_ = openTab("error")
+	if err := first.Write(wsCtx, websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
 		t.Fatal(err)
 	}
-	readControl(second, "pong")
+	readControl(first, "pong")
+	if session.isTimedOut(afterLimit) {
+		t.Fatal("保活终端被 SSH 自身的绝对期限关闭")
+	}
+	_ = first.CloseNow()
+	for !session.isTimedOut(afterLimit) {
+		select {
+		case <-wsCtx.Done():
+			t.Fatal("终端断开后 PTY 未释放")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 	if session.closed.Load() {
-		t.Fatal("旧终端退出关闭了共享 SSH 连接")
+		t.Fatal("终端连接中断不应关闭 SSH 连接")
 	}
-	if err := second.Write(wsCtx, websocket.MessageText, []byte(`{"type":"close"}`)); err != nil {
-		t.Fatal(err)
-	}
+	reconnected := openTab("ready")
+	s.InvalidateLoginSession(session.LoginSessionID)
 	select {
 	case <-session.ctx.Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("当前终端退出后未回收会话")
+		t.Fatal("Mooncell 登录退出后未回收保活会话")
+	}
+	for {
+		if _, _, err := reconnected.Read(wsCtx); err != nil {
+			if wsCtx.Err() != nil {
+				t.Fatal("Mooncell 登录退出后未关闭终端")
+			}
+			break
+		}
 	}
 }
 
@@ -599,7 +618,7 @@ func TestTerminalWSAllowsFramesOver32KiBAndEvictsDeadSession(t *testing.T) {
 	}
 	defer tab2.CloseNow()
 	_, _, _ = tab2.Read(wsCtx)
-	if s.sess.FindReusable("op", "r_dead", "login_dead") != nil {
+	if s.sess.GetForLogin(deadSess.ID, "op", "r_dead", "login_dead") != nil {
 		t.Fatal("dead session should be evicted when client.NewSession() fails")
 	}
 }

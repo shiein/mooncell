@@ -119,17 +119,13 @@ func (s *Service) CreateWorkspaceHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer s.pools.EndOperation(id)
-	if body.Password != "" {
-		// 显式输入新密码只替换当前登录会话的租约，不影响同账号其它浏览器。
-		s.InvalidateLoginSessionResource(loginSessionID, id)
-	}
 	generation := s.snapshotAccessGeneration(user, loginSessionID, id)
 	ctx, cancel := context.WithTimeout(r.Context(), testTimeout)
 	defer cancel()
 	var db *sql.DB
 	if body.Password != "" {
 		db, err = s.pools.ConnectSessionDBIf(ctx, res, user, loginSessionID, body.Password, func() bool {
-			return s.accessGenerationCurrent(generation, user, loginSessionID, id)
+			return s.advanceCredentialGeneration(&generation, user, loginSessionID, id)
 		})
 		if err != nil {
 			if errors.Is(err, ErrConnectionLeaseStale) {
@@ -140,6 +136,7 @@ func (s *Service) CreateWorkspaceHandler(w http.ResponseWriter, r *http.Request)
 			writeErr(w, http.StatusBadRequest, code, formatConnError(code, err))
 			return
 		}
+		s.retireWorkspaceCredentials(loginSessionID, id, generation.credential)
 	} else {
 		db, err = s.pools.GetSessionDB(id, loginSessionID)
 		if err != nil {

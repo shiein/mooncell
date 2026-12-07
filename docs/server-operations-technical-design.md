@@ -229,7 +229,7 @@ console/src/
 - 不复制 Electerm/Termix 的整套视觉系统；
 - `xterm.js`、ZMODEM 和工作台组件使用动态 import，未进入工作台时不加载大依赖；
 - 服务器密码只保存在 `PasswordDialog` 的 React state，连接请求结束立即清空；
-- 禁止把资源完整对象、密码或 SSH 会话 ID写入 `localStorage`。
+- 禁止把资源完整对象、SSH 会话 ID 或明文密码写入 `localStorage`。用户可主动启用本地加密保存，密文由独立口令加密，退出登录后仍存于该浏览器，可通过密码对话框清除。共享终端应保持默认关闭。
 
 ## 7. 页面和交互设计
 
@@ -544,6 +544,8 @@ absolute session limit   8h
 - SSH 库认证结束后释放引用；Go 运行时无法保证所有临时字符串物理清零，因此不能宣称密码“绝对从内存抹除”，只能保证不持久化、不记录、会话结束后不再持有；
 - 远程 SSH 密码错误返回 `422 SSH_AUTH_FAILED`，不能返回 401，否则会触发 Mooncell 登录 Session 的全局失效处理；
 - 对 `(Mooncell user, resourceId, client IP)` 做失败限速，例如 5 次/分钟，超过返回 429。
+
+不同工作台使用各自的 SSH 会话。浏览器终端连接中断时释放 PTY，SFTP 可继续使用该 SSH 会话至超时或显式断开。远端退出、Mooncell 登出、撤权和资源变更仍会回收对应 SSH 会话。
 
 ## 11. SSH 会话与终端协议
 
@@ -1316,7 +1318,7 @@ location /api/server-resources/ {
 - admin 新建资源、确认指纹、授权用户；
 - 普通用户仅看授权资源；
 - 新标签页不覆盖主标签页 `mc_route`；
-- 密码不进入 URL和 storage；
+- 明文密码不进入 URL 或浏览器存储；
 - 密码错误保持 Mooncell 登录；
 - 连接成功后文件树和终端同时可用；
 - 上传进度以服务端 offset 为准；

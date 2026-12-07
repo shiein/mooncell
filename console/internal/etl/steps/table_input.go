@@ -88,7 +88,16 @@ func init() {
 					return err
 				}
 				rc.Log.Detail("执行查询：%s", oneLine(text))
-				rows, err := h.DB.QueryContext(ctx, text, args...)
+				text, err = sqltext.ValidateSingleStatement(text, h.Dialect.Lexer())
+				if err != nil {
+					return err
+				}
+				tx, release, err := conn.BeginReadOnly(ctx, h)
+				if err != nil {
+					return err
+				}
+				defer release()
+				rows, err := tx.QueryContext(ctx, text, args...)
 				if err != nil {
 					return fmt.Errorf("查询失败：%w", err)
 				}
@@ -109,7 +118,7 @@ func init() {
 				emit := func(row core.Row) error { return em.Emit(ctx, row) }
 				if h.DB.Stats().MaxOpenConnections == 1 && rc.HasOutput(core.PortMain) {
 					// 输出会阻塞在有界通道上。先保存查询结果、释放唯一连接，下游才能查询或写库。
-					err = spoolTableInput(ctx, rc, runtime, reader, c.MaxRows, emit)
+					err = spoolTableInput(ctx, rc, runtime, reader, c.MaxRows, release, emit)
 				} else {
 					err = readTableInput(ctx, reader, c.MaxRows, rc.Metrics, emit)
 				}
@@ -142,7 +151,7 @@ func readTableInput(ctx context.Context, rows *conn.RowReader, maxRows int64, me
 	return rows.Close()
 }
 
-func spoolTableInput(ctx context.Context, rc *core.RunContext, schema *core.Schema, rows *conn.RowReader, maxRows int64, emit func(core.Row) error) error {
+func spoolTableInput(ctx context.Context, rc *core.RunContext, schema *core.Schema, rows *conn.RowReader, maxRows int64, release func(), emit func(core.Row) error) error {
 	dir, err := rc.TempDir()
 	if err != nil {
 		return fmt.Errorf("创建表输入暂存目录失败：%w", err)
@@ -164,6 +173,7 @@ func spoolTableInput(ctx context.Context, rc *core.RunContext, schema *core.Sche
 	}); err != nil {
 		return err
 	}
+	release()
 	if err := bw.Flush(); err != nil {
 		return fmt.Errorf("暂存表输入失败：%w", err)
 	}

@@ -38,6 +38,8 @@ export const etlApi = {
   catalog: () => req('GET', '/api/etl/catalog'),
 
   connections: () => req('GET', '/api/etl/connections').then((d) => d.connections || []),
+  connectionGrants: (id) => req('GET', `/api/etl/connections/${enc(id)}/grants`).then((d) => d.grants),
+  saveConnectionGrants: (id, grants) => req('PUT', `/api/etl/connections/${enc(id)}/grants`, { grants }),
   saveConnection: (c) => (c.id ? req('PUT', `/api/etl/connections/${enc(c.id)}`, c) : req('POST', '/api/etl/connections', c)),
   deleteConnection: (id, force) => req('DELETE', `/api/etl/connections/${enc(id)}${force ? '?force=1' : ''}`),
   testConnection: (id) => req('POST', `/api/etl/connections/${enc(id)}/test`),

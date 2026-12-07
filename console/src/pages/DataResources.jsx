@@ -300,6 +300,7 @@ function ResourceDialog({ open, resource, drivers, onClose, onSaved }) {
       } else if (!next.defaultSchema) {
         next.defaultSchema = defaultSchemaFor(nextType);
       }
+      if (nextType === 'mysql' && next.sslMode === 'verify-full') next.sslMode = 'require';
       return next;
     });
   };
@@ -369,6 +370,7 @@ function ResourceDialog({ open, resource, drivers, onClose, onSaved }) {
 
   const actionBusy = busy || testing;
   const dm = isDM(form.dbType);
+  const pgFamily = form.dbType === 'pgx' || form.dbType === 'kingbase';
 
   return (
     <Dialog open={open} onClose={onClose} width={520}
@@ -430,7 +432,7 @@ function ResourceDialog({ open, resource, drivers, onClose, onSaved }) {
               label="默认 Schema"
               hint={
                 form.dbType === 'pgx' || form.dbType === 'kingbase'
-                  ? '可选 · 常用 public。注意：授权可见范围为整个 database 的所有 schema，实际权限由数据库账号决定；推荐资源使用只读账号作为第三层保护'
+                  ? '可选 · 常用 public。账号权限决定可访问的 schema；配置只读资源时，请使用数据库侧仅授予所需读权限的账号'
                   : '可选 · MySQL 可留空'
               }
             >
@@ -445,7 +447,7 @@ function ResourceDialog({ open, resource, drivers, onClose, onSaved }) {
           <input className="input" name="password" type="password" value={form.password || ''}
             onChange={(e) => set('password', e.target.value)} autoComplete="off" data-1p-ignore="true" data-lpignore="true" />
         </Field>
-        <Field label="SSL" hint={dm ? '达梦当前仅支持 disable' : undefined}>
+        <Field label="SSL" hint={dm ? '达梦当前仅支持 disable' : pgFamily ? 'verify-full 会校验服务端证书及主机名。require 仅要求加密。' : undefined}>
           <select
             className="input"
             name="sslMode"
@@ -455,6 +457,7 @@ function ResourceDialog({ open, resource, drivers, onClose, onSaved }) {
           >
             <option value="disable">disable</option>
             {!dm ? <option value="require">require</option> : null}
+            {pgFamily ? <option value="verify-full">verify-full</option> : null}
           </select>
         </Field>
       </form>
@@ -534,7 +537,9 @@ function ConnectionPasswordDialog({ action, open, onClose, onConnected, onTested
   return (
     <Dialog open={open} onClose={onClose} width={420}
       title={`${isTest ? '测试连接' : '连接数据库'} · ${action.resource.name}`}
-      desc="密码仅保存在当前 Mooncell 登录会话的 Console 内存中；退出、过期或服务重启即清除"
+      desc={action.resource.accessMode === 'read'
+        ? '请使用数据库侧的只读账号。Mooncell 只读授权仅约束工作台内的操作。'
+        : '密码仅保存在当前 Mooncell 登录会话的 Console 内存中；退出、过期或服务重启即清除'}
       foot={<React.Fragment>
         <Btn variant="ghost" onClick={onClose} disabled={busy}>取消</Btn>
         <Btn variant="primary" icon={isTest ? 'activity' : 'check'} onClick={submit} disabled={busy}>

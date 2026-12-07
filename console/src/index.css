@@ -765,3 +765,11 @@ html[data-dr-fullscreen="1"] .shell {
   button.card { transition: transform .15s, box-shadow .15s, border-color .15s, background .15s; }
   button.card:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
 }
+
+.serverops-connect-fields { display: grid; gap: 12px; }
+.serverops-credential-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.serverops-connect-option { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
+.serverops-connect-option input { flex: none; margin-top: 3px; }
+.serverops-connect-option small { display: block; margin-top: 3px; color: var(--muted-fg); }
+.serverops-field-error { color: var(--error); font-size: 12.5px; }

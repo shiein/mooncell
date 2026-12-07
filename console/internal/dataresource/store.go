@@ -121,7 +121,7 @@ func validDBType(dbType string) bool {
 
 // validSSLMode 校验 sslMode 是否合法。
 func validSSLMode(mode string) bool {
-	return mode == "disable" || mode == "require"
+	return mode == "disable" || mode == "require" || mode == "verify-full"
 }
 
 // CreateDataResource 插入一条数据资源。credential_cipher 固定为空，防止任何调用路径持久化密码。
@@ -610,11 +610,14 @@ func ValidateInput(input *DataResourceInput) error {
 		return errors.New("数据库名不能为空")
 	}
 	if !validSSLMode(input.SSLMode) {
-		return errors.New("SSL 模式只能为 disable 或 require")
+		return errors.New("SSL 模式只能为 disable、require 或 verify-full")
 	}
 	// 达梦 DSN 当前未接线 TLS：禁止 require，避免界面宣称加密实际明文连接
-	if input.DBType == DriverDM && input.SSLMode == "require" {
-		return errors.New("达梦驱动当前不支持 sslMode=require，请使用 disable")
+	if input.DBType == DriverDM && input.SSLMode != "disable" {
+		return errors.New("达梦驱动当前不支持指定 SSL 加密模式，请使用 disable")
+	}
+	if input.SSLMode == "verify-full" && input.DBType != DriverPostgreSQL && input.DBType != DriverKingbase {
+		return errors.New("verify-full 用于 PostgreSQL 和 Kingbase")
 	}
 	return nil
 }

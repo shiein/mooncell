@@ -100,8 +100,14 @@ func TestDSNSSLRequire(t *testing.T) {
 
 	r.DBType = DriverMySQL
 	my := BuildDSN(r, "p")
-	if !strings.Contains(my, "tls=true") {
-		t.Errorf("MySQL TLS true 不符: %s", my)
+	if !strings.Contains(my, "tls=true") || !strings.Contains(my, "clientFoundRows=true") {
+		t.Errorf("MySQL DSN 缺少 TLS 或匹配行计数: %s", my)
+	}
+	for _, dbType := range []string{DriverPostgreSQL, DriverKingbase} {
+		r.DBType, r.SSLMode = dbType, "verify-full"
+		if dsn := BuildDSN(r, "p"); !strings.Contains(dsn, "sslmode=verify-full") {
+			t.Fatalf("%s DSN 没有启用身份校验: %s", dbType, dsn)
+		}
 	}
 }
 

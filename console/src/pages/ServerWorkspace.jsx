@@ -3,6 +3,7 @@
 import React from 'react';
 import { Btn, Spinner, EmptyState, Badge, toast } from '../components/primitives.jsx';
 import { getServerResource, createServerSession, deleteServerSession } from '../lib/serverops-api.js';
+import { forgetServerPassword, hasServerPassword, saveServerPassword } from '../lib/serverops-credentials.js';
 import { PasswordDialog } from '../components/serverops/PasswordDialog.jsx';
 import { TerminalPane } from '../components/serverops/TerminalPane.jsx';
 import { FileTree } from '../components/serverops/FileTree.jsx';
@@ -45,6 +46,10 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
   const [loadErr, setLoadErr] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
   const [sessionId, setSessionId] = React.useState(null);
+  const [keepAlive, setKeepAlive] = React.useState(false);
+  const [terminalDetached, setTerminalDetached] = React.useState(false);
+  const [hasLease, setHasLease] = React.useState(false);
+  const [hasSavedPassword, setHasSavedPassword] = React.useState(false);
   const [connecting, setConnecting] = React.useState(false);
   const [connErr, setConnErr] = React.useState(null);
   const [showPw, setShowPw] = React.useState(false);
@@ -61,6 +66,10 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
     setLoading(true);
     setResource(null);
     setSessionId(null);
+    setKeepAlive(false);
+    setTerminalDetached(false);
+    setHasLease(false);
+    setHasSavedPassword(false);
     setConnErr(null);
     setShowPw(false);
     setHostKeyBlock(null);
@@ -70,6 +79,7 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
       .then((r) => {
         if (!alive) return;
         setResource(r);
+        setHasSavedPassword(hasServerPassword(user, r));
         setLoadErr(null);
         if (r.hostKeyStatus !== 'trusted') {
           setLoadErr('主机指纹未确认，请管理员先探测并确认后再连接');
@@ -82,17 +92,27 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
       })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [resourceId]);
+  }, [resourceId, user]);
 
-  const connect = async (password) => {
+  const connect = async (password, options = {}) => {
     setConnecting(true);
     setConnErr(null);
     try {
-      const res = await createServerSession(resourceId, { password, cols: 120, rows: 36 });
-      // password 参数离开本函数后由 PasswordDialog 清空 state
+      const res = await createServerSession(resourceId, { password, keepAlive: options.keepAlive, cols: 120, rows: 36 });
       setSessionId(res.sessionId);
+      setTerminalDetached(false);
+      setKeepAlive(res.keepAlive);
+      setHasLease(true);
       setShowPw(false);
       toast('已连接');
+      if (options.passphrase) {
+        try {
+          await saveServerPassword(user, resource, password, options.passphrase);
+          setHasSavedPassword(true);
+        } catch (_) {
+          toast('SSH 已连接，本地加密保存失败，请检查浏览器存储设置', { tone: 'error' });
+        }
+      }
     } catch (e) {
       const code = e && e.code;
       const msg = friendlyServerOpsError(e);
@@ -104,15 +124,31 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
         toast(msg, { tone: 'error', icon: 'alert' });
       } else {
         // SSH 认证失败为 422，不会触发全局退出
-        setConnErr(msg);
+        if (code === 'PASSWORD_REQUIRED' || code === 'SSH_AUTH_FAILED') setHasLease(false);
+        const normalPrompt = !password && code === 'PASSWORD_REQUIRED' && !hasLease &&
+          (hasSavedPassword || msg === '请输入 SSH 密码');
+        setConnErr(normalPrompt ? null : msg);
         setShowPw(true);
       }
+      return code;
     } finally {
       setConnecting(false);
     }
   };
 
-  // 首次进入优先复用活动 SSH 会话或当前 Mooncell 登录会话的内存凭据租约。
+  function forgetPassword() {
+    try {
+      forgetServerPassword(user, resource);
+      setHasSavedPassword(false);
+      toast('已清除本浏览器保存的密码');
+      return true;
+    } catch (_) {
+      toast('无法清除浏览器保存的密码', { tone: 'error' });
+      return false;
+    }
+  }
+
+  // 每个工作台用当前 Mooncell 登录的凭据租约建立独立 SSH 会话。
   React.useEffect(() => {
     if (!resource || resource.hostKeyStatus !== 'trusted' || sessionId || autoConnectRef.current === resourceId) return;
     autoConnectRef.current = resourceId;
@@ -124,6 +160,7 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
       try { await deleteServerSession(resourceId, sessionId); } catch (_) {}
     }
     setSessionId(null);
+    setTerminalDetached(false);
     setShowPw(false);
     setConnErr(null);
     setHostKeyBlock(null);
@@ -144,7 +181,12 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
 
   // 稳定回调：避免 TerminalPane 因父组件重渲染而重建 WebSocket/Shell
   const onTerminalDisconnected = React.useCallback((msg) => {
+    if (msg?.type === 'detached') {
+      setTerminalDetached(true);
+      return;
+    }
     setSessionId(null);
+    setTerminalDetached(false);
     setShowPw(false);
     if (msg && msg.code === 'MOONCELL_SESSION_EXPIRED') {
       toast(msg.message || 'Mooncell 登录已过期，请重新登录', { tone: 'error' });
@@ -204,7 +246,7 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
           </div>
         </div>
         <Badge tone={sessionId ? 'success' : 'warn'} dot>
-          {sessionId ? '已连接' : '未连接'}
+          {sessionId ? (terminalDetached ? '终端已断开' : keepAlive ? '已连接 · 保活' : '已连接') : '未连接'}
         </Badge>
         {loadErr ? <span style={{ fontSize: 12, color: 'var(--warn)' }}>{loadErr}</span> : null}
         {hostKeyBlock ? <span style={{ fontSize: 12, color: 'var(--error)', maxWidth: 360 }}>{hostKeyBlock}</span> : null}
@@ -213,9 +255,14 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
         {sessionId ? (
           <Btn size="sm" variant="outline" onClick={disconnect}>断开</Btn>
         ) : (
-          <Btn size="sm" variant="primary" icon="terminal"
-            onClick={() => { setConnErr(null); connect(''); }}
-            disabled={connecting || !!hostKeyBlock || (!!loadErr && resource?.hostKeyStatus !== 'trusted')}>连接</Btn>
+          <>
+            <Btn size="sm" variant="ghost" icon="settings" title="连接选项" aria-label="连接选项"
+              onClick={() => { setConnErr(null); setShowPw(true); }}
+              disabled={connecting || !!hostKeyBlock || resource?.hostKeyStatus !== 'trusted'} />
+            <Btn size="sm" variant="primary" icon="terminal"
+              onClick={() => connect('', hasLease ? { keepAlive } : {})}
+              disabled={connecting || !!hostKeyBlock || resource?.hostKeyStatus !== 'trusted'}>连接</Btn>
+          </>
         )}
         <Btn size="sm" variant="ghost" icon={theme === 'dark' ? 'sun' : 'moon'} onClick={onTheme} />
         <Btn size="sm" variant="ghost" icon="logout" onClick={onLogout} title="退出登录" />
@@ -255,7 +302,10 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
           title="拖动调整宽度"
         />
         <div className="serverops-term" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-          {sessionId ? (
+          {sessionId && terminalDetached ? (
+            <EmptyState icon="terminal" title="终端连接中断" desc="可重连终端，文件区继续使用当前 SSH 会话。"
+              action={<Btn variant="primary" onClick={() => setTerminalDetached(false)}>重连终端</Btn>} />
+          ) : sessionId ? (
             <TerminalPane
               resourceId={resourceId}
               sessionId={sessionId}
@@ -268,7 +318,7 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
           ) : (
             <EmptyState icon="terminal" title="连接服务器"
               desc="优先使用当前 Mooncell 登录会话的内存凭据；凭据失效时再提示输入"
-              action={<Btn variant="primary" onClick={() => connect('')} disabled={connecting || !!loadErr}>连接</Btn>} />
+              action={<Btn variant="primary" onClick={() => connect('', hasLease ? { keepAlive } : {})} disabled={connecting || !!loadErr}>连接</Btn>} />
           )}
         </div>
       </div>
@@ -287,9 +337,14 @@ function ServerWorkspacePage({ resourceId, user, onLogout, theme, onTheme, zmode
       <PasswordDialog
         open={showPw && !sessionId && !hostKeyBlock}
         resource={resource}
+        user={user}
+        saved={hasSavedPassword}
+        hasLease={hasLease}
+        previousKeepAlive={keepAlive}
         busy={connecting}
         error={connErr}
         onConnect={connect}
+        onForget={forgetPassword}
         onClose={() => setShowPw(false)}
       />
     </div>

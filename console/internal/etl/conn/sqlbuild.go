@@ -3,9 +3,12 @@ package conn
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"mooncell/console/internal/etl/core"
 	"mooncell/console/internal/etl/sqltext"
@@ -17,38 +20,60 @@ func QuerySchema(ctx context.Context, h *Handle, query string, args []any) (*cor
 	if err != nil {
 		return nil, err
 	}
-	txOpts := &sql.TxOptions{ReadOnly: h.Dialect.ID() != "sqlite"}
-	tx, err := h.DB.BeginTx(ctx, txOpts)
+	tx, release, err := BeginReadOnly(ctx, h)
 	if err != nil {
 		return nil, err
 	}
-	if h.Dialect.ID() == "dm" {
-		if _, err := tx.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
-			_ = tx.Rollback()
-			return nil, fmt.Errorf("开启只读事务失败: %w", err)
-		}
-		var raw any
-		if err := tx.QueryRowContext(ctx, "SELECT RDONLY FROM V$SESSIONS WHERE SESS_ID = SESSID()").Scan(&raw); err != nil || !dmReadOnlyState(raw) {
-			_, _ = tx.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
-			_ = tx.Rollback()
-			if err != nil {
-				return nil, fmt.Errorf("校验只读会话状态失败: %w", err)
-			}
-			return nil, errors.New("无法确认会话处于只读模式")
-		}
-		defer func() {
-			_, _ = tx.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
-			_ = tx.Rollback()
-		}()
-	} else {
-		defer tx.Rollback()
-	}
+	defer release()
 	rows, err := tx.QueryContext(ctx, h.Dialect.ProbeSQL(cleaned), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return SchemaFromRows(h.Dialect, rows)
+}
+
+// BeginReadOnly opens a transaction for query-only steps and probes, including DM's verified session setting.
+func BeginReadOnly(ctx context.Context, h *Handle) (*sql.Tx, func(), error) {
+	dm := h.Dialect.ID() == "dm"
+	c, err := h.DB.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: h.Dialect.ID() != "sqlite"})
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, err
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = tx.Rollback()
+			if dm {
+				resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if _, err := c.ExecContext(resetCtx, "SP_SET_SESSION_READONLY(0)"); err != nil {
+					_ = c.Raw(func(any) error { return driver.ErrBadConn })
+				}
+			}
+			_ = c.Close()
+		})
+	}
+	if dm {
+		if _, err := tx.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
+			release()
+			return nil, nil, fmt.Errorf("开启只读事务失败: %w", err)
+		}
+		var raw any
+		if err := tx.QueryRowContext(ctx, "SELECT RDONLY FROM V$SESSIONS WHERE SESS_ID = SESSID()").Scan(&raw); err != nil || !dmReadOnlyState(raw) {
+			release()
+			if err != nil {
+				return nil, nil, fmt.Errorf("校验只读会话状态失败: %w", err)
+			}
+			return nil, nil, errors.New("无法确认会话处于只读模式")
+		}
+	}
+	return tx, release, nil
 }
 
 func dmReadOnlyState(v any) bool {

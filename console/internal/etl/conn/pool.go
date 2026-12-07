@@ -41,7 +41,37 @@ type Pool struct {
 	probeCache map[probeKey]probeEntry
 }
 
-type poolEntry struct{ handle *Handle }
+type poolEntry struct {
+	handle  *Handle
+	users   int
+	retired bool
+}
+
+type poolLeaseKey struct{}
+type poolLease struct {
+	pool    *Pool
+	entries map[string]*poolEntry
+}
+
+// Lease pins a connection version for an execution or metadata request.
+func (p *Pool) Lease(ctx context.Context) (context.Context, func()) {
+	lease := &poolLease{pool: p, entries: map[string]*poolEntry{}}
+	return context.WithValue(ctx, poolLeaseKey{}, lease), func() {
+		p.mu.Lock()
+		var closing []*Handle
+		for _, entry := range lease.entries {
+			entry.users--
+			if entry.users == 0 && entry.retired {
+				closing = append(closing, entry.handle)
+			}
+		}
+		lease.entries = nil
+		p.mu.Unlock()
+		for _, handle := range closing {
+			_ = handle.DB.Close()
+		}
+	}
+}
 
 // NewPool 创建连接池。
 func NewPool(resolve Resolver) *Pool {
@@ -54,11 +84,31 @@ func NewPool(resolve Resolver) *Pool {
 
 // Get 返回连接（首次使用时打开并 Ping）。
 func (p *Pool) Get(ctx context.Context, id string) (*Handle, error) {
+	lease, _ := ctx.Value(poolLeaseKey{}).(*poolLease)
+	if lease != nil && lease.pool != p {
+		lease = nil
+	}
+	pin := func(entry *poolEntry) {
+		if lease != nil && lease.entries != nil && lease.entries[id] == nil {
+			entry.users++
+			lease.entries[id] = entry
+		}
+	}
 	for ctx.Err() == nil {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return nil, errors.New("连接池已关闭")
+		}
+		if lease != nil {
+			if lease.entries == nil {
+				p.mu.Unlock()
+				return nil, errors.New("连接租约已结束")
+			}
+			if entry := lease.entries[id]; entry != nil {
+				p.mu.Unlock()
+				return entry.handle, nil
+			}
 		}
 		entry := p.entries[id]
 		if entry == nil {
@@ -66,6 +116,7 @@ func (p *Pool) Get(ctx context.Context, id string) (*Handle, error) {
 			p.entries[id] = entry
 		}
 		if h := entry.handle; h != nil {
+			pin(entry)
 			p.mu.Unlock()
 			return h, nil
 		}
@@ -84,9 +135,13 @@ func (p *Pool) Get(ctx context.Context, id string) (*Handle, error) {
 				delete(p.entries, id)
 			} else {
 				entry.handle = h
+				pin(entry)
 			}
 			p.mu.Unlock()
 			return h, err
+		}
+		if current && cached != nil {
+			pin(entry)
 		}
 		p.mu.Unlock()
 		if h != nil {
@@ -100,15 +155,21 @@ func (p *Pool) Get(ctx context.Context, id string) (*Handle, error) {
 	return nil, ctx.Err()
 }
 
-// Invalidate 关闭并移除某连接（配置修改/删除后调用）。在途查询由 database/sql 自行收尾。
+// Invalidate 让新请求使用新配置；已借用的旧池在最后一个调用方退出时关闭。
 func (p *Pool) Invalidate(id string) {
 	p.mu.Lock()
 	entry := p.entries[id]
 	delete(p.entries, id)
+	closeNow := entry != nil && entry.users == 0
+	if entry != nil {
+		entry.retired = true
+	}
 	p.mu.Unlock()
 	if entry != nil && entry.handle != nil {
 		p.evictProbeHandle(entry.handle)
-		_ = entry.handle.DB.Close()
+		if closeNow {
+			_ = entry.handle.DB.Close()
+		}
 	}
 }
 

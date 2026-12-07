@@ -69,13 +69,14 @@ type AuditFunc func(user, action, target, result string)
 
 // Service 组装数据集成模块：存储、凭据、连接池、运行管理、调度。
 type Service struct {
-	cfg   Config
-	st    *store.Store
-	box   *secret.Box
-	pool  *conn.Pool
-	sched *schedule.Scheduler
-	runs  *runManager
-	audit AuditFunc
+	cfg      Config
+	st       *store.Store
+	box      *secret.Box
+	pool     *conn.Pool
+	sched    *schedule.Scheduler
+	runs     *runManager
+	audit    AuditFunc
+	userRole func(string) (string, error)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -128,6 +129,9 @@ func (s *Service) SetAuditFunc(f AuditFunc) {
 		s.audit = f
 	}
 }
+
+// SetUserRoleLookup resolves a schedule owner's current role when it fires.
+func (s *Service) SetUserRoleLookup(f func(string) (string, error)) { s.userRole = f }
 
 // Start 启动调度器与保留裁剪。
 func (s *Service) Start() {
@@ -261,6 +265,8 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc)
 	r("GET /api/etl/connections/{id}/schemas", h.listSchemas)
 	r("GET /api/etl/connections/{id}/tables", h.listTables)
 	r("GET /api/etl/connections/{id}/columns", h.listColumns)
+	r("GET /api/etl/connections/{id}/grants", h.connectionGrants)
+	r("PUT /api/etl/connections/{id}/grants", h.saveConnectionGrants)
 
 	r("GET /api/etl/definitions", h.listDefinitions)
 	r("POST /api/etl/definitions", h.createDefinition)

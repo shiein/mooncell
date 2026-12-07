@@ -44,6 +44,8 @@ func fail(w http.ResponseWriter, status int, code, msg string) {
 
 func failErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errETLAccess):
+		fail(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		fail(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, store.ErrConflict):
@@ -292,11 +294,25 @@ func (h *handlers) listConnections(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
+	if !isAdmin(r) {
+		grants, err := h.s.st.GrantedConnections(userOf(r))
+		if err != nil {
+			failErr(w, err)
+			return
+		}
+		visible := list[:0]
+		for _, c := range list {
+			if grants[c.ID] != "" {
+				visible = append(visible, c)
+			}
+		}
+		list = visible
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"connections": list})
 }
 
 func (h *handlers) getConnection(w http.ResponseWriter, r *http.Request) {
-	if !h.requireEditor(w, r) {
+	if !h.requireConnection(w, r) {
 		return
 	}
 	c, err := h.s.st.GetConnection(r.PathValue("id"))
@@ -429,25 +445,28 @@ func (h *handlers) testConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (h *handlers) handle(w http.ResponseWriter, r *http.Request) (*conn.Handle, bool) {
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+func (h *handlers) handle(w http.ResponseWriter, r *http.Request) (*conn.Handle, func(), bool) {
+	ctx, release := h.s.pool.Lease(r.Context())
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	hd, err := h.s.pool.Get(ctx, r.PathValue("id"))
 	if err != nil {
 		fail(w, http.StatusBadGateway, "connection", err.Error())
-		return nil, false
+		release()
+		return nil, nil, false
 	}
-	return hd, true
+	return hd, release, true
 }
 
 func (h *handlers) listSchemas(w http.ResponseWriter, r *http.Request) {
-	if !h.requireEditor(w, r) {
+	if !h.requireConnection(w, r) {
 		return
 	}
-	hd, ok := h.handle(w, r)
+	hd, release, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	list, err := hd.Dialect.ListSchemas(ctx, hd.DB, hd.Config)
@@ -459,13 +478,14 @@ func (h *handlers) listSchemas(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) listTables(w http.ResponseWriter, r *http.Request) {
-	if !h.requireEditor(w, r) {
+	if !h.requireConnection(w, r) {
 		return
 	}
-	hd, ok := h.handle(w, r)
+	hd, release, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	schema := conn.EffectiveSchema(hd.Config, r.URL.Query().Get("schema"))
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
@@ -478,13 +498,14 @@ func (h *handlers) listTables(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handlers) listColumns(w http.ResponseWriter, r *http.Request) {
-	if !h.requireEditor(w, r) {
+	if !h.requireConnection(w, r) {
 		return
 	}
-	hd, ok := h.handle(w, r)
+	hd, release, ok := h.handle(w, r)
 	if !ok {
 		return
 	}
+	defer release()
 	t := conn.TableRef{Schema: conn.EffectiveSchema(hd.Config, r.URL.Query().Get("schema")), Name: r.URL.Query().Get("table")}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
@@ -757,6 +778,9 @@ func (h *handlers) updateDefinition(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
+	if !h.allowDocument(w, r, in.Doc) {
+		return
+	}
 	// 非管理员保存作业：引用的转换/子作业须至少持 use（R1-m4），
 	// 否则可借保存把未授权定义拉进自己的作业执行。
 	if cur.Kind == "workflow" && !isAdmin(r) {
@@ -841,6 +865,9 @@ func (h *handlers) duplicateDefinition(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
+	if !h.allowDocument(w, r, d.Doc) {
+		return
+	}
 	// 先分配副本 ID：notify 凭据密文须按新 ID 重加密（AAD 绑定定义 ID）
 	newID := store.NewID(map[string]string{"pipeline": "pl_", "workflow": "wf_"}[d.Kind])
 	doc, err := h.rekeyDocSecrets(d.ID, newID, d.Kind, d.Doc)
@@ -915,6 +942,9 @@ func (h *handlers) restoreVersion(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
+	if !h.allowDocument(w, r, v.Doc) {
+		return
+	}
 	// 与普通保存同一授权口径（R1-m4）：旧版本可能引用了操作者已无 use 授权的定义，
 	// 恢复即等于把它们重新拉进作业。
 	if cur.Kind == "workflow" && !isAdmin(r) {
@@ -946,8 +976,13 @@ func (h *handlers) validate(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
+	if !h.allowDocument(w, r, in.Doc) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	ctx, release := h.s.pool.Lease(ctx)
+	defer release()
 	switch in.Kind {
 	case "pipeline":
 		def, err := pipeline.Decode(in.Doc)
@@ -999,18 +1034,8 @@ func nonNil(p core.Problems) core.Problems {
 }
 
 func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
-	// 预览按未落库文档真实执行读操作，等价于任意连接的数据访问：
-	// 非管理员须持有任一「编辑」授权（可修改定义者即视为数据集成开发者）。
-	if !isAdmin(r) {
-		ok, err := h.s.st.HasAnyGrant(userOf(r), store.ModeEdit)
-		if err != nil {
-			failErr(w, err)
-			return
-		}
-		if !ok {
-			fail(w, http.StatusForbidden, "forbidden", "数据预览需要任一定义的编辑授权")
-			return
-		}
+	if !h.requireEditor(w, r) {
+		return
 	}
 	var in struct {
 		Doc    json.RawMessage       `json:"doc"`
@@ -1020,6 +1045,9 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decode(r, &in); err != nil {
 		failErr(w, err)
+		return
+	}
+	if !h.allowDocument(w, r, in.Doc) {
 		return
 	}
 	def, err := pipeline.Decode(in.Doc)
@@ -1037,6 +1065,8 @@ func (h *handlers) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	ctx, release := h.s.pool.Lease(ctx)
+	defer release()
 	e := h.s.env(nil)
 	res := pipeline.Preview(ctx, def, in.NodeID, in.Limit, pipeline.CompileOptions{Env: e}, pipeline.RunOptions{Env: e, Vars: vars, TempRoot: h.s.cfg.TempDir})
 	writeJSON(w, http.StatusOK, res)
@@ -1055,7 +1085,7 @@ func (h *handlers) runDefinition(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	run, err := h.s.Trigger(r.PathValue("id"), TriggerOptions{Trigger: "manual", Params: in.Params, User: userOf(r)})
+	run, err := h.s.Trigger(r.PathValue("id"), TriggerOptions{Trigger: "manual", Params: in.Params, User: userOf(r), actor: &runActor{userOf(r), isAdmin(r)}})
 	if err != nil {
 		failErr(w, err)
 		return
@@ -1246,7 +1276,7 @@ func (h *handlers) resumeRun(w http.ResponseWriter, r *http.Request) {
 	if !h.requireDef(w, r, defID, store.ModeUse) {
 		return
 	}
-	run, err := h.s.Trigger("", TriggerOptions{Trigger: "resume", ResumeOf: r.PathValue("id"), User: userOf(r)})
+	run, err := h.s.Trigger("", TriggerOptions{Trigger: "resume", ResumeOf: r.PathValue("id"), User: userOf(r), actor: &runActor{userOf(r), isAdmin(r)}})
 	if err != nil {
 		failErr(w, err)
 		return
@@ -1295,15 +1325,27 @@ func (h *handlers) saveSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	in.ID = r.PathValue("id")
 	if in.ID != "" {
-		// 编辑既有调度：原目标也须 edit，否则可把别人的调度改挂到自己的定义上
-		if cur, err := h.s.st.GetSchedule(in.ID); err == nil && cur.TargetID != in.TargetID {
+		cur, err := h.s.st.GetSchedule(in.ID)
+		if err != nil {
+			failErr(w, err)
+			return
+		}
+		if !isAdmin(r) && cur.CreatedBy != userOf(r) {
+			failErr(w, fmt.Errorf("%w：只有创建者或管理员可以修改此调度", errETLAccess))
+			return
+		}
+		if cur.TargetID != in.TargetID {
 			if !h.requireDef(w, r, cur.TargetID, store.ModeEdit) {
 				return
 			}
 		}
 	}
-	if _, err := h.s.st.GetDefinition(in.TargetID); err != nil {
+	def, err := h.s.st.GetDefinition(in.TargetID)
+	if err != nil {
 		failErr(w, fmt.Errorf("调度目标无效：%w", err))
+		return
+	}
+	if !h.allowDocument(w, r, def.Doc) {
 		return
 	}
 	if _, _, err := schedule.Parse(in.Cron, in.Timezone); err != nil {

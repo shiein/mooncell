@@ -115,7 +115,8 @@ type HostKeyProbeResult struct {
 type SessionCreateResponse struct {
 	SessionID  string `json:"sessionId"`
 	ResourceID string `json:"resourceId"`
-	ExpiresAt  int64  `json:"expiresAt"`
+	ExpiresAt  int64  `json:"expiresAt,omitempty"`
+	KeepAlive  bool   `json:"keepAlive"`
 }
 
 // FileEntry 是 SFTP 目录项。

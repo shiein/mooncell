@@ -180,6 +180,7 @@ func Run(distFS fs.FS, version string, args []string) {
 		etlSvc.SetAuditFunc(func(user, action, target, result string) {
 			a.store.appendAudit(user, action, target, result)
 		})
+		etlSvc.SetUserRoleLookup(store.lookupUserRole)
 		etlSvc.Start()
 		a.etl = etlSvc
 		log.Printf("[etl] 数据集成已启用")

@@ -55,7 +55,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 	// WebSocket 已 hijack，不继续依赖 request context；用专用 context 统一中断读写。
 	ctx, cancelWS := context.WithCancel(context.Background())
 	defer cancelWS()
-	// WS 结束后释放 PTY；当前终端退出时一并回收 SSH 会话。
+	// 浏览器传输中断只释放 PTY。远端退出和显式断开会回收 SSH 会话。
 	defer func() {
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
@@ -84,26 +84,31 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSessionClosed, "message": "会话已结束"})
 		return
 	}
-	// 同一 session 只允许一个 PTY；替换旧的。
-	previous := sess.sshSession
+	if sess.sshSession != nil {
+		sess.mu.Unlock()
+		_ = sshSess.Close()
+		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "message": "此 SSH 会话已有终端，请从新的工作台连接"})
+		return
+	}
 	sess.sshSession = sshSess
 	sess.mu.Unlock()
-	if previous != nil {
-		_ = previous.Close()
-	}
 
 	// 远端 shell 退出或 WS 结束时的统一清理。
 	ptyDone := make(chan struct{})
 	var closeOnce sync.Once
-	finish := func() {
+	finish := func(closeSession bool) {
 		closeOnce.Do(func() {
 			close(ptyDone)
 			// 远端 exit、撤权、idle/绝对超时都必须立即打断 conn.Read。
 			cancelWS()
-			sess.closeIfTerminal(sshSess)
+			if closeSession {
+				sess.closeIfTerminal(sshSess)
+			} else {
+				sess.detachTerminal(sshSess)
+			}
 		})
 	}
-	defer finish()
+	defer finish(false)
 
 	// 完整一点的 termios，减少 bash/readline 在半残模式下的回显错位。
 	modes := ssh.TerminalModes{
@@ -153,12 +158,6 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = writeWSJSON(ctx, conn, map[string]any{"type": "error", "code": CodeSSHConnectionFailed, "message": "启动 Shell 失败"})
 		return
 	}
-
-	// 监听远端 shell 退出，及时通知浏览器并回收。
-	go func() {
-		_ = sshSess.Wait()
-		finish()
-	}()
 
 	_ = writeWSJSON(ctx, conn, map[string]any{"type": "ready"})
 
@@ -222,18 +221,17 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		defer writeMu.Unlock()
 		return writeWSJSONLocked(ctx, conn, v)
 	}
-	writeTxtTimeout := func(v any, timeout time.Duration) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		wctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		return writeWSJSONLocked(wctx, conn, v)
-	}
-
-	// Mooncell 登录态校验与 SSH keepalive 解耦：
-	// keepalive 阻塞/挂死时不得拖累 Mooncell 会话失效检测；每次 keepalive 设 15s 超时防无限阻塞。
 	go func() {
-		t := time.NewTicker(30 * time.Second)
+		_ = sshSess.Wait()
+		if ctx.Err() == nil && writeMu.TryLock() {
+			_ = writeWSJSONLocked(ctx, conn, map[string]any{"type": "exit", "code": 0})
+			writeMu.Unlock()
+		}
+		finish(true)
+	}()
+	// 登录态校验独立于两个传输通道的保活。
+	go func() {
+		t := time.NewTicker(25 * time.Second)
 		defer t.Stop()
 		for {
 			select {
@@ -245,13 +243,48 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-t.C:
 				if s.valid != nil && !s.valid(loginSessionID) {
-					_ = writeTxtTimeout(map[string]any{"type": "error", "code": CodeMooncellSessionExp, "message": "登录已过期"}, 2*time.Second)
-					finish()
+					if writeMu.TryLock() {
+						wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+						_ = writeWSJSONLocked(wctx, conn, map[string]any{"type": "error", "code": CodeMooncellSessionExp, "message": "登录已过期"})
+						cancel()
+						writeMu.Unlock()
+					}
+					finish(true)
 					return
 				}
 			}
 		}
 	}()
+	if sess.KeepAlive {
+		go func() {
+			t := time.NewTicker(25 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-sess.ctx.Done():
+					return
+				case <-ptyDone:
+					return
+				case <-t.C:
+					// 已有写入时，终端数据本身就能保活代理。空闲时发送单向控制帧，
+					// 不等待 Pong，也不使用会关闭连接的短写入期限。
+					if !writeMu.TryLock() {
+						continue
+					}
+					wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					err := conn.Write(wctx, websocket.MessageText, []byte(`{"type":"heartbeat"}`))
+					cancel()
+					writeMu.Unlock()
+					if err != nil {
+						finish(false)
+						return
+					}
+				}
+			}
+		}()
+	}
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
@@ -290,7 +323,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					missed++
 					if missed >= defaultKeepaliveMissed {
-						finish()
+						finish(true)
 						return
 					}
 				} else {
@@ -315,9 +348,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 		s.touch(loginSessionID)
 	}
 
-	writeDone := make(chan struct{})
 	go func() {
-		defer close(writeDone)
 		// 非阻塞合并：有积压时拼帧，无积压立即写出 —— 不引入定时等待，避免拖慢键入回显。
 		const coalesceMax = 8 * 1024
 		buf := make([]byte, 0, coalesceMax)
@@ -340,7 +371,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 					case more, ok2 := <-outCh:
 						if !ok2 {
 							if err := writeBin(buf); err != nil {
-								finish()
+								finish(false)
 								return
 							}
 							return
@@ -351,7 +382,7 @@ func (s *Service) TerminalWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if err := writeBin(buf); err != nil {
-					finish()
+					finish(false)
 					return
 				}
 			}
@@ -407,17 +438,11 @@ readLoop:
 			_ = writeTxt(map[string]any{"type": "pong"})
 		case "close":
 			_ = writeTxt(map[string]any{"type": "exit", "code": 0})
-			finish()
+			finish(true)
 			return
 		}
 	}
 
-	_ = stdin.Close()
-	select {
-	case <-writeDone:
-	case <-time.After(2 * time.Second):
-	}
-	_ = writeTxt(map[string]any{"type": "exit", "code": 0})
 	log.Printf("[serverops] terminal closed user=%s resource=%s", user, resourceID)
 }
 
