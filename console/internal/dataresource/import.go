@@ -739,15 +739,21 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 		result.Error = err.Error()
 		return result, nil
 	}
-	// 将 mapping 中的目标列替换为库内真实列名（保留大小写）
-	resolvedMapping := make([]string, len(mapping))
-	ri := 0
+	type importColumn struct {
+		inputIndex int
+		nullable   bool
+		useRaw     bool
+	}
+	inputColumns := make([]importColumn, 0, len(resolvedCols))
 	for j, col := range mapping {
 		if strings.TrimSpace(col) == "" {
 			continue
 		}
-		resolvedMapping[j] = resolvedCols[ri]
-		ri++
+		column := columnsByName[resolvedCols[len(inputColumns)]]
+		inputColumns = append(inputColumns, importColumn{
+			inputIndex: j, nullable: column.IsNullable,
+			useRaw: session.Format == "xlsx" && xlsxUsesRawValue(column.DataType),
+		})
 	}
 
 	// 构建 INSERT SQL
@@ -780,29 +786,26 @@ func executeImportGuarded(ctx context.Context, adapter DataSourceAdapter, sessio
 
 	imported := 0
 	rowNum := 1 // 1-based 含表头；数据行从 2 起
+	args := make([]any, len(inputColumns))
 	err = streamImportRows(session, xlsxOpts, func(row, raw []string, isHeader bool) error {
 		if isHeader {
 			return nil
 		}
 		rowNum++
-		args := make([]any, 0, len(resolvedCols))
-		for j, col := range resolvedMapping {
-			if col == "" {
-				continue
-			}
+		for i, col := range inputColumns {
+			j := col.inputIndex
 			if j < len(row) {
 				// 空单元格与短行缺列统一为 NULL（可空列）；避免 "" 写入 integer/date 必败
-				column := columnsByName[col]
 				value := row[j]
-				if raw != nil && xlsxUsesRawValue(column.DataType) {
+				if raw != nil && col.useRaw {
 					value = ""
 					if j < len(raw) {
 						value = raw[j]
 					}
 				}
-				args = append(args, importCellValue(value, column.IsNullable))
+				args[i] = importCellValue(value, col.nullable)
 			} else {
-				args = append(args, nil)
+				args[i] = nil
 			}
 		}
 		if _, err := tx.Exec(ctx, insertSQL, args...); err != nil {
