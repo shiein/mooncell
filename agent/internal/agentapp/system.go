@@ -1,12 +1,28 @@
 package agentapp
 
 import (
+	"context"
 	"time"
 
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/mem"
 )
+
+// sampleSystem 更新进程内快照，所有 HTTP 请求共享同一轮采样。
+func (a *agent) sampleSystem(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sample := readSystem(a.diskProbePath())
+			a.systemInfo.Store(&sample)
+		}
+	}
+}
 
 // SystemInfo 是 Agent 上报的资源水位;Console 总览页据此画 CPU/内存曲线、磁盘水位条与告警。
 type SystemInfo struct {

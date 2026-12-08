@@ -26,6 +26,7 @@ type agent struct {
 	cfg          *Config
 	caps         []Capability
 	started      time.Time
+	systemInfo   atomic.Pointer[SystemInfo]
 	locks        sync.Map     // namespaced key → *sync.Mutex,同应用及同部署目标操作串行
 	selfUpdateMu sync.Mutex   // 自更新全局串行:固定临时路径 <exe>.new 不能被并发推送互相踩
 	logStreams   atomic.Int64 // 活跃日志 SSE 流计数:限并发,防 viewer 大量长连接耗尽 fd/子进程
@@ -108,6 +109,9 @@ func Run(version string, args []string) {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	initial := readSystem(a.diskProbePath())
+	a.systemInfo.Store(&initial)
+	go a.sampleSystem(sigCtx)
 	go func() {
 		<-sigCtx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -159,7 +163,7 @@ func (a *agent) capabilities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *agent) system(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, readSystem(a.diskProbePath()))
+	writeJSON(w, http.StatusOK, a.systemInfo.Load())
 }
 
 // diskProbePath 选磁盘水位探测点:优先备份目录所在分区,不存在则退回根分区。
