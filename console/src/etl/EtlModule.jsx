@@ -7,7 +7,7 @@ import { RunsPage } from './pages/Runs.jsx';
 import { RunDetailPage } from './pages/RunDetail.jsx';
 import { SchedulesPage } from './pages/Schedules.jsx';
 import { ConnectionsPage } from './pages/Connections.jsx';
-import { DesignerPage } from './designer/Designer.jsx';
+const DesignerPage = React.lazy(() => import('./designer/Designer.jsx').then((m) => ({ default: m.DesignerPage })));
 
 const TABS = [
   { id: 'projects', label: '工程', icon: 'flow' },
