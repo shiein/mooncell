@@ -235,7 +235,7 @@ func (a *agent) appStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	state, _ := sysctl("is-active", unitName(id))
 	pid := mainPID(id)
-	writeAppProcessStatus(w, id, isActive(id), state, pid)
+	writeAppProcessStatus(w, id, state == "active", state, pid)
 }
 
 // appLifecycle 启停或重启已托管进程，返回操作后的真实状态。
