@@ -62,8 +62,7 @@ func Migrate(db *sql.DB) error {
 				sha256       TEXT    NOT NULL,
 				PRIMARY KEY (transfer_id, chunk_offset)
 			);
-			CREATE INDEX IF NOT EXISTS idx_server_transfer_chunks_transfer
-				ON server_file_transfer_chunks(transfer_id, chunk_offset);
+			DROP INDEX IF EXISTS idx_server_transfer_chunks_transfer;
 		`)
 	if err != nil {
 		return err
