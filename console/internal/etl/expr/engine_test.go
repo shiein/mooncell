@@ -59,6 +59,23 @@ func TestDecimalStaysExact(t *testing.T) {
 	}
 }
 
+func TestExpressionFieldReferences(t *testing.T) {
+	p, err := Compile(`qty + field("year")`, Env{Schema: testSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.direct) != 1 || p.direct[0].key != "qty" {
+		t.Fatalf("unexpected direct references: %+v", p.direct)
+	}
+	if got, err := p.NewEvaluator(nil).Eval(row()); err != nil || got != int64(2028) {
+		t.Fatalf("mixed field lookup: %v, %v", got, err)
+	}
+	got, _ := eval(t, `$env["qty"]`, row())
+	if got != int64(3) {
+		t.Fatalf("$env lookup: %v", got)
+	}
+}
+
 func TestTypesAndFunctions(t *testing.T) {
 	cases := []struct {
 		src  string

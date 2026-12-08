@@ -94,6 +94,18 @@ func Compile(src string, env Env) (*Program, error) {
 		return nil, toCompileError(err)
 	}
 	p.prog = prog
+	refs := fieldReferences{names: make(map[string]bool)}
+	node := prog.Node()
+	ast.Walk(&node, &refs)
+	if !refs.all {
+		direct := p.direct[:0]
+		for _, f := range p.direct {
+			if refs.names[f.key] {
+				direct = append(direct, f)
+			}
+		}
+		p.direct = direct
+	}
 	p.Kind = kindOfType(prog.Node().Type())
 	if p.Kind == core.KindTimestamp {
 		p.Kind = dateResult(prog.Node(), p.Kind)
@@ -102,6 +114,22 @@ func Compile(src string, env Env) (*Program, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+type fieldReferences struct {
+	names map[string]bool
+	all   bool
+}
+
+func (r *fieldReferences) Visit(node *ast.Node) {
+	id, ok := (*node).(*ast.IdentifierNode)
+	if !ok {
+		return
+	}
+	if id.Value == "$env" {
+		r.all = true
+	}
+	r.names[id.Value] = true
 }
 
 // dateFns 是语义上返回日期（丢弃时分秒）的函数。
