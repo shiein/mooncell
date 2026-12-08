@@ -166,6 +166,7 @@ func init() {
 				r := csv.NewReader(rd)
 				r.Comma = delim
 				r.FieldsPerRecord = -1
+				r.ReuseRecord = true // csvRow copies values into an independent ETL row.
 				em := rc.Emitter(core.PortMain)
 				line := 0
 				for {
