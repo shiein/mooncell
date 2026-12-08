@@ -44,8 +44,9 @@ func setPipCommandCredentials(cmd *exec.Cmd, targetUser string) error {
 			Groups: groups,
 		},
 	}
-	env := make([]string, 0, len(os.Environ())+3)
-	for _, kv := range os.Environ() {
+	current := os.Environ()
+	env := make([]string, 0, len(current)+3)
+	for _, kv := range current {
 		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "USER=") || strings.HasPrefix(kv, "LOGNAME=") {
 			continue
 		}
