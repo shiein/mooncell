@@ -27,7 +27,7 @@ func (s *Store) countEntities() (int, error) {
 // loadEntities 按 kind 分组返回实体(原始 JSON),按插入顺序(seq)排列。
 // 审计和发布历史只带最近一窗，更早记录经独立接口分页。
 // auditLimit<=0 时退化为全量(供清理/统计等内部调用)。
-func (s *Store) loadEntities(auditLimit int) (map[string][]json.RawMessage, error) {
+func (s *Store) loadEntities(auditLimit int, includeAdmin bool) (map[string][]json.RawMessage, error) {
 	out := map[string][]json.RawMessage{}
 	// 每条查询用闭包包住 defer Close:MaxOpenConns=1 下必须先释放连接再发下一条查询。
 	collect := func(query string, args ...any) error {
@@ -45,11 +45,18 @@ func (s *Store) loadEntities(auditLimit int) (map[string][]json.RawMessage, erro
 		}
 		return rows.Err()
 	}
-	if err := collect("SELECT kind, data FROM entities WHERE kind NOT IN ('audit','release') ORDER BY seq"); err != nil {
+	entitySQL := "SELECT kind, data FROM entities WHERE kind = 'app' ORDER BY seq"
+	if includeAdmin {
+		entitySQL = "SELECT kind, data FROM entities WHERE kind IN ('app','backup','cabinet') ORDER BY seq"
+	}
+	if err := collect(entitySQL); err != nil {
 		return nil, err
 	}
 	if err := collect(`SELECT kind, data FROM entities WHERE kind='release' ORDER BY seq DESC LIMIT 100`); err != nil {
 		return nil, err
+	}
+	if !includeAdmin {
+		return out, nil
 	}
 	if auditLimit > 0 {
 		if err := collect("SELECT 'audit' AS kind, data FROM entities WHERE kind = 'audit' ORDER BY seq DESC LIMIT ?", auditLimit); err != nil {

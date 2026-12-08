@@ -54,16 +54,17 @@ func (a *api) hydrate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	grouped, err := a.store.loadEntities(auditHydrateLimit)
+	sess, role, _ := a.currentSession(r)
+	admin := isAdmin(role)
+	grouped, err := a.store.loadEntities(auditHydrateLimit, admin)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取数据失败"})
 		return
 	}
-	sess, role, _ := a.currentSession(r)
 	user := sess.Username
 	// 普通用户:仅下发授权应用;审计/文件柜/备份 mock 不下发(真实备份走 Agent API)。
 	allowed := map[string]bool{}
-	if !isAdmin(role) {
+	if !admin {
 		ids, err := a.store.userAppIDs(user)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取授权失败"})
@@ -81,14 +82,8 @@ func (a *api) hydrate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		if !isAdmin(role) {
-			// 非 admin 只看应用(+关联发布记录);不看文件柜/审计/本地备份元数据。
-			if kind == "cabinet" || kind == "audit" || kind == "backup" {
-				continue
-			}
-			if kind == "app" || kind == "release" {
-				arr = filterByAppAccess(arr, allowed, kind)
-			}
+		if !admin {
+			arr = filterByAppAccess(arr, allowed, kind)
 		}
 		if kind == "app" {
 			if err := a.projectAppLockStates(arr, sess.LeaseID); err != nil {

@@ -23,7 +23,7 @@ func TestAuditPaginationAndRetention(t *testing.T) {
 	s.putEntity("release", "r1", json.RawMessage(`{"id":"r1"}`))
 
 	// hydrate 限窗:audit 只回最近 5 条(a07..a11),非 audit 全量。
-	grouped, err := s.loadEntities(5)
+	grouped, err := s.loadEntities(5, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestAuditPaginationAndRetention(t *testing.T) {
 	if total2 != 5 {
 		t.Errorf("裁剪后应剩 5,实际 %d", total2)
 	}
-	grouped2, _ := s.loadEntities(500)
+	grouped2, _ := s.loadEntities(500, true)
 	if len(grouped2["app"]) != 1 {
 		t.Errorf("裁剪审计不应影响 app 实体")
 	}
