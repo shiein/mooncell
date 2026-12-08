@@ -1293,23 +1293,23 @@ func (h *handlers) listSchedules(w http.ResponseWriter, r *http.Request) {
 		failErr(w, err)
 		return
 	}
-	if scope := h.grantScope(r); scope != nil {
-		out := list[:0]
-		for _, sc := range list {
-			if _, ok := scope[sc.TargetID]; ok {
-				out = append(out, sc)
-			}
-		}
-		list = out
-	}
 	type out struct {
 		store.Schedule
 		Description string `json:"description"`
 		Access      string `json:"access,omitempty"`
 	}
-	res := make([]out, len(list))
-	for i, sc := range list {
-		res[i] = out{Schedule: sc, Description: schedule.Describe(sc.Cron), Access: h.defMode(r, sc.TargetID)}
+	scope := h.grantScope(r)
+	res := make([]out, 0, len(list))
+	for _, sc := range list {
+		mode := store.ModeAdmin
+		if scope != nil {
+			var ok bool
+			mode, ok = scope[sc.TargetID]
+			if !ok {
+				continue
+			}
+		}
+		res = append(res, out{Schedule: sc, Description: schedule.Describe(sc.Cron), Access: mode})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"schedules": res})
 }
