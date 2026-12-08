@@ -44,6 +44,8 @@ func MigrateDataResources(db *sql.DB) error {
 			granted_at   INTEGER NOT NULL,
 			PRIMARY KEY (resource_id, username)
 		);
+		CREATE INDEX IF NOT EXISTS idx_data_resource_grants_user
+			ON data_resource_grants(username, resource_id);
 
 		CREATE TABLE IF NOT EXISTS saved_sql (
 			id          TEXT    PRIMARY KEY,
@@ -55,6 +57,7 @@ func MigrateDataResources(db *sql.DB) error {
 			updated_at  INTEGER NOT NULL,
 			UNIQUE(username, resource_id, name)
 		);
+		CREATE INDEX IF NOT EXISTS idx_saved_sql_resource ON saved_sql(resource_id);
 	`); err != nil {
 		return err
 	}
