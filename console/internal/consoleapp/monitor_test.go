@@ -108,9 +108,13 @@ func TestBusyGuard(t *testing.T) {
 func TestMetricsStore(t *testing.T) {
 	s := testStore(t)
 	defer s.Close()
-	s.insertMetric("default", 1000, 10, 20, 30)
-	s.insertMetric("default", 2000, 11, 21, 31)
-	s.insertMetric("other", 1500, 5, 5, 5)
+	if err := s.insertMetrics([]agentMetric{
+		{"default", MetricPoint{Ts: 1000, Cpu: 10, Mem: 20, Disk: 30}},
+		{"default", MetricPoint{Ts: 2000, Cpu: 11, Mem: 21, Disk: 31}},
+		{"other", MetricPoint{Ts: 1500, Cpu: 5, Mem: 5, Disk: 5}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	pts, err := s.listMetrics("default", 0)
 	if err != nil || len(pts) != 2 {

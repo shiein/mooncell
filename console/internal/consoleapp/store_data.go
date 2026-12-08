@@ -115,8 +115,31 @@ type MetricPoint struct {
 	Disk float64 `json:"disk"`
 }
 
-func (s *Store) insertMetric(agentID string, ts int64, cpu, mem, disk float64) {
-	s.db.Exec("INSERT INTO metrics (agent_id, ts, cpu, mem, disk) VALUES (?, ?, ?, ?, ?)", agentID, ts, cpu, mem, disk)
+type agentMetric struct {
+	agentID string
+	MetricPoint
+}
+
+func (s *Store) insertMetrics(samples []agentMetric) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare("INSERT INTO metrics (agent_id, ts, cpu, mem, disk) VALUES (?, ?, ?, ?, ?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, p := range samples {
+		if _, err := stmt.Exec(p.agentID, p.Ts, p.Cpu, p.Mem, p.Disk); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // listMetrics 返回某 Agent 自 since(含)起的指标时序(按时间升序)。

@@ -209,17 +209,11 @@ func (a *api) sampleMetrics() {
 			jobs = append(jobs, job{id, cl})
 		}
 	}
-	type result struct {
-		id             string
-		cpu, mem, disk float64
-		ok             bool
-	}
-	resCh := make(chan result, len(jobs))
+	resCh := make(chan agentMetric, len(jobs))
 	monitorWorkerPool(len(jobs), monitorConcurrency, func(i int) {
 		j := jobs[i]
 		status, body, err := j.cl.get("/api/system")
 		if err != nil || status != http.StatusOK {
-			resCh <- result{id: j.id}
 			return
 		}
 		var s struct {
@@ -228,16 +222,17 @@ func (a *api) sampleMetrics() {
 			DiskPercent float64 `json:"diskPercent"`
 		}
 		if json.Unmarshal(body, &s) != nil {
-			resCh <- result{id: j.id}
 			return
 		}
-		resCh <- result{id: j.id, cpu: s.CPUPercent, mem: s.MemPercent, disk: s.DiskPercent, ok: true}
+		resCh <- agentMetric{j.id, MetricPoint{Ts: now, Cpu: s.CPUPercent, Mem: s.MemPercent, Disk: s.DiskPercent}}
 	})
 	close(resCh)
+	samples := make([]agentMetric, 0, len(resCh))
 	for r := range resCh {
-		if r.ok {
-			a.store.insertMetric(r.id, now, r.cpu, r.mem, r.disk)
-		}
+		samples = append(samples, r)
+	}
+	if err := a.store.insertMetrics(samples); err != nil {
+		log.Printf("[monitor] 保存本轮指标失败: %v", err)
 	}
 }
 
