@@ -51,7 +51,7 @@ test('连接授权由管理员分配，普通编辑者只看到获准的连接',
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.getByRole('button', { name: '授权 获准连接' }).click();
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('combobox').selectOption('read');
+  await dialog.getByText(username, { exact: true }).locator('..').getByRole('combobox').selectOption('read');
   await dialog.getByRole('button', { name: '保存授权' }).click();
   await expect(dialog).toHaveCount(0);
 
