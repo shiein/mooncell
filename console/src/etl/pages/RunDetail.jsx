@@ -5,6 +5,8 @@ import { etlApi, subscribeRun } from '../api.js';
 import { RunStatus } from '../components.jsx';
 import { NODE_STATUS, TRIGGER_LABEL, fmtDateTime, fmtDuration, fmtNum, fmtRate, fmtClock, runDuration } from '../util.js';
 
+const LIVE_LOG_LIMIT = 20001;
+
 export function RunDetailPage({ runId, go }) {
   const [data, setData] = React.useState(null);
   const [err, setErr] = React.useState('');
@@ -27,6 +29,14 @@ export function RunDetailPage({ runId, go }) {
     let alive = true;
     let unsub = null;
     let endTimer = null;
+    let frame = 0;
+    let pending = [];
+    const flushLogs = () => {
+      frame = 0;
+      const batch = pending;
+      pending = [];
+      if (batch.length) setLogs((cur) => [...cur, ...batch].slice(-LIVE_LOG_LIMIT));
+    };
     loadDetail().then((d) => {
       if (!alive) return;
       loadLogs();
@@ -36,13 +46,26 @@ export function RunDetailPage({ runId, go }) {
           metrics: ({ parent, metrics }) => setData((cur) => cur && ({ ...cur, nodes: cur.nodes.map((n) => ((n.parentNode || '') === (parent || '') && metrics[n.nodeId] ? { ...n, metrics: metrics[n.nodeId] } : n)) })),
           status: (r) => setData((cur) => cur && ({ ...cur, run: { ...cur.run, ...r } })),
           log: (e) => {
-            if (e.seq > lastSeq.current) { lastSeq.current = e.seq; setLogs((cur) => [...cur.slice(-20000), e]); }
+            if (e.seq <= lastSeq.current) return;
+            lastSeq.current = e.seq;
+            pending.push(e);
+            if (pending.length >= 2 * LIVE_LOG_LIMIT) pending = pending.slice(-LIVE_LOG_LIMIT);
+            if (!frame) frame = requestAnimationFrame(flushLogs);
           },
-          end: () => { endTimer = setTimeout(() => { if (alive) { loadDetail(); loadLogs(); } }, 300); },
+          end: () => {
+            cancelAnimationFrame(frame);
+            flushLogs();
+            endTimer = setTimeout(() => { if (alive) { loadDetail(); loadLogs(); } }, 300);
+          },
         });
       }
     });
-    return () => { alive = false; clearTimeout(endTimer); if (unsub) unsub(); };
+    return () => {
+      alive = false;
+      clearTimeout(endTimer);
+      cancelAnimationFrame(frame);
+      if (unsub) unsub();
+    };
   }, [runId, loadDetail, loadLogs]);
 
   if (err) return <div className="card etl-list-empty" style={{ padding: 40 }}>{err} <Btn variant="ghost" size="sm" onClick={() => go.back('runs')}>返回</Btn></div>;
@@ -281,7 +304,7 @@ function LogPanel({ logs, nodes, live }) {
     (!needle || l.message.toLowerCase().includes(needle))), [logs, level, node, needle]);
   React.useEffect(() => {
     if (follow && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [shown.length, follow]);
+  }, [shown, follow]);
   const nodeOpts = [{ value: '', label: '全部节点' }, ...nodes.filter((n) => !n.parentNode).map((n) => ({ value: n.nodeId, label: n.nodeName || n.nodeId }))];
   const hl = (msg) => {
     if (!kw) return msg;
