@@ -60,18 +60,22 @@ func (s *Service) ListFiles(w http.ResponseWriter, r *http.Request) {
 		entries []os.FileInfo
 		err     error
 	}
-	rdCh := make(chan readDirRes, 1)
-	go func() {
-		entries, err := sc.ReadDir(absPath)
-		rdCh <- readDirRes{entries: entries, err: err}
-	}()
 	lctx, lcancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer lcancel()
+	rdCh := make(chan readDirRes, 1)
+	// 保留外层超时：pkg/sftp 取消读取后仍会同步关闭远端目录句柄。
+	go func() {
+		entries, err := sc.ReadDirContext(lctx, absPath)
+		rdCh <- readDirRes{entries: entries, err: err}
+	}()
 	var entries []os.FileInfo
 	select {
 	case res := <-rdCh:
 		entries, err = res.entries, res.err
 	case <-lctx.Done():
+		err = lctx.Err()
+	}
+	if lctx.Err() != nil {
 		writeErr(w, http.StatusGatewayTimeout, CodeSSHConnectTimeout, "读取远端目录超时或已取消", true)
 		return
 	}
