@@ -274,15 +274,18 @@ function LogPanel({ logs, nodes, live }) {
     nodes.forEach((n) => { m[n.parentNode ? `${n.parentNode}/${n.nodeId}` : n.nodeId] = n.nodeName; });
     return m;
   }, [nodes]);
-  const shown = logs.filter((l) => (LEVEL_ORDER[l.level] || 3) <= LEVEL_ORDER[level] && (!node || l.nodeId === node || (l.nodeId || '').startsWith(node + '/'))
-    && (!kw || l.message.toLowerCase().includes(kw.toLowerCase())));
+  const needle = kw.toLowerCase();
+  const shown = React.useMemo(() => logs.filter((l) =>
+    (LEVEL_ORDER[l.level] || 3) <= LEVEL_ORDER[level] &&
+    (!node || l.nodeId === node || (l.nodeId || '').startsWith(node + '/')) &&
+    (!needle || l.message.toLowerCase().includes(needle))), [logs, level, node, needle]);
   React.useEffect(() => {
     if (follow && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
   }, [shown.length, follow]);
   const nodeOpts = [{ value: '', label: '全部节点' }, ...nodes.filter((n) => !n.parentNode).map((n) => ({ value: n.nodeId, label: n.nodeName || n.nodeId }))];
   const hl = (msg) => {
     if (!kw) return msg;
-    const i = msg.toLowerCase().indexOf(kw.toLowerCase());
+    const i = msg.toLowerCase().indexOf(needle);
     if (i < 0) return msg;
     return <React.Fragment>{msg.slice(0, i)}<mark>{msg.slice(i, i + kw.length)}</mark>{msg.slice(i + kw.length)}</React.Fragment>;
   };
