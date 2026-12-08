@@ -295,7 +295,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     setEditingRows(new Set());
     setDeletedRows(new Set());
     if (res?.rows) {
-      setDraftRows(res.rows.map((row) => row.slice()));
+      setDraftRows(res.rows);
     } else {
       setDraftRows([]);
     }
@@ -457,15 +457,7 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     if (rowIndex < 0 || rowIndex >= orig.length) return;
     setDraftRows((prev) => {
       // 以当前 result 为底，保留已在编辑行的草稿
-      const next = orig.map((row, i) => {
-        if (prev[i] && (editingRows.has(i) || i === rowIndex)) {
-          // 新进入的行用原始数据；已在编辑的用草稿
-          if (i === rowIndex && !editingRows.has(i)) return row.slice();
-          return prev[i].slice();
-        }
-        return row.slice();
-      });
-      return next;
+      return orig.map((row, i) => (editingRows.has(i) ? prev[i] || row : row));
     });
     setEditingRows((prev) => new Set(prev).add(rowIndex));
   };
@@ -482,8 +474,9 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
       return next;
     });
     setDraftRows((prev) => {
-      const next = prev.map((r) => r.slice());
-      if (result?.rows?.[rowIndex]) next[rowIndex] = result.rows[rowIndex].slice();
+      if (!result?.rows?.[rowIndex]) return prev;
+      const next = prev.slice();
+      next[rowIndex] = result.rows[rowIndex];
       return next;
     });
   };
@@ -494,20 +487,16 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
 
   const setCellValue = (rowIndex, colIndex, value) => {
     setDraftRows((rows) => {
-      const next = rows.map((r) => r.slice());
-      if (!next[rowIndex]) return rows;
+      if (!rows[rowIndex]) return rows;
+      const next = rows.slice();
+      next[rowIndex] = rows[rowIndex].slice();
       next[rowIndex][colIndex] = value;
       return next;
     });
   };
 
   const setCellNull = (rowIndex, colIndex) => {
-    setDraftRows((rows) => {
-      const next = rows.map((r) => r.slice());
-      if (!next[rowIndex]) return rows;
-      next[rowIndex][colIndex] = null;
-      return next;
-    });
+    setCellValue(rowIndex, colIndex, null);
   };
 
   const markDeleteRow = (rowIndex) => {
