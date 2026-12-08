@@ -947,6 +947,7 @@ func streamCSVRows(path string, fn func(row []string, isHeader bool) error) erro
 	}
 	defer f.Close()
 	reader := newImportCSVReader(f)
+	reader.ReuseRecord = true // The callback consumes each row before the next Read.
 	first := true
 	for {
 		row, err := reader.Read()
