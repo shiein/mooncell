@@ -208,12 +208,12 @@ func (a *api) currentSession(r *http.Request) (loginSession, string, bool) {
 	if err != nil {
 		return loginSession{}, "", false
 	}
-	sess, ok := a.store.sessionByToken(c.Value)
+	sess, role, ok := a.store.sessionWithRole(c.Value)
 	if !ok {
 		a.invalidateLoginSession(sess.LeaseID)
 		return loginSession{}, "", false
 	}
-	return sess, a.store.userRole(sess.Username), true
+	return sess, role, true
 }
 
 func (a *api) currentUser(r *http.Request) (string, string, bool) {

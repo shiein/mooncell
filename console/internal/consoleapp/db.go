@@ -672,12 +672,20 @@ type loginSession struct {
 
 // sessionByToken 只校验会话，不续期。过期时仍返回身份，供调用方精确清理该登录会话的内存租约。
 func (s *Store) sessionByToken(token string) (loginSession, bool) {
+	sess, _, ok := s.sessionWithRole(token)
+	return sess, ok
+}
+
+func (s *Store) sessionWithRole(token string) (loginSession, string, bool) {
 	var sess loginSession
+	var role string
 	var created, exp int64
-	if err := s.db.QueryRow(
-		"SELECT username, lease_id, created_at, expires_at FROM sessions WHERE token = ?", token,
-	).Scan(&sess.Username, &sess.LeaseID, &created, &exp); err != nil {
-		return loginSession{}, false
+	if err := s.db.QueryRow(`
+		SELECT s.username, s.lease_id, s.created_at, s.expires_at, COALESCE(u.role, '')
+		FROM sessions AS s LEFT JOIN users AS u ON u.username = s.username
+		WHERE s.token = ?`, token,
+	).Scan(&sess.Username, &sess.LeaseID, &created, &exp, &role); err != nil {
+		return loginSession{}, "", false
 	}
 	if sess.LeaseID == "" {
 		sess.LeaseID = sessionLeaseID(token)
@@ -685,9 +693,9 @@ func (s *Store) sessionByToken(token string) (loginSession, bool) {
 	now := time.Now().UnixMilli()
 	if exp <= now || now-created >= sessionAbsoluteMax.Milliseconds() {
 		_, _ = s.db.Exec("DELETE FROM sessions WHERE token = ?", token)
-		return sess, false
+		return sess, "", false
 	}
-	return sess, true
+	return sess, role, true
 }
 
 // userByToken 仅校验会话有效性(闲置过期 / 超绝对寿命即清理并失败),不做续期。
