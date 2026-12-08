@@ -15,15 +15,30 @@ const SQL_EXTENSIONS = [sqlLang(), EditorView.lineWrapping];
 
 // ---------------------------------------------------------------- 主题
 
+const themeListeners = new Set();
+let themeObserver;
+
+function readDarkTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'dark';
+}
+
+function subscribeToTheme(listener) {
+  themeListeners.add(listener);
+  if (!themeObserver) {
+    themeObserver = new MutationObserver(() => themeListeners.forEach((notify) => notify()));
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+  return () => {
+    themeListeners.delete(listener);
+    if (themeListeners.size === 0) {
+      themeObserver.disconnect();
+      themeObserver = undefined;
+    }
+  };
+}
+
 function useDark() {
-  const get = () => document.documentElement.getAttribute('data-theme') === 'dark';
-  const [dark, setDark] = React.useState(get);
-  React.useEffect(() => {
-    const mo = new MutationObserver(() => setDark(get()));
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    return () => mo.disconnect();
-  }, []);
-  return dark;
+  return React.useSyncExternalStore(subscribeToTheme, readDarkTheme);
 }
 
 // ---------------------------------------------------------------- 表达式编辑器
