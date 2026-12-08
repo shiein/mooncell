@@ -67,6 +67,7 @@ func openDB(cfg *Config) *Store {
 			app_unlocks TEXT NOT NULL DEFAULT '{}'
 		);
 		CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+		CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
 		CREATE TABLE IF NOT EXISTS entities (
 			seq  INTEGER PRIMARY KEY AUTOINCREMENT,
 			kind TEXT NOT NULL,
@@ -74,6 +75,7 @@ func openDB(cfg *Config) *Store {
 			data TEXT NOT NULL,
 			UNIQUE(kind, id)
 		);
+		CREATE INDEX IF NOT EXISTS idx_entities_kind_seq ON entities(kind, seq DESC);
 		CREATE INDEX IF NOT EXISTS idx_entities_release_app ON entities(json_extract(data,'$.appId'), seq DESC)
 			WHERE kind='release';
 		CREATE TABLE IF NOT EXISTS agents (
@@ -107,11 +109,13 @@ func openDB(cfg *Config) *Store {
 			disk     REAL
 		);
 		CREATE INDEX IF NOT EXISTS idx_metrics_agent_ts ON metrics(agent_id, ts);
+		CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics(ts);
 		CREATE TABLE IF NOT EXISTS user_apps (
 			username TEXT NOT NULL,
 			app_id   TEXT NOT NULL,
 			PRIMARY KEY (username, app_id)
 		);
+		CREATE INDEX IF NOT EXISTS idx_user_apps_app ON user_apps(app_id);
 	`); err != nil {
 		log.Fatalf("[db] 建表失败: %v", err)
 	}
