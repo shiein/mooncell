@@ -562,17 +562,22 @@ func (s *Store) updateUserBundle(
 	grantedBy string,
 	beforeCommit func(),
 ) error {
+	var hash []byte
+	if strings.TrimSpace(password) != "" {
+		var err error
+		hash, err = bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if strings.TrimSpace(password) != "" {
-		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-		if err != nil {
-			return err
-		}
+	if hash != nil {
 		res, err := tx.Exec("UPDATE users SET password_hash = ? WHERE username = ?", string(hash), username)
 		if err != nil {
 			return err
