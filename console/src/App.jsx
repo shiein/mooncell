@@ -223,8 +223,8 @@ function App() {
     if (!session) return;
     const request = new AbortController();
     let inFlight = false;
-    const iv = setInterval(async () => {
-      if (inFlight) return;
+    const pollApps = async () => {
+      if (document.hidden || inFlight) return;
       inFlight = true;
       try {
         const apps = await listAppConfigs(request.signal);
@@ -234,8 +234,14 @@ function App() {
       } finally {
         inFlight = false;
       }
-    }, 5000);
-    return () => { clearInterval(iv); request.abort(); };
+    };
+    const iv = setInterval(pollApps, 5000);
+    document.addEventListener("visibilitychange", pollApps);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", pollApps);
+      request.abort();
+    };
   }, [session, role]);
 
   // 镜像写:乐观更新已在前端完成,这里把结果落库(失败仅 console 告警,不打断 UI)。
