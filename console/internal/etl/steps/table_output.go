@@ -97,6 +97,7 @@ type tableWriter struct {
 	names      []string
 	commitSize int
 	perStmt    int
+	fullSQL    string
 
 	pending []core.Row
 	args    []any
@@ -187,7 +188,15 @@ func (w *tableWriter) flushBatch(ctx context.Context, rows []core.Row, args []an
 	ncol := len(w.cols)
 	for start := 0; start < len(rows); start += w.perStmt {
 		end := min(start+w.perStmt, len(rows))
-		q := conn.InsertSQL(w.h.Dialect, w.table, w.names, end-start)
+		var q string
+		if end-start == w.perStmt {
+			if w.fullSQL == "" {
+				w.fullSQL = conn.InsertSQL(w.h.Dialect, w.table, w.names, w.perStmt)
+			}
+			q = w.fullSQL
+		} else {
+			q = conn.InsertSQL(w.h.Dialect, w.table, w.names, end-start)
+		}
 		if _, err := tx.ExecContext(ctx, q, args[start*ncol:end*ncol]...); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("写入 %s 失败（第 %d–%d 行所在批次已回滚）：%w", w.table, start+1, end, err)
