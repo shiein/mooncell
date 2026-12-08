@@ -2,9 +2,11 @@ package consoleapp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -48,6 +50,50 @@ func TestConsoleStaticCachePolicy(t *testing.T) {
 		if value := get(path, "").Header().Get("Cache-Control"); value != "" {
 			t.Fatalf("%s: unexpected Cache-Control %q", path, value)
 		}
+	}
+}
+
+func TestConsoleStaticGzipNegotiation(t *testing.T) {
+	const name = "assets/main-abCD12_3.js"
+	data := []byte(strings.Repeat("const sample = 123;\n", 128))
+	h, err := consoleStatic(fstest.MapFS{
+		"index.html": {Data: []byte("<html>Mooncell</html>")},
+		name:         {Data: data},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(accept, byteRange string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/"+name, nil)
+		req.Header.Set("Accept-Encoding", accept)
+		if byteRange != "" {
+			req.Header.Set("Range", byteRange)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	w := get("br, gzip;q=0.5", "")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "gzip" ||
+		w.Header().Get("Vary") != "Accept-Encoding" || w.Body.Len() >= len(data) {
+		t.Fatalf("gzip asset: %d %v, %d bytes", w.Code, w.Header(), w.Body.Len())
+	}
+	zip, err := gzip.NewReader(w.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zip.Close()
+	if plain, err := io.ReadAll(zip); err != nil || !bytes.Equal(plain, data) {
+		t.Fatalf("gzip round trip: %d bytes, %v", len(plain), err)
+	}
+	identity := get("*;q=1, gzip;q=0", "")
+	if identity.Header().Get("Content-Encoding") != "" || !bytes.Equal(identity.Body.Bytes(), data) {
+		t.Fatalf("identity asset: %d %v", identity.Code, identity.Header())
+	}
+	part := get("gzip", "bytes=0-2")
+	if part.Code != http.StatusPartialContent || part.Header().Get("Content-Encoding") != "" ||
+		!bytes.Equal(part.Body.Bytes(), data[:3]) {
+		t.Fatalf("range asset: %d %v %q", part.Code, part.Header(), part.Body.String())
 	}
 }
 

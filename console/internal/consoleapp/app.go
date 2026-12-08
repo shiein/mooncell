@@ -2,16 +2,21 @@ package consoleapp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -395,6 +400,10 @@ func consoleStatic(dist fs.FS) (http.Handler, error) {
 		return nil, err
 	}
 	indexTag := fmt.Sprintf(`"%x"`, sha256.Sum256(index))
+	packed, err := gzipStaticAssets(dist)
+	if err != nil {
+		return nil, err
+	}
 	files := http.FileServer(http.FS(dist))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -410,10 +419,85 @@ func consoleStatic(dist fs.FS) (http.Handler, error) {
 				if info, err := fs.Stat(dist, r.URL.Path[1:]); err == nil && info.Mode().IsRegular() {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
+				if asset, ok := packed[r.URL.Path]; ok {
+					w.Header().Add("Vary", "Accept-Encoding")
+					// 字节范围始终按原始文件计算，与压缩协商无关。
+					if r.Header.Get("Range") == "" && acceptsStaticGzip(r.Header.Values("Accept-Encoding")) {
+						w.Header().Set("Content-Encoding", "gzip")
+						w.Header().Set("Content-Type", asset.contentType)
+						w.Header().Set("Content-Length", strconv.Itoa(len(asset.body)))
+						http.ServeContent(w, r, r.URL.Path, time.Time{}, bytes.NewReader(asset.body))
+						return
+					}
+				}
 			}
 		}
 		files.ServeHTTP(w, r)
 	}), nil
+}
+
+type gzipAsset struct {
+	body        []byte
+	contentType string
+}
+
+func gzipStaticAssets(dist fs.FS) (map[string]gzipAsset, error) {
+	assets := make(map[string]gzipAsset)
+	entries, err := fs.ReadDir(dist, "assets")
+	if errors.Is(err, fs.ErrNotExist) {
+		return assets, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		path := "/assets/" + entry.Name()
+		ext := filepath.Ext(entry.Name())
+		if entry.IsDir() || !fingerprintedAssetPath.MatchString(path) ||
+			(ext != ".js" && ext != ".css") {
+			continue
+		}
+		content, err := fs.ReadFile(dist, path[1:])
+		if err != nil {
+			return nil, err
+		}
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		if _, err := writer.Write(content); err != nil {
+			return nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+		if compressed.Len() < len(content) {
+			assets[path] = gzipAsset{body: compressed.Bytes(), contentType: mime.TypeByExtension(ext)}
+		}
+	}
+	return assets, nil
+}
+
+func acceptsStaticGzip(values []string) bool {
+	wildcard := false
+	for _, value := range values {
+		for _, item := range strings.Split(value, ",") {
+			coding, params, err := mime.ParseMediaType(strings.TrimSpace(item))
+			if err != nil {
+				continue
+			}
+			enabled := true
+			if raw, exists := params["q"]; exists {
+				q, err := strconv.ParseFloat(raw, 64)
+				enabled = err == nil && q > 0 && q <= 1
+			}
+			switch coding {
+			case "gzip":
+				return enabled
+			case "*":
+				wildcard = enabled
+			}
+		}
+	}
+	return wildcard
 }
 
 func buildHTTPHandler(mux http.Handler) http.Handler {
