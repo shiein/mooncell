@@ -21,6 +21,8 @@ const TREE_MIN = 180;
 const TREE_MAX = 480;
 const EDITOR_MIN = 120;
 const EDITOR_MAX = 560;
+const SQL_EXTENSIONS = [sql()];
+const SQL_EDITOR_SETUP = { lineNumbers: true, foldGutter: true };
 /** 结果区分页：默认每页 100；展开全部上限 10000（与后端 MaxLimit 对齐） */
 const RESULT_PAGE_SIZE = 100;
 const RESULT_EXPAND_MAX = 10000;
@@ -1079,9 +1081,9 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
           <div className="card dr-editor-card" style={{ flexBasis: editorHeight }}>
             <CodeMirror value={sqlText} height={`${editorHeight}px`} theme={dark ? 'dark' : 'light'}
               placeholder="输入 SQL。语句可以跨行。"
-              extensions={[sql()]} onCreateEditor={(view) => { editorRef.current = view; }}
+              extensions={SQL_EXTENSIONS} onCreateEditor={(view) => { editorRef.current = view; }}
               onChange={(value) => { setSqlText(value); setMultipleStatements(false); }}
-              basicSetup={{ lineNumbers: true, foldGutter: true }} />
+              basicSetup={SQL_EDITOR_SETUP} />
           </div>
           <div className="dr-resizer dr-resizer-y" onMouseDown={(e) => beginResize('editor', e)} />
 
