@@ -8,6 +8,11 @@ import { Btn } from '../components/primitives.jsx';
 import { KindTag, Popover, usePopover } from './components.jsx';
 import { KIND_LABEL } from './util.js';
 
+const NO_FUNCTIONS = [];
+const EXPRESSION_SETUP = { lineNumbers: false, foldGutter: false, highlightActiveLine: false, autocompletion: false };
+const SQL_SETUP = { lineNumbers: true, foldGutter: false, highlightActiveLine: false };
+const SQL_EXTENSIONS = [sqlLang(), EditorView.lineWrapping];
+
 // ---------------------------------------------------------------- 主题
 
 function useDark() {
@@ -74,7 +79,7 @@ export function ExpressionEditor({ value, onChange, fields, vars, catalog, error
   const dark = useDark();
   const viewRef = React.useRef(null);
   const pop = usePopover();
-  const functions = catalog ? catalog.functions : [];
+  const functions = catalog?.functions || NO_FUNCTIONS;
   const ext = React.useMemo(() => [
     autocompletion({ override: [buildCompletions(fields, vars, functions)], icons: false }),
     EditorView.lineWrapping,
@@ -86,7 +91,7 @@ export function ExpressionEditor({ value, onChange, fields, vars, catalog, error
     <div>
       <div className="etl-expr" data-invalid={error ? 'true' : undefined}>
         <CodeMirror value={value || ''} onChange={(v) => onChange(multiline ? v : v.replace(/\n/g, ' '))}
-          theme={dark ? 'dark' : 'light'} basicSetup={{ lineNumbers: false, foldGutter: false, highlightActiveLine: false, autocompletion: false }}
+          theme={dark ? 'dark' : 'light'} basicSetup={EXPRESSION_SETUP}
           extensions={ext} autoFocus={autoFocus}
           minHeight={multiline ? '60px' : undefined}
           onCreateEditor={(v) => { viewRef.current = v; }} />
@@ -171,13 +176,12 @@ function FunctionCatalog({ catalog, fields, vars, onInsert }) {
 
 export function SqlEditor({ value, onChange, height = 160, vars }) {
   const dark = useDark();
-  const ext = React.useMemo(() => [sqlLang(), EditorView.lineWrapping], []);
   const names = Object.keys(vars || {}).filter((n) => !['RUN_ID', 'RUN_START', 'TRIGGER'].includes(n));
   return (
     <div>
       <div className="etl-expr" style={{ overflow: 'hidden' }}>
         <CodeMirror value={value || ''} onChange={onChange} height={`${height}px`} theme={dark ? 'dark' : 'light'}
-          basicSetup={{ lineNumbers: true, foldGutter: false, highlightActiveLine: false }} extensions={ext} />
+          basicSetup={SQL_SETUP} extensions={SQL_EXTENSIONS} />
       </div>
       <div className="etl-expr-msg" data-tone="muted">
         {'${变量} 作为绑定参数（安全，推荐）；#{变量} 只能替换表名/模式名'}
@@ -186,4 +190,3 @@ export function SqlEditor({ value, onChange, height = 160, vars }) {
     </div>
   );
 }
-
