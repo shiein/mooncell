@@ -58,7 +58,6 @@ export const etlApi = {
   importPreview: (document) => req('POST', '/api/etl/definitions/import/preview', importBody(document)),
   importDefinition: ({ document, connectionMap, definitionMap }) => req('POST', '/api/etl/definitions/import', importBody(document, connectionMap, definitionMap)),
   versions: (id) => req('GET', `/api/etl/definitions/${enc(id)}/versions`).then((d) => d.versions || []),
-  version: (id, rev) => req('GET', `/api/etl/definitions/${enc(id)}/versions/${rev}`),
   restoreVersion: (id, rev) => req('POST', `/api/etl/definitions/${enc(id)}/versions/${rev}/restore`),
   validate: (kind, doc) => req('POST', '/api/etl/definitions/validate', { kind, doc }),
   preview: (doc, nodeId, limit, params) => req('POST', '/api/etl/pipelines/preview', { doc, nodeId, limit, params }),

@@ -144,12 +144,6 @@ export async function cancelServerUpload(resourceId, sessionId, transferId) {
   );
 }
 
-export async function getUploadStatus(resourceId, transferId) {
-  return jsonFetch(
-    `/api/server-resources/${encodeURIComponent(resourceId)}/uploads/${encodeURIComponent(transferId)}`,
-  );
-}
-
 /** 列出当前用户在该资源上可续传的 uploading 任务。 */
 export async function listActiveUploads(resourceId) {
   const d = await jsonFetch(`/api/server-resources/${encodeURIComponent(resourceId)}/uploads`);

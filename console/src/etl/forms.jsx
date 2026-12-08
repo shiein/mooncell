@@ -6,7 +6,7 @@
 import React from 'react';
 import { Field, Switch, Seg, Btn, Select, Icon } from '../components/primitives.jsx';
 import {
-  ConnectionSelect, TablePicker, FieldSelect, KindSelect, ListEditor, useColumns, FieldChip,
+  ConnectionSelect, TablePicker, FieldSelect, KindSelect, ListEditor, useColumns,
   Popover, usePopover,
 } from './components.jsx';
 import { ExpressionEditor, SqlEditor } from './editors.jsx';
@@ -941,5 +941,3 @@ export function RetryEditor({ node, onChange }) {
     </div>
   );
 }
-
-export { FieldChip };

@@ -1436,4 +1436,4 @@ function ImportContent({ state, setState, onFile, onSheet }) {
   );
 }
 
-export { DataWorkspacePage, findStatementRange };
+export { DataWorkspacePage };
