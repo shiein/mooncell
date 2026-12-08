@@ -358,11 +358,13 @@ test('admin 切换普通用户后只展示授权应用且不显示 Agent 功能'
   await page.getByRole('button', { name: '登录' }).click();
   await expect(usernameInput(page)).toHaveCount(0);
 
-  await expect(page.getByText('ACL 已授权应用')).toBeVisible();
+  const allowed = page.getByRole('row').filter({ hasText: 'ACL 已授权应用' });
+  await expect(allowed.getByRole('cell', { name: '本机 Agent', exact: true })).toBeVisible();
   await expect(page.getByText('ACL 未授权应用')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /新建应用/ })).toHaveCount(0);
-  await expect(page.getByText('本机 Agent')).toHaveCount(0);
+  await expect(page.getByRole('navigation').getByRole('button', { name: 'Agent 管理' })).toHaveCount(0);
   await expect(page.getByText(/Agent 在线|Agent 不可达|Agent 探测中/)).toHaveCount(0);
+  expect((await page.request.get('/api/agents')).status()).toBe(403);
 });
 
 test('新建应用 Runner 按真实能力置灰(pm2 不可用)', async ({ page }) => {
