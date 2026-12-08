@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xuri/excelize/v2"
@@ -36,7 +37,8 @@ func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, 
 	if err != nil {
 		return fmt.Errorf("开启只读事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	rollback := sync.OnceValue(tx.Rollback)
+	defer rollback()
 
 	rows, err := tx.Query(ctx, sqlText)
 	if err != nil {
@@ -110,6 +112,9 @@ func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, 
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if err := rollback(); err != nil {
+		return fmt.Errorf("释放导出只读事务失败: %w", err)
 	}
 	if err := sw.Flush(); err != nil {
 		return err
