@@ -122,12 +122,7 @@ func (s *Service) ListResources(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]DataResourceOut, 0, len(resources))
 	for _, res := range resources {
-		mode, err := UserAccessMode(s.db, user, role, res.ID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "DB_ERROR", "读取资源授权失败")
-			return
-		}
-		out = append(out, toOut(res, mode))
+		out = append(out, toOut(res.DataResource, res.AccessMode))
 	}
 	writeOK(w, map[string]any{"resources": out})
 }

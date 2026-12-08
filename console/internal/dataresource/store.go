@@ -414,13 +414,27 @@ func UserAccessMode(db *sql.DB, username, role, resourceID string) (string, erro
 	return mode, err
 }
 
-// VisibleResources 返回用户可见的资源列表。admin 返回全部；普通用户仅返回授权的资源。
-func VisibleResources(db *sql.DB, username, role string) ([]DataResource, error) {
+type visibleResource struct {
+	DataResource
+	AccessMode string
+}
+
+// VisibleResources 返回用户可见的资源与相应授权。
+func VisibleResources(db *sql.DB, username, role string) ([]visibleResource, error) {
 	if role == "admin" {
-		return ListDataResources(db)
+		resources, err := ListDataResources(db)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]visibleResource, 0, len(resources))
+		for _, res := range resources {
+			out = append(out, visibleResource{DataResource: res, AccessMode: "admin"})
+		}
+		return out, nil
 	}
 	rows, err := db.Query(`SELECT r.id, r.name, r.db_type, r.host, r.port, r.database_name, r.default_schema,
-		r.username, r.credential_cipher, r.ssl_mode, r.created_by, r.created_at, r.updated_at, r.last_test_status, r.last_test_at
+		r.username, r.credential_cipher, r.ssl_mode, r.created_by, r.created_at, r.updated_at, r.last_test_status, r.last_test_at,
+		g.access_mode
 		FROM data_resources r
 		INNER JOIN data_resource_grants g ON g.resource_id = r.id AND g.username = ?
 		ORDER BY r.created_at`, username)
@@ -428,12 +442,12 @@ func VisibleResources(db *sql.DB, username, role string) ([]DataResource, error)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []DataResource
+	var out []visibleResource
 	for rows.Next() {
-		var r DataResource
+		var r visibleResource
 		if err := rows.Scan(&r.ID, &r.Name, &r.DBType, &r.Host, &r.Port, &r.DatabaseName, &r.DefaultSchema,
 			&r.Username, &r.CredentialCipher, &r.SSLMode, &r.CreatedBy, &r.CreatedAt, &r.UpdatedAt,
-			&r.LastTestStatus, &r.LastTestAt); err != nil {
+			&r.LastTestStatus, &r.LastTestAt, &r.AccessMode); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
