@@ -12,9 +12,9 @@ import { LoginPage } from './pages/Login.jsx';
 import { OverviewPage, CabinetPage, AuditPage } from './pages/Overview.jsx';
 import { AppsPage } from './pages/Apps.jsx';
 import { AppDetailPage } from './pages/AppDetail.jsx';
-import { UsersPage } from './pages/Users.jsx';
-import { AgentsPage } from './pages/Agents.jsx';
-import { SystemPage } from './pages/System.jsx';
+const UsersPage = React.lazy(() => import('./pages/Users.jsx').then((m) => ({ default: m.UsersPage })));
+const AgentsPage = React.lazy(() => import('./pages/Agents.jsx').then((m) => ({ default: m.AgentsPage })));
+const SystemPage = React.lazy(() => import('./pages/System.jsx').then((m) => ({ default: m.SystemPage })));
 import { DataResourcesPage } from './pages/DataResources.jsx';
 const DataWorkspacePage = React.lazy(() => import('./pages/DataWorkspace.jsx').then((m) => ({ default: m.DataWorkspacePage })));
 import { ServerResourcesPage } from './pages/ServerResources.jsx';
@@ -663,9 +663,11 @@ function App() {
             ) : null}
             {route.page === "cabinet" ? <CabinetPage /> : null}
             {route.page === "audit" ? <AuditPage /> : null}
-            {route.page === "users" ? <UsersPage features={features} /> : null}
-            {route.page === "agents" ? <AgentsPage /> : null}
-            {route.page === "system" ? <SystemPage /> : null}
+            <React.Suspense fallback={<div className="card-pad" role="status">正在加载…</div>}>
+              {route.page === "users" ? <UsersPage features={features} /> : null}
+              {route.page === "agents" ? <AgentsPage /> : null}
+              {route.page === "system" ? <SystemPage /> : null}
+            </React.Suspense>
           </Shell>
         ) : null}
       </div>
