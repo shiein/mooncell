@@ -301,6 +301,7 @@ func procStats(pid string) (processCPU, hostCPU, mem string) {
 		return "—", "", "—"
 	}
 	var cpuTotal, kbTotal float64
+	var hasCPU, hasMem bool
 	processCPU, mem = "—", "—"
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
@@ -310,17 +311,21 @@ func procStats(pid string) (processCPU, hostCPU, mem string) {
 		if percent, err := strconv.ParseFloat(fields[0], 64); err == nil &&
 			percent >= 0 && !math.IsInf(percent, 0) {
 			cpuTotal += percent
-			processCPU = fmt.Sprintf("%.1f%%", cpuTotal)
+			hasCPU = true
 		}
 		if kb, err := strconv.ParseFloat(fields[1], 64); err == nil {
 			kbTotal += kb
-			mem = fmtKB(kbTotal)
+			hasMem = true
 		}
 	}
-	if processCPU != "—" {
+	if hasCPU {
+		processCPU = fmt.Sprintf("%.1f%%", cpuTotal)
 		if logicalCPUs, err := cpu.Counts(true); err == nil {
 			hostCPU = formatHostCPU(cpuTotal, logicalCPUs)
 		}
+	}
+	if hasMem {
+		mem = fmtKB(kbTotal)
 	}
 	return processCPU, hostCPU, mem
 }
