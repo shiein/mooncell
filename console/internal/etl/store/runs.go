@@ -357,18 +357,28 @@ func (s *Store) TrimRuns(cutoff int64, keepPerDef int) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	doomed := `SELECT id FROM etl_runs WHERE status NOT IN ('queued','running') AND (queued_at < ? OR id IN (
-		SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY definition_id ORDER BY queued_at DESC) AS rn FROM etl_runs) WHERE rn > ?))`
+	if _, err := tx.Exec(`CREATE TEMP TABLE etl_trim_doomed (id TEXT PRIMARY KEY) WITHOUT ROWID`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`INSERT INTO etl_trim_doomed (id)
+		SELECT id FROM etl_runs WHERE status NOT IN ('queued','running') AND (queued_at < ? OR id IN (
+			SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY definition_id ORDER BY queued_at DESC) AS rn FROM etl_runs)
+			WHERE rn > ?))`, cutoff, keepPerDef); err != nil {
+		return 0, err
+	}
 	for _, t := range []string{"etl_run_logs", "etl_run_nodes"} {
-		if _, err := tx.Exec(`DELETE FROM `+t+` WHERE run_id IN (`+doomed+`)`, cutoff, keepPerDef); err != nil {
+		if _, err := tx.Exec(`DELETE FROM `+t+` WHERE run_id IN (SELECT id FROM etl_trim_doomed)`); err != nil {
 			return 0, err
 		}
 	}
-	res, err := tx.Exec(`DELETE FROM etl_runs WHERE id IN (`+doomed+`)`, cutoff, keepPerDef)
+	res, err := tx.Exec(`DELETE FROM etl_runs WHERE id IN (SELECT id FROM etl_trim_doomed)`)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if _, err := tx.Exec(`DROP TABLE etl_trim_doomed`); err != nil {
+		return 0, err
+	}
 	return n, tx.Commit()
 }
 
