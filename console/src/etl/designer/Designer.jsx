@@ -814,13 +814,11 @@ function Designer({ defId, focusNodeId, onBack, onOpenRun }) {
 // 画布右键菜单：视口内避让，点击外部/Esc 关闭。
 function CanvasMenu({ menu, onClose, children }) {
   const ref = React.useRef(null);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const onDown = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    const t = setTimeout(() => {
-      window.addEventListener('mousedown', onDown);
-      window.addEventListener('keydown', onKey);
-    }, 0);
+    window.addEventListener('keydown', onKey);
+    const t = setTimeout(() => window.addEventListener('mousedown', onDown), 0);
     return () => { clearTimeout(t); window.removeEventListener('mousedown', onDown); window.removeEventListener('keydown', onKey); };
   }, [onClose]);
   const w = 216;
