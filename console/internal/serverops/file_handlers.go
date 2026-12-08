@@ -89,6 +89,18 @@ func (s *Service) ListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sortKeys := make(map[string]string, len(entries))
+	for _, e := range entries {
+		sortKeys[e.Name()] = strings.ToLower(e.Name())
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		left, right := entries[i], entries[j]
+		if left.IsDir() != right.IsDir() {
+			return left.IsDir()
+		}
+		return sortKeys[left.Name()] < sortKeys[right.Name()]
+	})
+
 	out := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
@@ -113,17 +125,6 @@ func (s *Service) ListFiles(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: mod,
 		})
 	}
-	// 目录优先，再按名称稳定排序
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Type == "directory" && out[j].Type != "directory" {
-			return true
-		}
-		if out[i].Type != "directory" && out[j].Type == "directory" {
-			return false
-		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-	})
-
 	sess.Touch()
 	s.touchLoginSessionFromRequest(r)
 	writeOK(w, FileListResponse{Path: absPath, Entries: out})
