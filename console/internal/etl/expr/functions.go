@@ -154,13 +154,13 @@ func buildFunctions() []fnDef {
 	}
 
 	var (
-		regexMu    sync.Mutex
+		regexMu    sync.RWMutex
 		regexCache = map[string]*regexp.Regexp{}
 	)
 	compileRe := func(p string) (*regexp.Regexp, error) {
-		regexMu.Lock()
+		regexMu.RLock()
 		r, ok := regexCache[p]
-		regexMu.Unlock()
+		regexMu.RUnlock()
 		if ok {
 			return r, nil
 		}
@@ -169,6 +169,10 @@ func buildFunctions() []fnDef {
 			return nil, fmt.Errorf("正则表达式无效：%w", err)
 		}
 		regexMu.Lock()
+		if r, ok := regexCache[p]; ok {
+			regexMu.Unlock()
+			return r, nil
+		}
 		if len(regexCache) >= 1024 {
 			regexCache = map[string]*regexp.Regexp{}
 		}
