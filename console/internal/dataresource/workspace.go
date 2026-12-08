@@ -569,6 +569,14 @@ func (wm *WorkspaceManager) executeQueryInWorkspace(ctx context.Context, ws *Wor
 			return err
 		}
 
+		// 空的非首页也可能是越界翻页，无法仅凭 offset 推导总行数。
+		if result.ReturnedRows < limit && (offset == 0 || result.ReturnedRows > 0) {
+			result.Total = offset + result.ReturnedRows
+			result.TotalStatus = "available"
+			result.HasMore = false
+			return nil
+		}
+
 		// 计数：更短独立超时，失败不影响数据返回
 		countSQL, err := ws.Adapter.CountSQL(sqlText)
 		if err == nil {

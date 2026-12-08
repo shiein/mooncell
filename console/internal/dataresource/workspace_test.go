@@ -108,6 +108,38 @@ func openTestSQLite(t *testing.T) (*sql.DB, *testSQLAdapter) {
 	return db, &testSQLAdapter{db: db}
 }
 
+type countCallsAdapter struct {
+	*testSQLAdapter
+	countCalls int
+}
+
+func (a *countCallsAdapter) CountSQL(query string) (string, error) {
+	a.countCalls++
+	return a.testSQLAdapter.CountSQL(query)
+}
+
+func TestWorkspaceLastPageTotal(t *testing.T) {
+	db, base := openTestSQLite(t)
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO items(id) VALUES (1), (2), (3)`); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &countCallsAdapter{testSQLAdapter: base}
+	wm := NewWorkspaceManager(NewPoolManager())
+	ws := wm.CreateWorkspace("r", "u", adapter, false)
+	for _, tc := range []struct{ offset, rows, calls int }{{2, 1, 0}, {5, 0, 1}} {
+		adapter.countCalls = 0
+		var got ExecutionResult
+		if err := wm.executeQueryInWorkspace(context.Background(), ws, "SELECT id FROM items ORDER BY id", 2, tc.offset, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Total != 3 || got.TotalStatus != "available" || got.HasMore ||
+			got.ReturnedRows != tc.rows || adapter.countCalls != tc.calls {
+			t.Fatalf("offset %d: result %+v, count calls %d", tc.offset, got, adapter.countCalls)
+		}
+	}
+}
+
 func TestWorkspaceExecutesMultilineCreateTable(t *testing.T) {
 	db, adapter := openTestSQLite(t)
 	defer db.Close()
