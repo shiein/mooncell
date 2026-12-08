@@ -12,7 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -288,7 +288,7 @@ func (s *sorter) spill() error {
 		}
 		s.dir = d
 	}
-	sort.Slice(s.buf, func(i, j int) bool { return s.less(s.buf[i], s.buf[j]) < 0 })
+	slices.SortFunc(s.buf, s.less)
 	path := filepath.Join(s.dir, fmt.Sprintf("run-%04d.bin", len(s.runs)))
 	f, err := os.Create(path)
 	if err != nil {
@@ -405,7 +405,7 @@ func (s *sorter) mergeToRun(ctx context.Context, paths []string, outPath string)
 }
 
 func (s *sorter) emit(ctx context.Context) error {
-	sort.Slice(s.buf, func(i, j int) bool { return s.less(s.buf[i], s.buf[j]) < 0 })
+	slices.SortFunc(s.buf, s.less)
 	out := s.rc.Out(core.PortMain)
 	sendRows := func(rows []core.Row) error {
 		for start := 0; start < len(rows); start += s.rc.BatchSize {
