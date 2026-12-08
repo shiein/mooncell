@@ -54,6 +54,8 @@ func Migrate(db *sql.DB) error {
 		);
 			CREATE INDEX IF NOT EXISTS idx_server_transfers_owner
 				ON server_file_transfers(username, resource_id, state);
+			CREATE INDEX IF NOT EXISTS idx_server_transfers_state_resource
+				ON server_file_transfers(state, resource_id);
 
 			CREATE TABLE IF NOT EXISTS server_file_transfer_chunks (
 				transfer_id  TEXT    NOT NULL,
