@@ -35,6 +35,65 @@ type harness struct {
 	role string
 }
 
+func TestTrimRunsKeepsActiveRunsAndDeletesDependentRows(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(db)
+	fixtures := []struct {
+		id, definition, status string
+		queuedAt               int
+		deleted                bool
+	}{
+		{"old", "a", store.RunSucceeded, 1, true},
+		{"excess", "a", store.RunFailed, 3, true},
+		{"latest", "a", store.RunSucceeded, 4, false},
+		{"active", "a", store.RunRunning, 2, false},
+		{"queued", "b", store.RunQueued, 1, false},
+	}
+	for _, run := range fixtures {
+		if _, err := st.CreateRun(store.Run{ID: run.id, DefinitionID: run.definition}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE etl_runs SET status=?, queued_at=? WHERE id=?`, run.status, run.queuedAt, run.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertRunNode(store.RunNode{RunID: run.id, NodeID: "n", Status: run.status}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendLogs(run.id, []core.LogEntry{{Seq: 1, Level: "info", Message: "sample"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deleted, err := st.TrimRuns(2, 1); err != nil || deleted != 2 {
+		t.Fatalf("trimmed %d runs: %v", deleted, err)
+	}
+	for _, run := range fixtures {
+		_, err := st.GetRun(run.id)
+		if (run.deleted && !errors.Is(err, store.ErrNotFound)) || (!run.deleted && err != nil) {
+			t.Errorf("unexpected state for %s: %v", run.id, err)
+		}
+		nodes, nodeErr := st.ListRunNodes(run.id)
+		logs, logErr := st.ListLogs(run.id, 0, 10, "", "")
+		want := 1
+		if run.deleted {
+			want = 0
+		}
+		if len(nodes) != want || len(logs) != want || nodeErr != nil || logErr != nil {
+			t.Errorf("%s has %d nodes (%v) and %d logs (%v), want %d each", run.id, len(nodes), nodeErr, len(logs), logErr, want)
+		}
+	}
+	if deleted, err := st.TrimRuns(2, 1); err != nil || deleted != 0 {
+		t.Fatalf("second cleanup trimmed %d runs: %v", deleted, err)
+	}
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()

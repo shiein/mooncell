@@ -399,7 +399,7 @@ func (s *Store) TrimRuns(cutoff int64, keepPerDef int) (int64, error) {
 		return 0, err
 	}
 	for _, t := range []string{"etl_run_logs", "etl_run_nodes"} {
-		if _, err := tx.Exec(`DELETE FROM `+t+` WHERE run_id IN (SELECT id FROM etl_trim_doomed)`); err != nil {
+		if _, err := tx.Exec(`DELETE FROM ` + t + ` WHERE run_id IN (SELECT id FROM etl_trim_doomed)`); err != nil {
 			return 0, err
 		}
 	}
