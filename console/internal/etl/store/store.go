@@ -145,6 +145,7 @@ func Migrate(db *sql.DB) error {
 			refs_json           TEXT NOT NULL DEFAULT '{}'  -- 运行快照引用的定义文档（作业→转换）
 		);
 		CREATE INDEX IF NOT EXISTS idx_etl_runs_def ON etl_runs(definition_id, queued_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_etl_runs_def_status ON etl_runs(definition_id, status);
 		CREATE INDEX IF NOT EXISTS idx_etl_runs_status ON etl_runs(status);
 		CREATE INDEX IF NOT EXISTS idx_etl_runs_queued ON etl_runs(queued_at DESC);
 
