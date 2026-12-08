@@ -32,6 +32,21 @@ test('登录失败显示错误,不进入主壳', async ({ page }) => {
   await expect(usernameInput(page)).toBeVisible(); // 仍在登录页
 });
 
+test('刷新已登录页面只初始化一次会话', async ({ page }) => {
+  await login(page);
+  let sessionRequests = 0;
+  await page.route('**/api/session', async (route) => {
+    sessionRequests++;
+    await route.continue();
+  });
+  const hydrated = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/data');
+  await page.reload();
+  await hydrated;
+  await page.getByRole('navigation').getByRole('button', { name: '应用', exact: true }).click();
+  await expect(page.getByRole('button', { name: /新建应用/ })).toBeVisible();
+  expect(sessionRequests).toBe(1);
+});
+
 test('登录 → 导航到应用列表 → 打开新建应用向导', async ({ page }) => {
   await login(page);
   await page.getByRole('button', { name: '应用', exact: true }).click();

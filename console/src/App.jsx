@@ -28,6 +28,23 @@ const TWEAK_DEFAULTS = {
   "logFs": 12,
 };
 
+// 初始化与导航使用显式的会话权限，路由规则本身与组件状态无关。
+function clampRoute(route, role, features) {
+  if (!route) return { page: "apps" };
+  if (route.page === "server-operations" && !features.serverOperations) {
+    return { page: role === "admin" ? "overview" : "apps" };
+  }
+  const etlRoute = ["etl", "etl-designer", "etl-run"].includes(route.page);
+  if (etlRoute && !features.etl) {
+    return { page: role === "admin" ? "overview" : "apps" };
+  }
+  if (role && role !== "admin" && !etlRoute &&
+      !["apps", "app-detail", "data-resources", "data-workspace", "server-operations"].includes(route.page)) {
+    return { page: "apps" };
+  }
+  return route;
+}
+
 function App() {
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
   React.useEffect(() => {
@@ -74,25 +91,6 @@ function App() {
   }, []);
 
   // ---- route ----
-  // 非 admin 仅允许应用、数据资源与服务器运维相关页;初始化与切换时同步钳制。
-  const clampRoute = React.useCallback((r, roleNow, feat) => {
-    if (!r) return { page: "apps" };
-    const f = feat || features;
-    if (r.page === "server-operations" && !(f && f.serverOperations)) {
-      return roleNow === "admin" ? { page: "overview" } : { page: "apps" };
-    }
-    // 数据集成：功能开关 fail-closed，且仅管理员
-    if ((r.page === "etl" || r.page === "etl-designer" || r.page === "etl-run") && !(f && f.etl)) {
-      return roleNow === "admin" ? { page: "overview" } : { page: "apps" };
-    }
-    if (roleNow && roleNow !== "admin") {
-      const allowed = new Set(["apps", "app-detail", "data-resources", "data-workspace", "server-operations"]);
-      // 数据集成：features.etl 由后端按定义级授权下发（admin 全量，普通用户须持任一授权）
-      if (f && f.etl) { allowed.add("etl"); allowed.add("etl-designer"); allowed.add("etl-run"); }
-      if (!allowed.has(r.page)) return { page: "apps" };
-    }
-    return r;
-  }, [features]);
   const [route, setRoute] = React.useState(() => {
     try { return JSON.parse(localStorage.getItem("mc_route")) || { page: "overview" }; }
     catch (e) { return { page: "overview" }; }
@@ -139,7 +137,7 @@ function App() {
       }
     });
     return () => { alive = false; };
-  }, [clampRoute]);
+  }, []);
 
   // 会话失效统一回登录页:任何请求 401(闲置 1h 超时 / 关浏览器后 cookie 失效)→ 清状态并提示重新登录。
   // 角色数据必须同步清空,否则同一浏览器切换账号时会短暂看到上一账号的应用/审计等缓存。
@@ -186,7 +184,7 @@ function App() {
       try { localStorage.setItem("mc_route", JSON.stringify(next)); } catch (e) {}
       return next;
     });
-  }, [session, role, features, clampRoute]);
+  }, [session, role, features]);
 
   // ---- domain state ----
   // 角色作用域数据默认空,登录后从后端权威水合。INITIAL_* 只作为 demo seed 发给后端,
