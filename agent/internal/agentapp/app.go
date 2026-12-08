@@ -109,9 +109,9 @@ func Run(version string, args []string) {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	initial := readSystem(a.diskProbePath())
-	a.systemInfo.Store(&initial)
-	go a.sampleSystem(sigCtx)
+	a.startSystemSampler(sigCtx, func() SystemInfo {
+		return readSystem(a.diskProbePath())
+	})
 	go func() {
 		<-sigCtx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -163,7 +163,14 @@ func (a *agent) capabilities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *agent) system(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.systemInfo.Load())
+	sample := a.systemInfo.Load()
+	if sample == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code": "SYSTEM_SAMPLE_PENDING", "error": "系统指标采样尚未完成",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, sample)
 }
 
 // diskProbePath 选磁盘水位探测点:优先备份目录所在分区,不存在则退回根分区。

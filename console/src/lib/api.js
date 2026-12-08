@@ -214,12 +214,15 @@ async function getPubLimits() {
 }
 
 // ---------- Agent(经 Console 代理)----------
-// 任一失败都返回 null,调用方据此回退到 mock 并把 Agent 显示为离线。
-async function agentGet(path) {
+// 请求失败返回 null；已连通的 Agent 可能仍在等待首轮系统指标。
+async function agentGet(path, acceptPendingSample = false) {
   try {
     const r = await fetch(path, { credentials: 'same-origin' });
-    if (!r.ok) return null;
-    return await r.json();
+    if (r.ok) return await r.json();
+    if (acceptPendingSample && r.status === 503 && (await r.json()).code === 'SYSTEM_SAMPLE_PENDING') {
+      return { sampling: true };
+    }
+    return null;
   } catch (e) {
     return null;
   }
@@ -263,7 +266,7 @@ async function precheckApp(query) {
 
 // 拉某 Agent 的能力清单(?agent 路由到指定 Agent;空/default 用内置)。失败返回 null。
 const getAgentCapabilities = (agentId) => agentGet(qa('/api/agent/capabilities', agentId));
-const getAgentSystem = (agentId) => agentGet(qa('/api/agent/system', agentId));
+const getAgentSystem = (agentId) => agentGet(qa('/api/agent/system', agentId), true);
 const getAgentPing = (agentId) => agentGet(qa('/api/agent/ping', agentId));
 
 // 拉某 Agent 近 minutes 分钟的资源水位历史(巡检留存),用于总览曲线初始化;失败/无数据返回 null。

@@ -9,19 +9,21 @@ import (
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
-// sampleSystem 更新进程内快照，所有 HTTP 请求共享同一轮采样。
-func (a *agent) sampleSystem(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sample := readSystem(a.diskProbePath())
+// startSystemSampler 在后台完成首轮和后续采样，避免磁盘探测延迟 HTTP 监听。
+func (a *agent) startSystemSampler(ctx context.Context, collect func() SystemInfo) {
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			sample := collect()
 			a.systemInfo.Store(&sample)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
-	}
+	}()
 }
 
 // SystemInfo 是 Agent 上报的资源水位;Console 总览页据此画 CPU/内存曲线、磁盘水位条与告警。

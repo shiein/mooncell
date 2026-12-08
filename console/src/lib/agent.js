@@ -24,7 +24,7 @@ function useAgent(enabled = true) {
     });
     const poll = () => getAgentSystem().then((s) => {
       if (!alive) return;
-      if (s) { setSystem(s); setOnline(true); } else setOnline(false);
+      if (s) { setSystem(s.sampling ? null : s); setOnline(true); } else setOnline(false);
     });
     poll();
     const iv = setInterval(poll, 2500);
@@ -57,7 +57,7 @@ function useAgents() {
 
       const poll = () => list.forEach((n) => getAgentSystem(n.id).then((s) => {
         if (!alive) return;
-        if (s) patch(n.id, { system: s, online: true });
+        if (s) patch(n.id, { system: s.sampling ? null : s, online: true });
         else patch(n.id, { online: false });
       }));
       poll();

@@ -98,6 +98,26 @@ for (const status of [200, 401]) {
   });
 }
 
+test('Agent 首轮指标待采样时仍显示在线，并在采样成功后显示实测值', async ({ page }) => {
+  let sampling = true;
+  await page.route('**/api/agent/system', (route) => {
+    if (sampling) {
+      return route.fulfill({ status: 503, json: { code: 'SYSTEM_SAMPLE_PENDING' } });
+    }
+    return route.fulfill({ json: {
+      cpuPercent: 13, memPercent: 21, memUsedMB: 1024, memTotalMB: 4096,
+      diskPercent: 37, diskUsedGB: 37, diskTotalGB: 100,
+    } });
+  });
+  await login(page);
+  await page.getByRole('navigation').getByRole('button', { name: '总览', exact: true }).click();
+  await expect(page.getByText('Agent 在线', { exact: true })).toBeVisible();
+  await expect(page.getByText('在线 · 等待采样', { exact: true })).toBeVisible();
+  sampling = false;
+  await expect(page.getByText(/37\/100 GB/)).toBeVisible();
+  await expect(page.getByText('在线 · 等待采样', { exact: true })).toHaveCount(0);
+});
+
 test('登录 → 导航到应用列表 → 打开新建应用向导', async ({ page }) => {
   await login(page);
   await page.getByRole('button', { name: '应用', exact: true }).click();

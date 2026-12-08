@@ -12,7 +12,7 @@ function StatCard({ label, value, unit, series, color, extra }) {
       <div style={{ fontSize: 12.5, color: "var(--muted-fg)", fontWeight: 500 }}>{label}</div>
       <div style={{ display: "flex", alignItems: "flex-end", gap: 12 }}>
         <div className="stat-num" style={{ color, flex: "none" }}>{value}<span style={{ fontSize: 14, color: "var(--muted-fg)", fontWeight: 500 }}> {unit}</span></div>
-        <div style={{ marginLeft: "auto", flex: "none" }}><Sparkline data={series} color={color} width={130} height={34} /></div>
+        {series && <div style={{ marginLeft: "auto", flex: "none" }}><Sparkline data={series} color={color} width={130} height={34} /></div>}
       </div>
       {extra}
     </div>
@@ -54,7 +54,9 @@ function AgentBlock({ agent, apps }) {
     return () => clearInterval(iv);
   }, [online]);
 
-  const cpu = cpuS[cpuS.length - 1], mem = memS[memS.length - 1];
+  const awaitingSample = online === true && !system;
+  const cpu = awaitingSample ? "—" : cpuS[cpuS.length - 1];
+  const mem = awaitingSample ? "—" : memS[memS.length - 1];
   const disk = system ? Math.round(system.diskPercent) : AGENT.disk;
   const diskUsed = system ? system.diskUsedGB : AGENT.diskDetail.used;
   const diskTotal = system ? system.diskTotalGB : AGENT.diskDetail.total;
@@ -72,22 +74,24 @@ function AgentBlock({ agent, apps }) {
         <span style={{ fontSize: 14, fontWeight: 700 }}>{name}</span>
         {addr ? <span className="mono" style={{ fontSize: 11.5, color: "var(--muted-fg)" }}>{addr}</span> : null}
         {online === false ? <Badge tone="error" dot style={{ marginLeft: "auto" }}>离线 · 显示缓存</Badge>
-          : online ? <Badge tone="success" dot style={{ marginLeft: "auto" }}>在线</Badge>
+          : online ? <Badge tone="success" dot style={{ marginLeft: "auto" }}>{awaitingSample ? "在线 · 等待采样" : "在线"}</Badge>
             : <span style={{ marginLeft: "auto", fontSize: 11.5, color: "var(--muted-fg)" }}>探测中…</span>}
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
-        <StatCard label="CPU" value={cpu} unit="%" series={cpuS} color="var(--info)" />
-        <StatCard label="内存" value={mem} unit="%" series={memS} color="var(--cyan)"
+        <StatCard label="CPU" value={cpu} unit={awaitingSample ? "" : "%"} series={awaitingSample ? null : cpuS} color="var(--info)" />
+        <StatCard label="内存" value={mem} unit={awaitingSample ? "" : "%"} series={awaitingSample ? null : memS} color="var(--cyan)"
           extra={<div style={{ fontSize: 11.5, color: "var(--muted-fg)" }}>{memLabel}</div>} />
         <div className="card card-pad" style={{ display: "flex", flexDirection: "column", gap: 8, boxShadow: "none" }}>
           <div style={{ display: "flex", alignItems: "center" }}>
             <span style={{ fontSize: 12.5, color: "var(--muted-fg)", fontWeight: 500 }}>磁盘水位</span>
-            {disk > 85 ? <Badge tone="error" style={{ marginLeft: "auto" }}>禁止部署</Badge> :
-              disk > 70 ? <Badge tone="warn" style={{ marginLeft: "auto" }}>接近阈值</Badge> : null}
+            {!awaitingSample && (disk > 85 ? <Badge tone="error" style={{ marginLeft: "auto" }}>禁止部署</Badge> :
+              disk > 70 ? <Badge tone="warn" style={{ marginLeft: "auto" }}>接近阈值</Badge> : null)}
           </div>
-          <div className="stat-num">{disk}<span style={{ fontSize: 14, color: "var(--muted-fg)", fontWeight: 500 }}> % · {diskUsed}/{diskTotal} GB</span></div>
-          <Progress value={disk} height={7} color={disk > 85 ? "var(--error)" : disk > 70 ? "var(--warn)" : "var(--success)"} />
+          {awaitingSample ? <div className="stat-num">—</div> : <>
+            <div className="stat-num">{disk}<span style={{ fontSize: 14, color: "var(--muted-fg)", fontWeight: 500 }}> % · {diskUsed}/{diskTotal} GB</span></div>
+            <Progress value={disk} height={7} color={disk > 85 ? "var(--error)" : disk > 70 ? "var(--warn)" : "var(--success)"} />
+          </>}
         </div>
       </div>
 
