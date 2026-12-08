@@ -69,6 +69,12 @@ func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, 
 	}
 	typeNames := columnTypeNames(rows, len(cols))
 
+	values := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	record := make([]any, len(cols))
 	rowCount := 0
 	for rows.Next() {
 		rowCount++
@@ -76,15 +82,9 @@ func ExportXLSX(ctx context.Context, adapter DataSourceAdapter, sqlText string, 
 			_ = sw.Flush()
 			return &ErrExportLimit{Reason: fmt.Sprintf("已达到 XLSX 最大导出行数限制 (%d 行)，请改用 CSV", ExportXLSXMaxRows)}
 		}
-		values := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
 		}
-		record := make([]interface{}, len(cols))
 		rowBytes := 0
 		for i, v := range values {
 			cell := valueToXLSX(v, typeNames[i])

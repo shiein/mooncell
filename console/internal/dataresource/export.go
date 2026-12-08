@@ -160,20 +160,20 @@ func ExportCSV(ctx context.Context, adapter DataSourceAdapter, sqlText string, w
 		return normalizeCSVWriteError(err)
 	}
 
+	values := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	record := make([]string, len(cols))
 	rowCount := 0
 	for rows.Next() {
 		if rowCount >= ExportMaxRows {
 			return &ErrExportLimit{Reason: fmt.Sprintf("已达到最大导出行数限制 (%d 行)", ExportMaxRows)}
 		}
-		values := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
 		}
-		record := make([]string, len(cols))
 		for i, v := range values {
 			record[i] = csvFormulaSafe(valueToCSV(v, typeNames[i]))
 		}
