@@ -13,8 +13,43 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 )
+
+func TestConsoleStaticCachePolicy(t *testing.T) {
+	h, err := consoleStatic(fstest.MapFS{
+		"index.html":              {Data: []byte("<html>Mooncell</html>")},
+		"assets/main-abCD12_3.js": {Data: []byte("1")},
+		"assets/logo.svg":         {Data: []byte("<svg/>")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path, tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	index := get("/", "")
+	tag := index.Header().Get("ETag")
+	if index.Code != http.StatusOK || index.Header().Get("Cache-Control") != "no-cache" || tag == "" {
+		t.Fatalf("index: %d %v", index.Code, index.Header())
+	}
+	if reused := get("/", tag); reused.Code != http.StatusNotModified || reused.Body.Len() != 0 {
+		t.Fatalf("conditional index: %d %q", reused.Code, reused.Body.String())
+	}
+	if asset := get("/assets/main-abCD12_3.js", ""); asset.Code != http.StatusOK || !strings.Contains(asset.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("hashed asset: %d %v", asset.Code, asset.Header())
+	}
+	for _, path := range []string{"/assets/logo.svg", "/assets/missing-abCD12_3.js"} {
+		if value := get(path, "").Header().Get("Cache-Control"); value != "" {
+			t.Fatalf("%s: unexpected Cache-Control %q", path, value)
+		}
+	}
+}
 
 func testStore(t *testing.T) *Store {
 	t.Helper()

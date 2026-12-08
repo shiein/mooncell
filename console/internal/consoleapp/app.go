@@ -1,13 +1,16 @@
 package consoleapp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
 	"os/signal"
+	"regexp"
 	"runtime"
 	"sync"
 	"syscall"
@@ -348,7 +351,11 @@ func Run(distFS fs.FS, version string, args []string) {
 	if err != nil {
 		log.Fatalf("[static] 无法读取嵌入的 dist: %v", err)
 	}
-	mux.Handle("/", http.FileServer(http.FS(sub)))
+	static, err := consoleStatic(sub)
+	if err != nil {
+		log.Fatalf("[static] 无法读取首页: %v", err)
+	}
+	mux.Handle("/", static)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Addr, cfg.Server.Port)
 	srv := &http.Server{
@@ -377,6 +384,36 @@ func Run(distFS fs.FS, version string, args []string) {
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		log.Fatalf("[server] %v", serveErr)
 	}
+}
+
+// Vite 默认文件名由资源名、八位内容指纹和扩展名组成。
+var fingerprintedAssetPath = regexp.MustCompile(`^/assets/[^/]+-[A-Za-z0-9_-]{8}\.[a-zA-Z0-9]+$`)
+
+func consoleStatic(dist fs.FS) (http.Handler, error) {
+	index, err := fs.ReadFile(dist, "index.html")
+	if err != nil {
+		return nil, err
+	}
+	indexTag := fmt.Sprintf(`"%x"`, sha256.Sum256(index))
+	files := http.FileServer(http.FS(dist))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			switch {
+			case r.URL.Path == "/":
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("ETag", indexTag)
+				http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(index))
+				return
+			case r.URL.Path == "/index.html":
+				w.Header().Set("Cache-Control", "no-cache")
+			case fingerprintedAssetPath.MatchString(r.URL.Path):
+				if info, err := fs.Stat(dist, r.URL.Path[1:]); err == nil && info.Mode().IsRegular() {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+			}
+		}
+		files.ServeHTTP(w, r)
+	}), nil
 }
 
 func buildHTTPHandler(mux http.Handler) http.Handler {
