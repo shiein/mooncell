@@ -611,7 +611,8 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     try {
       const { format: formatSQL } = await import('sql-formatter');
       // 加载期间如果编辑器已切换或文档/选区已变化，旧偏移量不能再用。
-      if (editorRef.current !== view || view?.state !== state) return;
+      if (editorRef.current !== view || (view && (!view.dom.isConnected ||
+          view.state.doc !== state.doc || !view.state.selection.eq(state.selection)))) return;
       const formatted = formatSQL(target.sql, { language: dialectFor(resource.dbType) });
       if (view) {
         view.dispatch({

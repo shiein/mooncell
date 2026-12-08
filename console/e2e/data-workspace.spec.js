@@ -54,4 +54,11 @@ test('SQL 工作台可从多语句选区定位并执行跨行建表语句', asyn
   await execute.click();
   await expect(page.getByText('DDL 执行成功 · 3ms')).toBeVisible();
   expect(executeRequests).toEqual([script, ddl]);
+
+  await editor.click();
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('select 1,2');
+  await page.getByRole('button', { name: '格式化', exact: true }).click();
+  await expect(editor.locator('.cm-line').nth(1)).toContainText('1,');
+  expect(executeRequests).toEqual([script, ddl]);
 });
