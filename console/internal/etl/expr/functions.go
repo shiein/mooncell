@@ -81,7 +81,7 @@ func functions() []fnDef {
 }
 
 // 保留名：这些名字不能作为裸字段名引用（须用 field("名")）。
-func reservedNames() map[string]bool {
+var reservedNames = sync.OnceValue(func() map[string]bool {
 	m := map[string]bool{"field": true, "var": true, "nil": true, "true": true, "false": true,
 		"in": true, "not": true, "and": true, "or": true, "matches": true, "contains": true,
 		"startsWith": true, "endsWith": true, "let": true, "if": true, "else": true}
@@ -89,7 +89,7 @@ func reservedNames() map[string]bool {
 		m[d.doc.Name] = true
 	}
 	return m
-}
+})
 
 func doc(name, cat, sig, ret, desc, insert string, ex ...Example) FuncDoc {
 	return FuncDoc{Name: name, Category: cat, Signature: sig, Returns: ret, Description: desc, Examples: ex, Insert: insert}

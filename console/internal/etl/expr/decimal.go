@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/expr-lang/expr"
 	"github.com/shopspring/decimal"
@@ -44,7 +45,7 @@ func decArgs(a []any) (decimal.Decimal, decimal.Decimal, error) {
 }
 
 // decimalOptions 返回运算符重载所需的 expr 选项。
-func decimalOptions() []expr.Option {
+var decimalOptions = sync.OnceValue(func() []expr.Option {
 	pairs := [][2]any{
 		{decType, decType}, {decType, 0}, {0, decType}, {decType, int64(0)}, {int64(0), decType},
 		{decType, 0.0}, {0.0, decType},
@@ -100,7 +101,7 @@ func decimalOptions() []expr.Option {
 		opts = append(opts, expr.Operator(op, fn))
 	}
 	return opts
-}
+})
 
 // signatures 为每对操作数类型生成 func(A, B) R 的类型签名（expr 用 new(func…) 指针表达签名）。
 func signatures(pairs [][2]any, ret any) []any {
