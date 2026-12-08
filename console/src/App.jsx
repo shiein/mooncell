@@ -57,6 +57,7 @@ function App() {
   const [session, setSession] = React.useState(null);
   const [role, setRole] = React.useState("admin");
   const [view, setView] = React.useState("login");
+  const sessionRestore = React.useRef(null);
   const [unlockRequest, setUnlockRequest] = React.useState(null);
   const unlockPending = React.useRef(null);
   const finishUnlock = (ok) => {
@@ -124,9 +125,10 @@ function App() {
   }, []);
 
   React.useEffect(() => {
-    let alive = true;
-    getSession().then((s) => {
-      if (alive && s) {
+    const request = new AbortController();
+    sessionRestore.current = request;
+    getSession(request.signal).then((s) => {
+      if (!request.signal.aborted && s) {
         const r = s.role || "viewer";
         const feat = s.features || { serverOperations: false };
         setSession(s.user);
@@ -136,7 +138,7 @@ function App() {
         setView("console");
       }
     });
-    return () => { alive = false; };
+    return () => { request.abort(); };
   }, []);
 
   // 会话失效统一回登录页:任何请求 401(闲置 1h 超时 / 关浏览器后 cookie 失效)→ 清状态并提示重新登录。
@@ -554,6 +556,7 @@ function App() {
   // 只接受后端登录返回的 {user, role};不再有任何前端绕过入口(演示向导已移除)。
   const login = (res) => {
     if (!res || !res.user) return; // 防御:无后端返回不进入主壳
+    sessionRestore.current?.abort();
     const r = res.role || "viewer";
     const feat = res.features || { serverOperations: false };
     // 先清空上一会话的角色数据,再切换身份；同一批 React 更新不会渲染旧账号数据。

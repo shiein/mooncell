@@ -44,10 +44,10 @@ async function logout() {
   } catch (e) { /* 忽略网络错误,前端无论如何清空会话 */ }
 }
 
-// 返回 { user, role, features },未登录返回 null
-async function getSession() {
+// 启动时探测已有会话；其 401 只表示探测结果为空，不应清除随后登录的会话。
+async function getSession(signal) {
   try {
-    const r = await fetch('/api/session', { credentials: 'same-origin' });
+    const r = await _rawFetch('/api/session', { credentials: 'same-origin', signal });
     if (!r.ok) return null;
     const d = await r.json();
     return d.user ? {

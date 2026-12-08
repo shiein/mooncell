@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 
 // 关键前端流程的端到端验证(真实 Console + SQLite,浏览器驱动真实前端)。
 const ADMIN = { user: 'admin', pass: '1qaz@WSX' };
@@ -46,6 +47,56 @@ test('刷新已登录页面只初始化一次会话', async ({ page }) => {
   await expect(page.getByRole('button', { name: /新建应用/ })).toBeVisible();
   expect(sessionRequests).toBe(1);
 });
+
+for (const status of [200, 401]) {
+  test(`主动登录优先于迟到的会话恢复响应（HTTP ${status}）`, async ({ page }) => {
+    await login(page);
+    const username = `session-${randomUUID()}`;
+    const password = randomUUID();
+    const created = await page.request.post('/api/users', { data: { username, password, appIds: [] } });
+    expect(created.ok()).toBeTruthy();
+
+    await page.addInitScript((responseStatus) => {
+      const fetch = window.fetch.bind(window);
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      window.fetch = async (url, options) => {
+        if (url !== '/api/session') return fetch(url, options);
+        const response = responseStatus === 200
+          ? await fetch(url, options)
+          : new Response('{}', { status: responseStatus });
+        window.delayedSession = {
+          status: response.status,
+          user: (await response.clone().json()).user,
+          release,
+        };
+        // 旧响应已到达，模拟其处理被延迟到新登录之后。
+        await held;
+        return response;
+      };
+    }, status);
+
+    await page.reload();
+    await page.waitForFunction(() => !!window.delayedSession);
+    expect(await page.evaluate(() => window.delayedSession.status)).toBe(status);
+    if (status === 200) {
+      expect(await page.evaluate(() => window.delayedSession.user)).toBe(ADMIN.user);
+    }
+    await usernameInput(page).fill(username);
+    await page.locator('input[type="password"]').fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByText(username, { exact: true })).toBeVisible();
+
+    await page.evaluate(() => {
+      window.delayedSession.release();
+      return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    await expect(page.getByText(username, { exact: true })).toBeVisible();
+    await expect(page.getByRole('navigation').getByRole('button', { name: 'Agent 管理', exact: true })).toHaveCount(0);
+    await expect(usernameInput(page)).toHaveCount(0);
+    expect((await (await page.request.get('/api/session')).json()).user).toBe(username);
+  });
+}
 
 test('登录 → 导航到应用列表 → 打开新建应用向导', async ({ page }) => {
   await login(page);
