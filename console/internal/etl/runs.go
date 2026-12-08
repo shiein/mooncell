@@ -873,10 +873,8 @@ func (a *activeRun) flushNodes(s *Service, parent string) {
 		}
 	}
 	a.mu.Unlock()
-	for _, n := range list {
-		if err := s.st.UpsertRunNode(n); err != nil {
-			log.Printf("[etl] 保存节点失败：%v", err)
-		}
+	if err := s.st.UpsertRunNodes(list); err != nil {
+		log.Printf("[etl] 保存节点失败：%v", err)
 	}
 }
 

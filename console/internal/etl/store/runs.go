@@ -225,6 +225,37 @@ func (s *Store) ListRuns(f RunFilter) ([]Run, error) {
 
 // UpsertRunNode 写入/更新节点状态。
 func (s *Store) UpsertRunNode(n RunNode) error {
+	_, err := s.db.Exec(upsertRunNodeSQL, runNodeArgs(n)...)
+	return err
+}
+
+func (s *Store) UpsertRunNodes(nodes []RunNode) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	args := make([][]any, len(nodes))
+	for i, n := range nodes {
+		args[i] = runNodeArgs(n)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(upsertRunNodeSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, row := range args {
+		if _, err := stmt.Exec(row...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func runNodeArgs(n RunNode) []any {
 	m, _ := json.Marshal(n.Metrics)
 	if n.OutputVars == nil {
 		n.OutputVars = map[string]core.Value{}
@@ -238,15 +269,16 @@ func (s *Store) UpsertRunNode(n RunNode) error {
 		b, _ := json.Marshal(n.Samples)
 		smp = string(b)
 	}
-	_, err := s.db.Exec(`INSERT INTO etl_run_nodes (run_id, node_id, node_name, node_type, parent_node, status, attempt, metrics_json,
+	return []any{n.RunID, n.NodeID, n.NodeName, n.NodeType, n.ParentNode, n.Status, n.Attempt, string(m),
+		string(v), n.Port, n.Error, smp, n.StartedAt, n.FinishedAt}
+}
+
+const upsertRunNodeSQL = `INSERT INTO etl_run_nodes (run_id, node_id, node_name, node_type, parent_node, status, attempt, metrics_json,
 			output_vars_json, port, error, samples_json, started_at, finished_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(run_id, parent_node, node_id) DO UPDATE SET node_name=excluded.node_name, node_type=excluded.node_type,
 			status=excluded.status, attempt=excluded.attempt, metrics_json=excluded.metrics_json, output_vars_json=excluded.output_vars_json,
-			port=excluded.port, error=excluded.error, samples_json=excluded.samples_json, started_at=excluded.started_at, finished_at=excluded.finished_at`,
-		n.RunID, n.NodeID, n.NodeName, n.NodeType, n.ParentNode, n.Status, n.Attempt, string(m), string(v), n.Port, n.Error, smp, n.StartedAt, n.FinishedAt)
-	return err
-}
+			port=excluded.port, error=excluded.error, samples_json=excluded.samples_json, started_at=excluded.started_at, finished_at=excluded.finished_at`
 
 // ListRunNodes 返回运行的全部节点。
 func (s *Store) ListRunNodes(runID string) ([]RunNode, error) {
