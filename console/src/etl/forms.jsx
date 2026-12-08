@@ -6,9 +6,10 @@
 import React from 'react';
 import { Field, Switch, Seg, Btn, Select, Icon } from '../components/primitives.jsx';
 import {
-  ExpressionEditor, SqlEditor, ConnectionSelect, TablePicker, FieldSelect, KindSelect, ListEditor, useColumns, FieldChip,
+  ConnectionSelect, TablePicker, FieldSelect, KindSelect, ListEditor, useColumns, FieldChip,
   Popover, usePopover,
 } from './components.jsx';
+import { ExpressionEditor, SqlEditor } from './editors.jsx';
 import { etlApi } from './api.js';
 import { KIND_LABEL } from './util.js';
 
