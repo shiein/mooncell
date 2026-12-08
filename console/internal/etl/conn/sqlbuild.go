@@ -138,7 +138,7 @@ type RowReader struct {
 	rows   *sql.Rows
 	d      Dialect
 	schema *core.Schema
-	h      *Handle
+	loc    *time.Location
 	vals   []any
 	ptrs   []any
 }
@@ -146,7 +146,7 @@ type RowReader struct {
 // NewRowReader 包装结果集；schema 由 SchemaFromRows 产生。
 func NewRowReader(h *Handle, rows *sql.Rows, schema *core.Schema) *RowReader {
 	n := schema.Len()
-	r := &RowReader{rows: rows, d: h.Dialect, schema: schema, h: h, vals: make([]any, n), ptrs: make([]any, n)}
+	r := &RowReader{rows: rows, d: h.Dialect, schema: schema, loc: h.Location(), vals: make([]any, n), ptrs: make([]any, n)}
 	for i := range r.vals {
 		r.ptrs[i] = &r.vals[i]
 	}
@@ -165,10 +165,9 @@ func (r *RowReader) Next() (core.Row, bool, error) {
 		return nil, false, err
 	}
 	row := make(core.Row, len(r.vals))
-	loc := r.h.Location()
 	for i, v := range r.vals {
 		f := r.schema.Field(i)
-		nv, err := r.d.Normalize(v, f, loc)
+		nv, err := r.d.Normalize(v, f, r.loc)
 		if err != nil {
 			return nil, false, core.NewRowError(f.Name, err)
 		}
