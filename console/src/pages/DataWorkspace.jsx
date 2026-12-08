@@ -3,7 +3,6 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import CodeMirror from '@uiw/react-codemirror';
 import { sql } from '@codemirror/lang-sql';
-import { format as formatSQL } from 'sql-formatter';
 import { useMC } from '../lib/data.js';
 import { findStatementRange } from '../lib/sql-editor.js';
 import {
@@ -604,19 +603,23 @@ function DataWorkspacePage({ resource, initialWorkspace, onBack }) {
     }
   };
 
-  const doFormat = () => {
+  const doFormat = async () => {
     const target = editorTarget();
     if (!target.sql) return;
+    const view = editorRef.current;
+    const state = view?.state;
     try {
+      const { format: formatSQL } = await import('sql-formatter');
+      // 加载期间如果编辑器已切换或文档/选区已变化，旧偏移量不能再用。
+      if (editorRef.current !== view || view?.state !== state) return;
       const formatted = formatSQL(target.sql, { language: dialectFor(resource.dbType) });
-      const view = editorRef.current;
       if (view) {
         view.dispatch({
           changes: { from: target.from, to: target.to, insert: formatted },
           selection: { anchor: target.from + formatted.length },
         });
       } else {
-        setSqlText(formatted);
+        setSqlText((current) => (current === sqlText ? formatted : current));
       }
     } catch (e) {
       toast('格式化失败，已保留原文', { tone: 'warn' });
