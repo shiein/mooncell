@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -182,5 +184,41 @@ func TestFrameGateBoundedDropAndEpochFence(t *testing.T) {
 	}
 	if next, ok := g.Ack(1, 3); ok || next != nil {
 		t.Fatal("stale epoch ack must be ignored")
+	}
+}
+
+func TestLaunchChromiumValidatesPathsAndSessionID(t *testing.T) {
+	vp := browserproto.Viewport{Width: 800, Height: 600}
+	if _, err := LaunchChromium(context.Background(), "relative/chrome", t.TempDir(), "ws_valid", vp, nil); err == nil {
+		t.Fatal("expected relative browser path to be rejected")
+	}
+	if _, err := LaunchChromium(context.Background(), "/bin/sh", "relative-work", "ws_valid", vp, nil); err == nil {
+		t.Fatal("expected relative work dir to be rejected")
+	}
+	for _, badID := range []string{"", "../escape", "a/b", "a\x00b", "-leading-dash"} {
+		if _, err := LaunchChromium(context.Background(), "/bin/sh", t.TempDir(), badID, vp, nil); err == nil {
+			t.Fatalf("expected session id %q to be rejected", badID)
+		}
+	}
+}
+
+func TestResidualSessionDirsIgnoresCheckArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"ws_abc", "check-probe-a", "check-artifacts", "unrelated"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ResidualSessionDirs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected exactly two session residue candidates, got %v", got)
+	}
+	for _, p := range got {
+		if filepath.Base(p) == "check-artifacts" || filepath.Base(p) == "unrelated" {
+			t.Fatalf("unexpected residual path %s", p)
+		}
 	}
 }

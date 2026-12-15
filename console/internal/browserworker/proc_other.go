@@ -68,3 +68,11 @@ func InspectHostDiagnostics() HostDiagnostics {
 		IsRoot: uid == 0,
 	}
 }
+
+// ProcessGroupAlive reports whether the session process group still exists on Unix dev hosts.
+func ProcessGroupAlive(pgid int) bool {
+	if pgid <= 0 || runtime.GOOS == "windows" {
+		return false
+	}
+	return syscall.Kill(-pgid, 0) == nil
+}

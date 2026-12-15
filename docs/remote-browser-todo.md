@@ -57,7 +57,7 @@
 
 ### Milestone M0：真实 Chromium 技术验证（打通端到端最小闭环）
 
-- [ ] **M0.1 Worker 真实 Chromium 生命周期与 `--check` 实机探针**
+- [x] **M0.1 Worker 真实 Chromium 生命周期与 `--check` 实机探针**
   - 在 `browserworker` 实现 Chromium 启动器：`os.Pipe()` 构造 fd 3/4（通过 `exec.Cmd.ExtraFiles` 仅传两端，关闭子进程未用端）、每会话独立 `--user-data-dir`、`ApplyProcessGroup`、优雅 `Browser.close` → 超时 `KillProcessGroup` → `Wait()` → 后代残留检查 → 删除临时目录。
   - 完善 `browserworker.RunCheck`（`mooncell-browser --check`）：用随包内置的无敏感数据 HTML 测试页（含“审批金额 ¥1,234.50”），真机实测沙箱启动、无外部调试监听、私有 CDP 管道、`Page.startScreencast` + `Page.screencastFrameAck`、`Emulation.setDeviceMetricsOverride`、`Input.insertText`、切标签、保存脱敏测试图、验证正常与异常退出后零进程/零目录残留，记录真实 `browserVersion`。
   - 补充 Worker 进程管理与协议替身单测。

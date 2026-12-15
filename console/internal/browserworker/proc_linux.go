@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -102,4 +103,45 @@ func InspectHostDiagnostics() HostDiagnostics {
 		d.UnprivilegedUsernsClone = strings.TrimSpace(string(raw))
 	}
 	return d
+}
+
+// ProcessGroupAlive reports whether any process still belongs to the session's process group.
+// Linux prefers /proc scanning so a reused PID cannot hide surviving descendants (§3.3).
+func ProcessGroupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			if _, convErr := strconv.Atoi(ent.Name()); convErr != nil {
+				continue
+			}
+			raw, readErr := os.ReadFile(filepath.Join("/proc", ent.Name(), "stat"))
+			if readErr != nil {
+				continue
+			}
+			text := string(raw)
+			endComm := strings.LastIndexByte(text, ')')
+			if endComm < 0 || endComm+2 >= len(text) {
+				continue
+			}
+			fields := strings.Fields(text[endComm+1:])
+			// After comm: field3=state, field4=ppid, field5=pgrp.
+			if len(fields) < 3 {
+				continue
+			}
+			if fields[2] == strconv.Itoa(pgid) {
+				return true
+			}
+		}
+		return false
+	}
+	if err := syscall.Kill(-pgid, 0); err == nil {
+		return true
+	}
+	return false
 }

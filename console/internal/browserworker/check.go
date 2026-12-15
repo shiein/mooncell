@@ -13,10 +13,10 @@ import (
 
 // CheckItem reports one diagnostic item from `mooncell-browser --check` (§3.2).
 type CheckItem struct {
-	Name    string `json:"name"`
-	Status  string `json:"status"` // pass | fail | warn | pending
-	Detail  string `json:"detail"`
-	Hint    string `json:"hint,omitempty"`
+	Name   string `json:"name"`
+	Status string `json:"status"` // pass | fail | warn | pending
+	Detail string `json:"detail"`
+	Hint   string `json:"hint,omitempty"`
 }
 
 // CheckReport is the structured output of `mooncell-browser --check` (§3.2).
@@ -34,12 +34,9 @@ type CheckReport struct {
 // RunCheck executes the §3.2 self-check suite using the actual service identity.
 // Any required item with status "fail" or unimplemented "pending" marks OK=false (fail-closed).
 //
-// TODO(devin)[M0]:
-//   - Implement live Chromium sandbox launch with private --remote-debugging-pipe and isolated temp dir.
-//   - Implement protocol capability check (Target create, Page.startScreencast + ack, Emulation resize,
-//     Input.insertText Chinese/English, tab switch, clean shutdown).
-//   - Render bundled non-sensitive Chinese font test page ("审批金额 ¥1,234.50") and save artifact image.
-//   - Verify zero lingering processes and temp directories after normal and forced exit.
+// The live probe starts real Chromium twice (normal and forced-exit paths) and verifies
+// private-pipe CDP, viewport resize, tab operations, Chinese text input/rendering, no external
+// TCP debug listener on Linux, and zero process/directory residue.
 func RunCheck(ctx context.Context, loaded *LoadedConfig) CheckReport {
 	_ = ctx
 	host := InspectHostDiagnostics()
@@ -140,13 +137,37 @@ func RunCheck(ctx context.Context, loaded *LoadedConfig) CheckReport {
 		})
 	}
 
-	// 6. Live Chromium sandbox / CDP pipe / font / cleanup probe (M0 TODO).
-	rep.add(CheckItem{
-		Name:   "chromium_live_probe",
-		Status: "pending",
-		Detail: "TODO(devin)[M0]: 尚未实现真实 Chromium 沙箱启动、私有 CDP 管道、中文“审批金额 ¥1,234.50”渲染与进程回收自检",
-		Hint:   "在 M0 完成后，该项须实测通过并输出 browserVersion 与脱敏测试图路径",
-	})
+	// 6. Live Chromium sandbox / CDP pipe / font / cleanup probe (§3.2).
+	if live, err := runLiveChromiumProbe(ctx, loaded); err != nil {
+		detail := fmt.Sprintf("真实 Chromium 自检失败: %v", err)
+		if live != nil && live.BrowserVersion != "" {
+			rep.BrowserVersion = live.BrowserVersion
+			detail += "；browserVersion=" + live.BrowserVersion
+		}
+		rep.add(CheckItem{
+			Name:   "chromium_live_probe",
+			Status: "fail",
+			Detail: detail,
+			Hint:   "检查浏览器依赖、沙箱/命名空间、字体、/dev/shm、工作目录权限及是否存在残留进程",
+		})
+	} else {
+		rep.BrowserVersion = live.BrowserVersion
+		listenerDetail := "Linux /proc 已确认进程组无 TCP 监听"
+		if !live.NoTCPListener {
+			listenerDetail = "非 Linux 开发机未完成 /proc 监听关联检查；生产 Linux 为强制项"
+		}
+		rep.add(CheckItem{
+			Name:   "chromium_live_probe",
+			Status: "pass",
+			Detail: fmt.Sprintf("browserVersion=%s；私有管道/视口/标签/中英文输入已通过；中文测试图=%s（%d bytes）；%s",
+				live.BrowserVersion, live.ArtifactPath, live.FrameBytes, listenerDetail),
+		})
+		rep.add(CheckItem{
+			Name:   "process_cleanup",
+			Status: "pass",
+			Detail: fmt.Sprintf("正常关闭耗时 %s、异常关闭耗时 %s；进程组与会话目录零残留", live.NormalCleanup, live.ForcedCleanup),
+		})
+	}
 
 	return rep
 }
