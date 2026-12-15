@@ -32,6 +32,22 @@ type Config struct {
 	DataResource     DataResourceConfig     `toml:"data_resource"`
 	ServerOperations ServerOperationsConfig `toml:"server_operations"`
 	ETL              ETLConfig              `toml:"etl"`
+	RemoteBrowser    RemoteBrowserConfig    `toml:"remote_browser"`
+}
+
+// RemoteBrowserConfig 对应 [remote_browser]：轻量远程浏览器模块（默认关闭）。
+// 仅启用时校验 public_origin 与 sites_file；错误配置使本模块不可用并告警，不影响其他模块。
+type RemoteBrowserConfig struct {
+	Enabled               bool     `toml:"enabled"`
+	PublicOrigin          string   `toml:"public_origin"`
+	TrustedProxies        []string `toml:"trusted_proxies"`
+	SitesFile             string   `toml:"sites_file"`
+	MaxSessionsTotal      int      `toml:"max_sessions_total"`
+	MaxSessionsPerUser    int      `toml:"max_sessions_per_user"`
+	MaxTabs               int      `toml:"max_tabs"`
+	StartupTimeoutSeconds int      `toml:"startup_timeout_seconds"`
+	IdleTimeoutMinutes    int      `toml:"idle_timeout_minutes"`
+	ReconnectSeconds      int      `toml:"reconnect_seconds"`
 }
 
 // ETLConfig 对应 [etl]：数据集成模块（转换 / 作业 / 调度）。仅管理员可见。
@@ -189,6 +205,17 @@ func loadConfig(path string) *Config {
 			SFTPMaxTransfersTotal:   10,
 			TransferResumeHours:     24,
 			ZmodemMaxTransferMB:     512,
+		},
+		// 远程浏览器默认关闭；首批试点采用保守限额，开启须配置 HTTPS public_origin 与 sites.toml。
+		RemoteBrowser: RemoteBrowserConfig{
+			Enabled:               false,
+			SitesFile:             "/etc/mooncell-browser/sites.toml",
+			MaxSessionsTotal:      1,
+			MaxSessionsPerUser:    1,
+			MaxTabs:               3,
+			StartupTimeoutSeconds: 15,
+			IdleTimeoutMinutes:    15,
+			ReconnectSeconds:      30,
 		},
 	}
 	// 文件不存在 → 只允许本地回环默认配置;文件存在但解析失败(语法错误/权限等)→ 直接退出。

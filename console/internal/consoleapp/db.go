@@ -16,6 +16,7 @@ import (
 	"mooncell/console/internal/dataresource"
 	"mooncell/console/internal/etl"
 	etlstore "mooncell/console/internal/etl/store"
+	"mooncell/console/internal/remotebrowser"
 	"mooncell/console/internal/serverops"
 )
 
@@ -136,6 +137,10 @@ func openDB(cfg *Config) *Store {
 	// 数据集成表无条件迁移（[etl].enabled 只控制服务与路由）。
 	if err := etl.Migrate(db); err != nil {
 		log.Fatalf("[db] 数据集成迁移失败: %v", err)
+	}
+	// 远程浏览器授权表无条件迁移（[remote_browser].enabled 只控制服务与路由）。
+	if err := remotebrowser.Migrate(db); err != nil {
+		log.Fatalf("[db] 远程浏览器迁移失败: %v", err)
 	}
 	rawPath := cfg.Database.Path
 	if rawPath == "" {
@@ -294,6 +299,16 @@ type UserInfo struct {
 	DataResourceGrants   []dataresource.DataResourceGrant `json:"dataResourceGrants"`   // 数据资源授权;admin 忽略(隐式全量)
 	ServerResourceGrants []serverops.ServerResourceGrant  `json:"serverResourceGrants"` // 服务器运维授权;admin 忽略(隐式全量)
 	EtlGrants            []etlstore.DefinitionGrant       `json:"etlGrants"`            // 数据集成定义授权;admin 忽略(隐式全量)
+	RemoteBrowserGrants  []remotebrowser.UserGrant        `json:"remoteBrowserGrants"`  // 远程浏览器站点授权（按 users.id 持久化）
+}
+
+func (s *Store) lookupUserID(username string) (int64, error) {
+	var id int64
+	err := s.db.QueryRow("SELECT id FROM users WHERE username = ?", username).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 func (s *Store) userRole(username string) string {
@@ -313,14 +328,16 @@ func (s *Store) lookupUserRole(username string) (string, error) {
 func (s *Store) listUsers() ([]UserInfo, error) {
 	// 注意:db.SetMaxOpenConns(1)。禁止在 rows 未 Close 时再 Query——会占死唯一连接,
 	// 用户管理页无限 loading,随后登录/hydrate 全部挂起。
-	rows, err := s.db.Query("SELECT username, role, created_at FROM users ORDER BY created_at")
+	rows, err := s.db.Query("SELECT id, username, role, created_at FROM users ORDER BY created_at")
 	if err != nil {
 		return nil, err
 	}
 	out := []UserInfo{}
+	userIDs := []int64{}
 	for rows.Next() {
+		var uid int64
 		var u UserInfo
-		if err := rows.Scan(&u.Username, &u.Role, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&uid, &u.Username, &u.Role, &u.CreatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -328,7 +345,9 @@ func (s *Store) listUsers() ([]UserInfo, error) {
 		u.DataResourceGrants = []dataresource.DataResourceGrant{}
 		u.ServerResourceGrants = []serverops.ServerResourceGrant{}
 		u.EtlGrants = []etlstore.DefinitionGrant{}
+		u.RemoteBrowserGrants = []remotebrowser.UserGrant{}
 		out = append(out, u)
+		userIDs = append(userIDs, uid)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -368,6 +387,11 @@ func (s *Store) listUsers() ([]UserInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 批量拉远程浏览器站点授权（按 users.id 映射，不向客户端暴露 user_id）。
+	rbGrantsByUID, err := remotebrowser.AllGrantsByUserID(s.db)
+	if err != nil {
+		return nil, err
+	}
 	for i := range out {
 		if apps, ok := byUser[out[i].Username]; ok {
 			out[i].AppIDs = apps
@@ -380,6 +404,9 @@ func (s *Store) listUsers() ([]UserInfo, error) {
 		}
 		if gs, ok := etlGrantsByUser[out[i].Username]; ok {
 			out[i].EtlGrants = gs
+		}
+		if gs, ok := rbGrantsByUID[userIDs[i]]; ok {
+			out[i].RemoteBrowserGrants = gs
 		}
 	}
 	return out, nil
@@ -397,13 +424,15 @@ func (s *Store) createUser(username, password, role string) error {
 	return err // UNIQUE 冲突 → 用户名已存在
 }
 
-// createUserBundle 在一个 SQLite 事务中创建用户、应用授权、数据资源授权与服务器运维授权。
+// createUserBundle 在一个 SQLite 事务中创建用户、应用授权、数据资源授权、服务器运维、数据集成与远程浏览器授权。
 func (s *Store) createUserBundle(
 	username, password, role string,
 	appIDs []string,
 	grants []dataresource.DataResourceGrant,
 	serverGrants []serverops.ServerResourceGrant,
 	etlGrants []etlstore.DefinitionGrant,
+	rbGrants []remotebrowser.UserGrant,
+	rbCatalog *remotebrowser.SiteCatalog,
 	grantedBy string,
 ) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -415,10 +444,15 @@ func (s *Store) createUserBundle(
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(
+	res, err := tx.Exec(
 		"INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-		username, string(hash), role, time.Now().UnixMilli()); err != nil {
+		username, string(hash), role, time.Now().UnixMilli())
+	if err != nil {
 		return err
+	}
+	newUserID, err := res.LastInsertId()
+	if err != nil || newUserID <= 0 {
+		return errors.New("获取新建用户 ID 失败")
 	}
 	for _, id := range appIDs {
 		id = strings.TrimSpace(id)
@@ -438,6 +472,11 @@ func (s *Store) createUserBundle(
 	}
 	if err := etlstore.SetUserGrantsTx(tx, username, etlGrants, grantedBy); err != nil {
 		return err
+	}
+	if len(rbGrants) > 0 {
+		if err := remotebrowser.SetUserGrantsTx(tx, newUserID, rbGrants, grantedBy, rbCatalog); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -520,42 +559,61 @@ func (s *Store) updateUserPassword(username, password string) error {
 // admin 仅在「删除后仍至少剩 1 个 admin」时才删。
 // 返回是否实际删除(false 且 err==nil = 被守卫拦下或用户不存在)。
 func (s *Store) deleteUser(username string) (bool, error) {
+	deleted, _, err := s.deleteUserWithID(username)
+	return deleted, err
+}
+
+// deleteUserWithID 原子删除用户并返回其原 users.id，供运行时失效远程浏览器会话（§5.3）。
+// 事务内先取 ID 并清理 remote_browser_grants；若用户删除影响行数不为 1（如最后一名管理员受保护），整笔回滚。
+func (s *Store) deleteUserWithID(username string) (bool, int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer tx.Rollback()
+	var targetUID int64
+	if err := tx.QueryRow("SELECT id FROM users WHERE username = ?", username).Scan(&targetUID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if err := remotebrowser.DeleteUserGrantsTx(tx, targetUID); err != nil {
+		return false, 0, err
+	}
 	res, err := tx.Exec(
 		`DELETE FROM users
 		 WHERE username = ?
 		   AND (role != 'admin' OR (SELECT COUNT(*) FROM users WHERE role = 'admin') > 1)`,
 		username)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	n, _ := res.RowsAffected()
-	if n > 0 {
-		for _, stmt := range []string{
-			"DELETE FROM sessions WHERE username = ?",
-			"DELETE FROM user_apps WHERE username = ?",
-			"DELETE FROM data_resource_grants WHERE username = ?",
-			"DELETE FROM saved_sql WHERE username = ?",
-			"DELETE FROM server_resource_grants WHERE username = ?",
-			"DELETE FROM etl_grants WHERE username = ?",
-			"DELETE FROM etl_connection_grants WHERE username = ?",
-		} {
-			if _, err := tx.Exec(stmt, username); err != nil {
-				return false, err
-			}
+	if n != 1 {
+		// 未实际删除（如最后一名管理员保护）→ 回滚上面对 remote_browser_grants 的清理。
+		return false, 0, nil
+	}
+	for _, stmt := range []string{
+		"DELETE FROM sessions WHERE username = ?",
+		"DELETE FROM user_apps WHERE username = ?",
+		"DELETE FROM data_resource_grants WHERE username = ?",
+		"DELETE FROM saved_sql WHERE username = ?",
+		"DELETE FROM server_resource_grants WHERE username = ?",
+		"DELETE FROM etl_grants WHERE username = ?",
+		"DELETE FROM etl_connection_grants WHERE username = ?",
+	} {
+		if _, err := tx.Exec(stmt, username); err != nil {
+			return false, 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return n > 0, nil
+	return true, targetUID, nil
 }
 
-// updateUserBundle 在同一 SQLite 事务中更新口令(可选)、应用/数据资源/服务器授权(可选)。
+// updateUserBundle 在同一 SQLite 事务中更新口令(可选)与各类授权(可选)。
 // 任一失败整单回滚，避免半成品。
 func (s *Store) updateUserBundle(
 	username, password string,
@@ -563,6 +621,8 @@ func (s *Store) updateUserBundle(
 	grants *[]dataresource.DataResourceGrant,
 	serverGrants *[]serverops.ServerResourceGrant,
 	etlGrants *[]etlstore.DefinitionGrant,
+	rbGrants *[]remotebrowser.UserGrant,
+	rbCatalog *remotebrowser.SiteCatalog,
 	grantedBy string,
 	beforeCommit func(),
 ) error {
@@ -580,6 +640,11 @@ func (s *Store) updateUserBundle(
 		return err
 	}
 	defer tx.Rollback()
+
+	var targetUID int64
+	if err := tx.QueryRow("SELECT id FROM users WHERE username = ?", username).Scan(&targetUID); err != nil {
+		return err
+	}
 
 	if hash != nil {
 		res, err := tx.Exec("UPDATE users SET password_hash = ? WHERE username = ?", string(hash), username)
@@ -616,6 +681,11 @@ func (s *Store) updateUserBundle(
 	}
 	if etlGrants != nil {
 		if err := etlstore.SetUserGrantsTx(tx, username, *etlGrants, grantedBy); err != nil {
+			return err
+		}
+	}
+	if rbGrants != nil {
+		if err := remotebrowser.SetUserGrantsTx(tx, targetUID, *rbGrants, grantedBy, rbCatalog); err != nil {
 			return err
 		}
 	}
@@ -666,6 +736,7 @@ func sessionLeaseID(token string) string {
 }
 
 type loginSession struct {
+	UserID   int64
 	Username string
 	LeaseID  string
 }
@@ -681,10 +752,10 @@ func (s *Store) sessionWithRole(token string) (loginSession, string, bool) {
 	var role string
 	var created, exp int64
 	if err := s.db.QueryRow(`
-		SELECT s.username, s.lease_id, s.created_at, s.expires_at, COALESCE(u.role, '')
+		SELECT s.username, s.lease_id, s.created_at, s.expires_at, COALESCE(u.role, ''), COALESCE(u.id, 0)
 		FROM sessions AS s LEFT JOIN users AS u ON u.username = s.username
 		WHERE s.token = ?`, token,
-	).Scan(&sess.Username, &sess.LeaseID, &created, &exp, &role); err != nil {
+	).Scan(&sess.Username, &sess.LeaseID, &created, &exp, &role, &sess.UserID); err != nil {
 		return loginSession{}, "", false
 	}
 	if sess.LeaseID == "" {

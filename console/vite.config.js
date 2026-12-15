@@ -25,9 +25,12 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    // 开发态:前端 5173,后端 Hono 8787,/api 走代理
+    // 开发态:前端 5173,后端 8787,/api 走代理（ws:true 显式支持远程浏览器/SSH WebSocket 升级，保留原始 Origin）
     proxy: {
-      '/api': 'http://localhost:8787',
+      '/api': {
+        target: 'http://localhost:8787',
+        ws: true,
+      },
     },
   },
 });

@@ -23,6 +23,7 @@ import (
 
 	"mooncell/console/internal/dataresource"
 	"mooncell/console/internal/etl"
+	"mooncell/console/internal/remotebrowser"
 	"mooncell/console/internal/serverops"
 )
 
@@ -174,6 +175,37 @@ func Run(distFS fs.FS, version string, args []string) {
 		log.Printf("[serverops] 服务器运维功能已启用")
 	}
 
+	// 轻量远程浏览器模块：迁移已在 openDB 完成；按 feature flag 组装服务与路由（不依赖 SSH 开关）。
+	rbCfg := remotebrowser.Config{
+		Enabled:               cfg.RemoteBrowser.Enabled,
+		PublicOrigin:          cfg.RemoteBrowser.PublicOrigin,
+		TrustedProxies:        cfg.RemoteBrowser.TrustedProxies,
+		SitesFile:             cfg.RemoteBrowser.SitesFile,
+		MaxSessionsTotal:      cfg.RemoteBrowser.MaxSessionsTotal,
+		MaxSessionsPerUser:    cfg.RemoteBrowser.MaxSessionsPerUser,
+		MaxTabs:               cfg.RemoteBrowser.MaxTabs,
+		StartupTimeoutSeconds: cfg.RemoteBrowser.StartupTimeoutSeconds,
+		IdleTimeoutMinutes:    cfg.RemoteBrowser.IdleTimeoutMinutes,
+		ReconnectSeconds:      cfg.RemoteBrowser.ReconnectSeconds,
+	}
+	rbSvc := remotebrowser.NewService(store.db, rbCfg)
+	defer rbSvc.Close()
+	a.remoteBrowser = rbSvc
+	rbSvc.SetSessionValidator(func(loginSessionID string) bool {
+		return a.store.loginSessionActive(loginSessionID)
+	})
+	rbSvc.SetTouchSession(func(loginSessionID string) {
+		a.store.touchLeaseSession(loginSessionID)
+	})
+	if rbCfg.Enabled {
+		rbSvc.Start()
+		if rbSvc.Ready() {
+			log.Printf("[remote-browser] 远程浏览器模块已启用（站点 %d 个）", len(rbSvc.Catalog().List()))
+		} else {
+			log.Printf("[remote-browser] 远程浏览器已开启但配置未就绪: %v", rbSvc.InitError())
+		}
+	}
+
 	// 数据集成：独立模块（连接、转换、作业、调度），与其它业务无数据耦合。
 	if cfg.ETL.Enabled {
 		etlSvc, err := etl.New(store.db, cfg.Database.Path, etl.Config{
@@ -203,6 +235,7 @@ func Run(distFS fs.FS, version string, args []string) {
 			for _, sess := range store.reapExpiredSessions(time.Now()) {
 				dataResSvc.InvalidateLoginSession(sess.LeaseID)
 				serverOpsSvc.InvalidateLoginSession(sess.LeaseID)
+				rbSvc.InvalidateLoginSession(sess.LeaseID)
 			}
 		}
 	}()
@@ -319,6 +352,11 @@ func Run(distFS fs.FS, version string, args []string) {
 	// 数据集成:admin 全量；普通用户按 etl_grants 定义级授权（handler 内强制校验）
 	if a.etl != nil {
 		a.etl.RegisterRoutes(mux, a.requireAuthETL)
+	}
+
+	// 轻量远程浏览器：仅 enabled 时注册业务路由（关闭时由静态分发返回 404，不占用业务入口）。
+	if rbCfg.Enabled {
+		rbSvc.RegisterRoutes(mux, a.requireAuthRB)
 	}
 
 	// 多 Agent 管理:仅 admin

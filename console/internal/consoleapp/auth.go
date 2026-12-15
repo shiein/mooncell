@@ -13,6 +13,7 @@ import (
 	"mooncell/console/internal/dataresource"
 	"mooncell/console/internal/etl"
 	etlstore "mooncell/console/internal/etl/store"
+	"mooncell/console/internal/remotebrowser"
 	"mooncell/console/internal/serverops"
 )
 
@@ -47,9 +48,17 @@ type api struct {
 	appUnlockLimiter loginThrottle
 	selfUpdateMu     sync.Mutex            // Console 自更新全局串行:固定临时路径 <exe>.new 不能被并发推送互相踩
 	agentBinMu       sync.Mutex            // 保护 Agent 升级包二进制与元数据 .json 的配对读写与原子替换
-	dataResSvc       *dataresource.Service // 数据资源模块服务（工作台事务回滚等）
-	serverOps        *serverops.Service    // 服务器运维（SSH/SFTP）；nil 表示未启用
-	etl              *etl.Service          // 数据集成；nil 表示未启用
+	dataResSvc       *dataresource.Service  // 数据资源模块服务（工作台事务回滚等）
+	serverOps        *serverops.Service     // 服务器运维（SSH/SFTP）；nil 表示未启用
+	etl              *etl.Service           // 数据集成；nil 表示未启用
+	remoteBrowser    *remotebrowser.Service // 轻量远程浏览器；Enabled=false 时仅保留 schema 兼容
+}
+
+func (a *api) remoteBrowserCatalog() *remotebrowser.SiteCatalog {
+	if a.remoteBrowser == nil {
+		return nil
+	}
+	return a.remoteBrowser.Catalog()
 }
 
 func randomToken() string {
@@ -112,10 +121,12 @@ func (a *api) login(w http.ResponseWriter, r *http.Request) {
 		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+	userID, _ := a.store.lookupUserID(username)
+	role := a.store.userRole(username)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":     username,
-		"role":     a.store.userRole(username),
-		"features": a.featureFlags(username, a.store.userRole(username)),
+		"role":     role,
+		"features": a.featureFlags(userID, username, role),
 	})
 }
 
@@ -152,7 +163,7 @@ func (a *api) session(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":     sess.Username,
 		"role":     role,
-		"features": a.featureFlags(sess.Username, role),
+		"features": a.featureFlags(sess.UserID, sess.Username, role),
 	})
 }
 
@@ -170,16 +181,18 @@ func (a *api) touchLoginSession(w http.ResponseWriter, r *http.Request) {
 // featureFlags 返回前端能力开关与相关客户端软限制。
 // zmodemMaxTransferMB 仅为浏览器侧软上限（ZMODEM 走 PTY 裸字节，服务端不强制）。
 // etl 对普通用户按定义级授权判定：无任何授权则入口隐藏（接口层仍有逐路由强制校验）。
-func (a *api) featureFlags(username, role string) map[string]any {
+func (a *api) featureFlags(userID int64, username, role string) map[string]any {
 	enabled := a.serverOps != nil && a.serverOps.Enabled()
 	etlVisible := a.etl != nil
 	if etlVisible && !isAdmin(role) {
 		ok, err := etlstore.HasAnyGrant(a.store.db, username)
 		etlVisible = err == nil && ok
 	}
+	rbVisible := a.remoteBrowser != nil && a.remoteBrowser.VisibleForUser(userID, isAdmin(role))
 	out := map[string]any{
 		"serverOperations": enabled,
 		"etl":              etlVisible,
+		"remoteBrowser":    rbVisible,
 	}
 	if a.serverOps != nil {
 		out["zmodemMaxTransferMB"] = a.serverOps.Config().ZmodemMaxTransferMB
@@ -199,6 +212,9 @@ func (a *api) invalidateLoginSession(leaseID string) {
 	}
 	if a.serverOps != nil {
 		a.serverOps.InvalidateLoginSession(leaseID)
+	}
+	if a.remoteBrowser != nil {
+		a.remoteBrowser.InvalidateLoginSession(leaseID)
 	}
 }
 
@@ -323,5 +339,17 @@ func (a *api) requireAuthSO(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, serverops.WithSession(r, sess.Username, role, sess.LeaseID))
+	}
+}
+
+// requireAuthRB 是远程浏览器模块的认证 wrapper：校验精确登录态及有效 users.id 并注入 Principal（§5.3）。
+func (a *api) requireAuthRB(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, role, ok := a.currentSession(r)
+		if !ok || sess.UserID <= 0 {
+			remotebrowser.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "未登录或用户身份无效", false)
+			return
+		}
+		next(w, remotebrowser.WithSession(r, sess.UserID, sess.Username, role, sess.LeaseID))
 	}
 }

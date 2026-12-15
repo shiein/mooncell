@@ -2,11 +2,13 @@ package consoleapp
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"mooncell/console/internal/dataresource"
 	etlstore "mooncell/console/internal/etl/store"
+	"mooncell/console/internal/remotebrowser"
 	"mooncell/console/internal/serverops"
 )
 
@@ -30,6 +32,7 @@ func (a *api) createUser(w http.ResponseWriter, r *http.Request) {
 		DataResourceGrants   []dataresource.DataResourceGrant `json:"dataResourceGrants"`
 		ServerResourceGrants []serverops.ServerResourceGrant  `json:"serverResourceGrants"`
 		EtlGrants            []etlstore.DefinitionGrant       `json:"etlGrants"`
+		RemoteBrowserGrants  []remotebrowser.UserGrant        `json:"remoteBrowserGrants"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
@@ -57,6 +60,8 @@ func (a *api) createUser(w http.ResponseWriter, r *http.Request) {
 		body.DataResourceGrants,
 		body.ServerResourceGrants,
 		body.EtlGrants,
+		body.RemoteBrowserGrants,
+		a.remoteBrowserCatalog(),
 		a.sessionUser(r),
 	); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "创建失败:用户名可能已存在或授权无效"})
@@ -85,6 +90,7 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 		DataResourceGrants   *[]dataresource.DataResourceGrant `json:"dataResourceGrants"`   // 非 nil 则全量替换数据资源授权
 		ServerResourceGrants *[]serverops.ServerResourceGrant  `json:"serverResourceGrants"` // 非 nil 则全量替换服务器运维授权
 		EtlGrants            *[]etlstore.DefinitionGrant       `json:"etlGrants"`            // 非 nil 则全量替换数据集成授权
+		RemoteBrowserGrants  *[]remotebrowser.UserGrant        `json:"remoteBrowserGrants"`  // 非 nil 则全量替换远程浏览器授权；省略表示保留
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
@@ -135,6 +141,39 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		etlGrants = &g
 	}
+	targetUID, err := a.store.lookupUserID(target)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取用户标识失败"})
+		return
+	}
+	var revokedRBSites []string
+	if body.RemoteBrowserGrants != nil && targetUID > 0 {
+		oldRBGrants, err := remotebrowser.UserGrants(a.store.db, targetUID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取远程浏览器授权失败"})
+			return
+		}
+		nextRB := make(map[string]string, len(*body.RemoteBrowserGrants))
+		for _, g := range *body.RemoteBrowserGrants {
+			nextRB[strings.TrimSpace(g.SiteID)] = strings.TrimSpace(g.PolicyDigest)
+		}
+		for _, old := range oldRBGrants {
+			if digest, still := nextRB[old.SiteID]; !still || digest != old.PolicyDigest {
+				revokedRBSites = append(revokedRBSites, old.SiteID)
+			}
+		}
+		// 事务前先封锁被撤权站点的新建准入，防止提交竞态；defer 确保回滚或提交后恢复准入（§5.3）。
+		if a.remoteBrowser != nil {
+			for _, siteID := range revokedRBSites {
+				a.remoteBrowser.BlockUserSite(targetUID, siteID)
+			}
+			defer func() {
+				for _, siteID := range revokedRBSites {
+					a.remoteBrowser.UnblockUserSite(targetUID, siteID)
+				}
+			}()
+		}
+	}
 	var beforeCommit func()
 	if grants != nil || serverGrants != nil {
 		beforeCommit = func() {
@@ -147,18 +186,30 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := a.store.updateUserBundle(target, body.Password, appIDs, grants, serverGrants, etlGrants, actor, beforeCommit); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "更新用户失败: " + err.Error()})
+	if err := a.store.updateUserBundle(target, body.Password, appIDs, grants, serverGrants, etlGrants, body.RemoteBrowserGrants, a.remoteBrowserCatalog(), actor, beforeCommit); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, remotebrowser.ErrInvalidGrant) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]string{"error": "更新用户失败: " + err.Error()})
 		return
 	}
+	if a.remoteBrowser != nil && targetUID > 0 {
+		for _, siteID := range revokedRBSites {
+			a.remoteBrowser.InvalidateUserSite(targetUID, siteID)
+		}
+	}
 	if strings.TrimSpace(body.Password) != "" {
-		// 先删库内登录会话再清理工作台/SSH 会话与内存凭据，防在途重建。
+		// 先删库内登录会话再清理工作台/SSH/远程浏览器会话与内存凭据，防在途重建。
 		a.store.deleteUserSessions(target)
 		if a.dataResSvc != nil {
 			a.dataResSvc.InvalidateAllForUser(target)
 		}
 		if a.serverOps != nil {
 			a.serverOps.InvalidateUser(target)
+		}
+		if a.remoteBrowser != nil && targetUID > 0 {
+			a.remoteBrowser.InvalidateUser(targetUID)
 		}
 	}
 	a.store.appendAudit(actor, "更新用户", target, "成功")
@@ -178,8 +229,8 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除最后一个管理员"})
 		return
 	}
-	// 先原子删除数据库用户及授权记录，再清理该用户全部数据资源工作台与 SSH 会话。
-	deleted, err := a.store.deleteUser(target)
+	// 先原子删除数据库用户及授权记录，再清理该用户全部数据资源工作台、SSH 与远程浏览器会话。
+	deleted, deletedUID, err := a.store.deleteUserWithID(target)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "删除失败"})
 		return
@@ -193,6 +244,9 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.serverOps != nil {
 		a.serverOps.InvalidateUser(target)
+	}
+	if a.remoteBrowser != nil && deletedUID > 0 {
+		a.remoteBrowser.InvalidateUser(deletedUID)
 	}
 	a.store.appendAudit(me, "删除用户", target, "成功")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

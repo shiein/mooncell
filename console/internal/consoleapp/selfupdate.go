@@ -53,7 +53,11 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	var deployDraining, restartScheduled bool
 	var endETLDrain func()
+	var endRBDrain func()
 	release := func() {
+		if endRBDrain != nil {
+			endRBDrain()
+		}
 		if endETLDrain != nil {
 			endETLDrain()
 		}
@@ -92,6 +96,14 @@ func (a *api) selfUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		endETLDrain = a.etl.EndDrain
+	}
+	// 轻量远程浏览器:排空准入;有创建中/活动/断线保留/关闭中的会话则拒绝自更新（§5.4 / A11）。
+	if a.remoteBrowser != nil && a.remoteBrowser.Enabled() {
+		if err := a.remoteBrowser.BeginDrain(); err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "存在活动远程浏览器会话，请先结束会话后再自更新"})
+			return
+		}
+		endRBDrain = a.remoteBrowser.EndDrain
 	}
 
 	// 自更新是 Linux 部署特性(nohup 无监管场景):darwin 上跑的 Console(开发机)拒绝任何上传,
