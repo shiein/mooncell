@@ -90,7 +90,7 @@
     - 创建/重连/撤权/改密/删用户/策略变化并发竞态、自更新 `BeginDrain`/`EndDrain` 与活动会话 `409`。
   - **Commit 节点**：`feat(remotebrowser): complete idle warning, lifecycle sweeps, and security regression tests`
 
-- [ ] **M1.2 独立 HTTPS/WSS Playwright E2E 与 M1 验收（A01–A09、A11）**
+- [x] **M1.2 独立 HTTPS/WSS Playwright E2E 与 M1 验收（A01–A09、A11）**
   - 在 `console/e2e/` 新增独立的远程浏览器 E2E 套件与临时自签名 HTTPS 测试启动器（不修改现有 HTTP `playwright.config.js` 的默认行为，不为测试放宽生产授权/TLS/沙箱策略）。
   - 覆盖 A01–A09、A11 核心场景，删除 M0 遗留的临时硬编码入口（如有）。
   - 确认现有全量回归（`pnpm build`、`go test -race ./...`、`go vet ./...`、`pnpm test:e2e`）全部通过。
