@@ -928,7 +928,14 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 		return true, nil
 
 	case browserproto.MsgCancelTransfer:
-		return false, errors.New("受控文件传输将在 M2.2 里程碑开放，当前站点会话未启用")
+		if msg.TransferID == "" {
+			return false, errors.New("cancelTransfer 缺少 transferId")
+		}
+		payload := browserproto.CancelTransferPayload{TransferID: msg.TransferID}
+		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCCancelTransfer, payload, 3*time.Second); err != nil {
+			return false, err
+		}
+		return true, nil
 	default:
 		return false, fmt.Errorf("不支持的控制消息类型 %q", msg.Type)
 	}

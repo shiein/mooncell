@@ -316,6 +316,13 @@ type UploadBindPayload struct {
 	Size      int64  `json:"size"`
 }
 
+// UploadBindResultPayload returns the server-generated transferId for an accepted upload.
+type UploadBindResultPayload struct {
+	TransferID string `json:"transferId"`
+	Filename   string `json:"filename"`
+	MaxBytes   int64  `json:"maxBytes"`
+}
+
 // TransferChunkPayload streams one bounded file chunk in either direction (M2).
 // Data is JSON-base64 encoded by design inside the local IPC envelope; chunks stay small.
 type TransferChunkPayload struct {
@@ -328,9 +335,11 @@ type TransferChunkPayload struct {
 	Filename   string `json:"filename,omitempty"`
 }
 
-// DownloadReadPayload asks the Worker to stream one completed download transfer (M2).
+// DownloadReadPayload asks the Worker to read one bounded chunk from a completed download (M2).
 type DownloadReadPayload struct {
 	TransferID string `json:"transferId"`
+	Offset     int64  `json:"offset,omitempty"`
+	MaxBytes   int    `json:"maxBytes,omitempty"`
 }
 
 // CancelTransferPayload identifies a transfer cancellation request.

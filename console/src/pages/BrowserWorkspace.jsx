@@ -15,6 +15,7 @@ import {
   deleteRemoteBrowserSession,
   remoteBrowserWsUrl,
   remoteBrowserDownloadUrl,
+  uploadRemoteBrowserFile,
   parseBinaryFrame,
   generateRequestId,
   friendlyRemoteBrowserError,
@@ -99,6 +100,25 @@ function clipboardCopyReasonText(reason) {
   }
 }
 
+function fmtTransferBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KiB`;
+  return `${(v / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function transferStageMeta(stage) {
+  switch (stage) {
+    case 'uploading': return { label: '正在传到远程浏览器', tone: 'info' };
+    case 'delivered': return { label: '已交给网页', tone: 'success' };
+    case 'downloading': return { label: '远端下载中', tone: 'info' };
+    case 'ready': return { label: '可保存到本地', tone: 'success' };
+    case 'cancelled': return { label: '已取消', tone: 'outline' };
+    case 'failed': return { label: '失败', tone: 'error' };
+    default: return { label: stage || '处理中', tone: 'info' };
+  }
+}
+
 export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [siteMeta, setSiteMeta] = React.useState(null);
   // phase: checking | idle-ready | starting | connecting | active | conflict | detached | ended | error
@@ -125,12 +145,16 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [dialogPrompt, setDialogPrompt] = React.useState('');
   const [transfers, setTransfers] = React.useState([]);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [fileChooser, setFileChooser] = React.useState(null); // {chooserId, tabId, epoch, maxBytes}
+  const [localUpload, setLocalUpload] = React.useState(null); // {filename, loaded, total}
   const [pasteFallbackOpen, setPasteFallbackOpen] = React.useState(false);
   const [pasteFallbackText, setPasteFallbackText] = React.useState('');
 
   const stageRef = React.useRef(null);
   const canvasRef = React.useRef(null);
   const imeFloatRef = React.useRef(null);
+  const fileInputRef = React.useRef(null);
+  const uploadAbortRef = React.useRef(null);
   const wsRef = React.useRef(null);
   const mountedRef = React.useRef(true);
   const probeSeqRef = React.useRef(0);
@@ -479,6 +503,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               epochRef.current = msg.epoch;
               lastSeqRef.current = 0;
               clearCanvas();
+              setFileChooser(null);
             }
             if (Array.isArray(msg.tabs)) setTabs(msg.tabs);
             if (msg.activeTabId) setActiveTabId(msg.activeTabId);
@@ -490,6 +515,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             break;
           case 'idleWarning': {
             releaseAllInputs();
+            setFileChooser(null);
             const nextWarn = msg.idleWarning ? { ...msg.idleWarning, receivedAt: Date.now() } : null;
             idleWarningRef.current = nextWarn;
             setIdleWarning(nextWarn);
@@ -538,6 +564,12 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               toast(msg.text, { tone: 'info', icon: 'alert' });
             }
             break;
+          case 'fileChooser':
+            if (msg.fileChooser && msg.fileChooser.chooserId) {
+              releaseAllInputs();
+              setFileChooser(msg.fileChooser);
+            }
+            break;
           case 'transfer':
             if (msg.transfer) {
               setTransfers((prev) => {
@@ -555,10 +587,16 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             break;
           case 'closed':
             clearCanvas();
+            if (uploadAbortRef.current) {
+              try { uploadAbortRef.current(); } catch (_) {}
+              uploadAbortRef.current = null;
+            }
             idleWarningRef.current = null;
             setIdleWarning(null);
             setIdleContinuePending(false);
             setDialog(null);
+            setFileChooser(null);
+            setLocalUpload(null);
             setPasteFallbackOpen(false);
             setPasteFallbackText('');
             setSessionId(null);
@@ -577,6 +615,10 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     ws.onclose = () => {
       if (wsRef.current !== ws) return;
       wsRef.current = null;
+      if (uploadAbortRef.current) {
+        try { uploadAbortRef.current(); } catch (_) {}
+        uploadAbortRef.current = null;
+      }
       pressedKeysRef.current.clear();
       pressedButtonsRef.current = 0;
       streamPausedLocallyRef.current = false;
@@ -584,6 +626,8 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       setIdleWarning(null);
       setIdleContinuePending(false);
       setDialog(null);
+      setFileChooser(null);
+      setLocalUpload(null);
       setPasteFallbackOpen(false);
       setPasteFallbackText('');
       setPhase((cur) => (cur === 'ended' || cur === 'error' ? cur : 'detached'));
@@ -809,6 +853,8 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     setIdleWarning(null);
     setIdleContinuePending(false);
     setDialog(null);
+    setFileChooser(null);
+    setLocalUpload(null);
     setPasteFallbackOpen(false);
     setPasteFallbackText('');
     setSessionId(null);
@@ -870,7 +916,51 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     setPasteFallbackOpen(true);
   }, [caps.allowClipboard, releaseAllInputs, sendPlainTextPaste]);
 
-  // TODO(devin)[M2.2]: wire upload file chooser, download progress/cancel (§8).
+  const handleLocalFileSelected = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    const chooser = fileChooser;
+    if (!file || !chooser || !sessionId) return;
+    const maxBytes = chooser.maxBytes || ((caps.maxFileMiB || 20) * 1024 * 1024);
+    if (file.size > maxBytes) {
+      toast(`所选文件（${fmtTransferBytes(file.size)}）超过站点单文件上限（${fmtTransferBytes(maxBytes)}），未上传`, { tone: 'error', icon: 'alert' });
+      return;
+    }
+    setFileChooser(null);
+    setDrawerOpen(true);
+    setLocalUpload({ filename: file.name, loaded: 0, total: file.size || 0 });
+    try {
+      await uploadRemoteBrowserFile({
+        sessionId,
+        chooserId: chooser.chooserId,
+        tabId: chooser.tabId || activeTabIdRef.current,
+        epoch: chooser.epoch || epochRef.current,
+        file,
+        onAbortHandle: (abortFn) => { uploadAbortRef.current = abortFn; },
+        onProgress: ({ loaded, total }) => {
+          setLocalUpload((prev) => (prev ? { ...prev, loaded, total: total || prev.total } : prev));
+        },
+      });
+      toast('文件已交给远端网页输入框（是否保存以业务系统响应为准）', { tone: 'success', icon: 'upload' });
+    } catch (err) {
+      if (err && err.aborted) {
+        toast('已取消本地文件上传', { tone: 'info', icon: 'alert' });
+      } else {
+        toast(friendlyRemoteBrowserError(err), { tone: 'error', icon: 'alert' });
+      }
+    } finally {
+      uploadAbortRef.current = null;
+      setLocalUpload(null);
+    }
+  };
+
+  const handleCancelLocalUpload = () => {
+    if (uploadAbortRef.current) {
+      try { uploadAbortRef.current(); } catch (_) {}
+      uploadAbortRef.current = null;
+    }
+    setLocalUpload(null);
+  };
 
   const handleCanvasPointer = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
@@ -1439,6 +1529,33 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
           </div>
         ) : null}
 
+        {/* 受控单文件上传选择器：仅绑定当前网页触发的 chooserId（§8） */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          style={{ display: 'none' }}
+          aria-label="选择上传的本地单个文件"
+          onChange={handleLocalFileSelected}
+        />
+        {fileChooser && phase === 'active' && !idleWarning ? (
+          <div className="rb-overlay" role="dialog" aria-modal="true" aria-label="受控单文件上传">
+            <div className="rb-modal">
+              <div style={{ fontWeight: 600, fontSize: 15 }}>远端网页请求选择文件</div>
+              <div className="rb-modal-body">
+                仅支持选择单个本地普通文件（上限 {fmtTransferBytes(fileChooser.maxBytes || ((caps.maxFileMiB || 20) * 1024 * 1024))}，不支持目录上传）。文件内容会经加密通道流式传到当前隔离浏览器会话，不写入 Mooncell 文件柜；页面导航或超时后本次选择将自动作废。
+              </div>
+              <div className="rb-modal-foot">
+                <Btn variant="outline" onClick={() => setFileChooser(null)}>取消</Btn>
+                <Btn
+                  variant="primary"
+                  icon="upload"
+                  onClick={() => { if (fileInputRef.current) fileInputRef.current.click(); }}
+                >选择本地文件</Btn>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {/* 受控文件传输抽屉（M2） */}
         {drawerOpen ? (
           <div className="rb-transfer-drawer">
@@ -1447,27 +1564,65 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               <Btn size="sm" variant="ghost" icon="x" onClick={() => setDrawerOpen(false)} />
             </div>
             <div className="rb-transfer-list">
-              {transfers.length === 0 ? (
+              {localUpload ? (
+                <div className="rb-transfer-row">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                    <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{localUpload.filename}</strong>
+                    <Badge tone="info">正在传到远程浏览器</Badge>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--muted-fg)' }}>
+                    <span>
+                      {localUpload.total > 0
+                        ? `${fmtTransferBytes(localUpload.loaded)} / ${fmtTransferBytes(localUpload.total)} (${Math.min(100, Math.round((localUpload.loaded / localUpload.total) * 100))}%)`
+                        : fmtTransferBytes(localUpload.loaded)}
+                    </span>
+                    <Btn size="sm" variant="ghost" onClick={handleCancelLocalUpload}>取消</Btn>
+                  </div>
+                </div>
+              ) : null}
+              {!localUpload && transfers.length === 0 ? (
                 <div style={{ color: 'var(--muted-fg)', padding: '12px 0', textAlign: 'center' }}>
                   暂无文件传输记录
                 </div>
-              ) : transfers.map((tr) => (
-                <div className="rb-transfer-row" key={tr.transferId}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-                    <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tr.filename}</strong>
-                    <Badge tone={tr.stage === 'ready' || tr.stage === 'delivered' ? 'success' : 'info'}>{tr.stage}</Badge>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--muted-fg)' }}>
-                    <span>{tr.bytesTotal ? `${tr.bytesDone} / ${tr.bytesTotal} B` : `${tr.bytesDone} B`}</span>
-                    {tr.direction === 'download' && tr.stage === 'ready' && sessionId ? (
-                      <a href={remoteBrowserDownloadUrl(sessionId, tr.transferId)} download={tr.filename}>保存到本地</a>
+              ) : transfers.map((tr) => {
+                const st = transferStageMeta(tr.stage);
+                const pct = tr.bytesTotal > 0 ? Math.min(100, Math.round((tr.bytesDone / tr.bytesTotal) * 100)) : null;
+                return (
+                  <div className="rb-transfer-row" key={tr.transferId}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                      <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tr.filename}</strong>
+                      <Badge tone={st.tone}>{st.label}</Badge>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, color: 'var(--muted-fg)' }}>
+                      <span>
+                        {tr.bytesTotal > 0
+                          ? `${fmtTransferBytes(tr.bytesDone)} / ${fmtTransferBytes(tr.bytesTotal)} (${pct}%)`
+                          : fmtTransferBytes(tr.bytesDone)}
+                      </span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {tr.direction === 'download' && tr.stage === 'ready' && sessionId ? (
+                          <a href={remoteBrowserDownloadUrl(sessionId, tr.transferId)} download={tr.filename}>保存到本地</a>
+                        ) : null}
+                        {(tr.stage === 'uploading' || tr.stage === 'downloading' || (tr.direction === 'download' && tr.stage === 'ready')) ? (
+                          <Btn
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              if (tr.direction === 'upload' && uploadAbortRef.current) {
+                                try { uploadAbortRef.current(); } catch (_) {}
+                              }
+                              sendControl({ type: 'cancelTransfer', transferId: tr.transferId });
+                            }}
+                          >取消</Btn>
+                        ) : null}
+                      </div>
+                    </div>
+                    {tr.message && tr.message !== st.label ? (
+                      <div style={{ fontSize: 11, color: 'var(--muted-fg)' }}>{tr.message}</div>
                     ) : null}
-                    {(tr.stage === 'uploading' || tr.stage === 'downloading') ? (
-                      <Btn size="sm" variant="ghost" onClick={() => sendControl({ type: 'cancelTransfer', transferId: tr.transferId })}>取消</Btn>
-                    ) : null}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : null}

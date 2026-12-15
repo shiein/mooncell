@@ -99,10 +99,10 @@ navigation_origins = ["http://localhost:${OA_PORT}"]
 resource_origins = ["ws://localhost:${OA_PORT}"]
 socket = "${CAP_SOCK_PATH}"
 worker_user = "${CURRENT_USER}"
-allow_upload = false
-allow_download = false
+allow_upload = true
+allow_download = true
 allow_clipboard = true
-max_file_mib = 20
+max_file_mib = 1
 
 [[sites]]
 id = "broken"

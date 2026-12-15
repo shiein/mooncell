@@ -392,6 +392,25 @@ func (m *SessionManager) AcceptActivity(p Principal, sessionID, controllerID str
 	return true
 }
 
+// TouchSessionActivity validates an active, non-warning, non-expired session owned by p
+// for authenticated HTTP transfer requests and slides its idle deadline.
+func (m *SessionManager) TouchSessionActivity(p Principal, sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.State != StateActive || !s.HasController ||
+		s.UserID != p.UserID || s.LeaseID != p.LeaseID {
+		return false
+	}
+	now := m.now()
+	if !now.Before(s.IdleDeadline) || !s.WarningSentAt.IsZero() {
+		return false
+	}
+	s.LastActivityAt = now
+	s.IdleDeadline = now.Add(time.Duration(m.cfg.IdleTimeoutMinutes) * time.Minute)
+	return true
+}
+
 // UpdateViewport records the last accepted remote viewport so a reconnecting controller
 // receives the actual worker geometry rather than the original launch-time size.
 func (m *SessionManager) UpdateViewport(sessionID string, viewport browserproto.Viewport) bool {

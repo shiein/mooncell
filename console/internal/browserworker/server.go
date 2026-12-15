@@ -577,8 +577,83 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 			}
 		}()
 
-	case browserproto.IPCUploadBind, browserproto.IPCTransferChunk, browserproto.IPCDownloadRead, browserproto.IPCCancelTransfer:
-		respondErr(browserproto.CodeCapabilityDisabled, "受控文件传输将在 M2.2 启用")
+	case browserproto.IPCUploadBind:
+		var p browserproto.UploadBindPayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "uploadBind 参数非法")
+			return
+		}
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+			return
+		}
+		go func() {
+			res, err := ctl.handleUploadBind(p)
+			if err != nil {
+				respondErr(transferIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(res)
+			}
+		}()
+
+	case browserproto.IPCTransferChunk:
+		var p browserproto.TransferChunkPayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "transferChunk 参数非法")
+			return
+		}
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+			return
+		}
+		go func() {
+			if err := ctl.handleUploadChunk(p); err != nil {
+				respondErr(transferIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
+
+	case browserproto.IPCDownloadRead:
+		var p browserproto.DownloadReadPayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "downloadRead 参数非法")
+			return
+		}
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+			return
+		}
+		go func() {
+			res, err := ctl.handleDownloadRead(p)
+			if err != nil {
+				respondErr(transferIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(res)
+			}
+		}()
+
+	case browserproto.IPCCancelTransfer:
+		var p browserproto.CancelTransferPayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "cancelTransfer 参数非法")
+			return
+		}
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+			return
+		}
+		go func() {
+			if err := ctl.handleCancelTransfer(p); err != nil {
+				respondErr(transferIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	default:
 		respondErr(browserproto.CodeInvalidRequest, "未实现或不支持的 IPC 操作类型")
@@ -855,7 +930,7 @@ func (s *Server) closeAllSessions() {
 }
 
 var (
-	cdpMethodErrorPattern = regexp.MustCompile(`\b(?:Page|Runtime|Input|Target|Fetch|Emulation|Browser|Network)\.[A-Za-z][A-Za-z0-9]*\b`)
+	cdpMethodErrorPattern = regexp.MustCompile(`\b(?:Page|Runtime|Input|Target|Fetch|Emulation|Browser|Network|DOM)\.[A-Za-z][A-Za-z0-9]*\b`)
 	chromiumFlagPattern   = regexp.MustCompile(`\B--[A-Za-z0-9][A-Za-z0-9-]*(?:=[^\s]+)?`)
 	unixPathErrorPattern  = regexp.MustCompile(`(^|[\s\(\["'=：])(/[^\s\)\]'"]+)`)
 )

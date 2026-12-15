@@ -49,6 +49,12 @@ func (c *sessionController) handleCDPEvent(ev CDPEvent) {
 		}
 	case "Page.javascriptDialogOpening":
 		c.handleJavaScriptDialogOpening(ev)
+	case "Page.fileChooserOpened":
+		c.handleFileChooserOpened(ev)
+	case "Browser.downloadWillBegin":
+		c.handleDownloadWillBegin(ev)
+	case "Browser.downloadProgress":
+		c.handleDownloadProgress(ev)
 	case "Runtime.bindingCalled":
 		c.handleRuntimeBindingCalled(ev)
 	case "Page.screencastFrame":
@@ -210,6 +216,7 @@ func (c *sessionController) removeTabForSetupFailure(tab *sessionTab) {
 		}
 	}
 	c.mu.Unlock()
+	c.invalidateTabTransfers(tab.id)
 	if nextActive != nil {
 		// Re-activate fallback tab asynchronously through activateTab so viewport/zoom
 		// and activationMu ordering stay consistent without blocking eventLoop.
@@ -265,6 +272,7 @@ func (c *sessionController) handleTargetDetached(ev CDPEvent) {
 		}
 	}
 	c.mu.Unlock()
+	c.invalidateTabTransfers(tab.id)
 
 	if remaining == 0 {
 		c.emitClosed("最后一个远程标签已关闭")
@@ -655,6 +663,7 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 	}
 	c.mu.Unlock()
 	if params.Frame.ParentID == "" {
+		c.invalidateTabTransfers(tab.id)
 		go func(t *sessionTab) {
 			c.refreshHistoryState(t)
 			c.emitTabs()
@@ -682,6 +691,7 @@ func (c *sessionController) handleNavigatedWithinDocument(ev CDPEvent) {
 	}
 	c.mu.Unlock()
 	if isMain {
+		c.invalidateTabTransfers(tab.id)
 		go func(t *sessionTab) {
 			c.refreshHistoryState(t)
 			c.emitTabs()
@@ -700,10 +710,12 @@ func (c *sessionController) handleFrameLoading(ev CDPEvent) {
 	}
 	nextLoading := ev.Method == "Page.frameStartedLoading"
 	changed := false
+	isMainLoading := false
 	c.mu.Lock()
 	if tab.mainFrameID == "" || tab.mainFrameID == params.FrameID {
 		if nextLoading {
 			tab.documentEpoch++
+			isMainLoading = true
 		}
 		if tab.loading != nextLoading {
 			tab.loading = nextLoading
@@ -711,6 +723,9 @@ func (c *sessionController) handleFrameLoading(ev CDPEvent) {
 		}
 	}
 	c.mu.Unlock()
+	if isMainLoading {
+		c.invalidateTabTransfers(tab.id)
+	}
 	if changed {
 		c.emitTabs()
 	}

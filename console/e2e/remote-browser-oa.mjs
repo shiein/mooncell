@@ -221,11 +221,56 @@ function detailPage() {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OA 详情</title></head><body style="font-family:sans-serif"><h1>OA 详情页</h1><p>详情内容已通过授权站点加载。</p><script>fetch('/__event',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind:'detail-loaded',data:{path:location.pathname}})}).catch(()=>{});</script></body></html>`;
 }
 
+const REPORT_DOWNLOAD_BYTES = Buffer.alloc(128 * 1024);
+for (let i = 0; i < REPORT_DOWNLOAD_BYTES.length; i += 1) {
+  REPORT_DOWNLOAD_BYTES[i] = (i * 37 + 13) & 0xff;
+}
+const REPORT_DOWNLOAD_SHA256 = crypto.createHash('sha256').update(REPORT_DOWNLOAD_BYTES).digest('hex');
+
+function transfersPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>OA 附件收发台</title>
+<style>
+  html, body { margin:0; width:100%; height:100%; font-family:-apple-system,"PingFang SC",sans-serif; background:#f5f8fc; }
+  .box { position:relative; width:100%; height:100vh; }
+  #fileInput { position:fixed; left:6%; top:12%; width:32%; height:44px; font-size:15px; }
+  #dlNormal  { position:fixed; left:6%; top:28%; width:26%; height:44px; display:flex; align-items:center; justify-content:center; background:#1f5fbf; color:#fff; text-decoration:none; border-radius:6px; font-size:15px; }
+  #dlSlow    { position:fixed; left:6%; top:44%; width:26%; height:44px; display:flex; align-items:center; justify-content:center; background:#2e7d32; color:#fff; text-decoration:none; border-radius:6px; font-size:15px; }
+  #dlBig     { position:fixed; left:6%; top:60%; width:26%; height:44px; display:flex; align-items:center; justify-content:center; background:#b71c1c; color:#fff; text-decoration:none; border-radius:6px; font-size:15px; }
+  #uploadInfo { position:fixed; left:6%; top:76%; font-size:14px; color:#234; }
+</style></head>
+<body><div class="box">
+  <input id="fileInput" type="file">
+  <a id="dlNormal" href="/download/report">下载审批回执</a>
+  <a id="dlSlow" href="/download/slow">下载慢速附件</a>
+  <a id="dlBig" href="/download/oversize">下载超限附件</a>
+  <div id="uploadInfo">等待附件操作</div>
+</div>
+<script>
+(function(){
+  const post = (kind, data) => fetch('/__event', {
+    method:'POST', headers:{'content-type':'application/json'},
+    body: JSON.stringify({ kind, data: data || {} })
+  }).catch(() => {});
+  window.addEventListener('load', () => post('transfers-loaded', { reportSha256: '${REPORT_DOWNLOAD_SHA256}' }));
+  document.getElementById('fileInput').addEventListener('change', async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    document.getElementById('uploadInfo').textContent = '已接收：' + file.name + ' (' + file.size + ' B)';
+    await post('upload-received', { name: file.name, size: file.size, sha256: hex });
+  });
+})();
+</script></body></html>`;
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
     if (u.pathname === '/__telemetry') {
-      send(res, 200, { events, crossHits });
+      send(res, 200, { events, crossHits, reportSha256: REPORT_DOWNLOAD_SHA256 });
       return;
     }
     if (u.pathname === '/__reset' && req.method === 'POST') {
@@ -271,6 +316,58 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/detail') {
       record('detail-hit', { hasTicket: u.searchParams.has('ticket') });
       send(res, 200, detailPage());
+      return;
+    }
+    if (u.pathname === '/transfers') {
+      record('transfers-hit', {});
+      send(res, 200, transfersPage());
+      return;
+    }
+    if (u.pathname === '/download/report') {
+      record('download-report-hit', {});
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': `attachment; filename="report.bin"; filename*=UTF-8''${encodeURIComponent('审批回执-端到端.bin')}`,
+        'content-length': String(REPORT_DOWNLOAD_BYTES.length),
+        'cache-control': 'no-store',
+      });
+      res.end(REPORT_DOWNLOAD_BYTES);
+      return;
+    }
+    if (u.pathname === '/download/oversize') {
+      record('download-oversize-hit', {});
+      const big = Buffer.alloc(1300 * 1024, 0x42);
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="oversize.bin"',
+        'content-length': String(big.length),
+        'cache-control': 'no-store',
+      });
+      res.end(big);
+      return;
+    }
+    if (u.pathname === '/download/slow') {
+      record('download-slow-hit', {});
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="slow-stream.bin"',
+        'cache-control': 'no-store',
+      });
+      const chunk = Buffer.alloc(16 * 1024, 0x55);
+      let count = 0;
+      const timer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(timer);
+          return;
+        }
+        count += 1;
+        res.write(chunk);
+        if (count >= 40) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 150);
+      req.on('close', () => clearInterval(timer));
       return;
     }
     if (u.pathname === '/login') {

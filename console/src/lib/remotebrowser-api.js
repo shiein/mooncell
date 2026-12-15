@@ -83,6 +83,61 @@ export function remoteBrowserDownloadUrl(sessionId, transferId) {
 }
 
 /**
+ * 单文件流式上传到受控 chooserId，使用 XHR 上报真实进度并支持随时中止（§8 / Chrome 92+）。
+ */
+export function uploadRemoteBrowserFile({ sessionId, chooserId, tabId, epoch, file, onProgress, onAbortHandle }) {
+  return new Promise((resolve, reject) => {
+    const q = new URLSearchParams();
+    if (tabId) q.set('tabId', tabId);
+    if (epoch) q.set('epoch', String(epoch));
+    const url = `/api/remote-browser/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(chooserId)}?${q}`;
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    if (typeof onAbortHandle === 'function') {
+      onAbortHandle(() => {
+        try { xhr.abort(); } catch (_) {}
+      });
+    }
+    if (xhr.upload && typeof onProgress === 'function') {
+      xhr.upload.onprogress = (ev) => {
+        onProgress({
+          loaded: ev.loaded || 0,
+          total: ev.lengthComputable ? (ev.total || 0) : 0,
+        });
+      };
+    }
+    xhr.onerror = () => {
+      const err = new Error('上传连接中断');
+      err.code = 'TRANSFER_CANCELLED';
+      reject(err);
+    };
+    xhr.onabort = () => {
+      const err = new Error('上传已取消');
+      err.code = 'TRANSFER_CANCELLED';
+      err.aborted = true;
+      reject(err);
+    };
+    xhr.onload = () => {
+      let body = null;
+      try { body = JSON.parse(xhr.responseText || 'null'); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(body || {});
+        return;
+      }
+      const err = new Error((body && (body.message || body.error)) || `HTTP ${xhr.status}`);
+      err.status = xhr.status;
+      err.code = (body && body.code) || 'HTTP_ERROR';
+      err.body = body;
+      reject(err);
+    };
+    const form = new FormData();
+    form.append('file', file, file.name);
+    xhr.send(form);
+  });
+}
+
+/**
  * 解析 §7.2 二进制帧：[4 字节大端 JSON 头长度][UTF-8 JSON 头][图像字节]。
  */
 export function parseBinaryFrame(buffer) {
@@ -163,6 +218,12 @@ export function friendlyRemoteBrowserError(err) {
       return '远程浏览器并发会话名额已满，请等待其他会话结束。';
     case 'FILE_TOO_LARGE':
       return '文件大小超过站点上限。';
+    case 'CHOOSER_INVALID':
+      return '文件选择动作已过期或页面已切换，请重新在网页中触发上传。';
+    case 'TRANSFER_INVALID':
+      return '文件传输记录不存在、尚未完成或已过期。';
+    case 'TRANSFER_CANCELLED':
+      return '文件传输已取消。';
     case 'CAPABILITY_DISABLED':
       return '当前站点未开启此能力。';
     default:

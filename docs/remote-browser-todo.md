@@ -105,7 +105,7 @@
   - 前端 `BrowserWorkspace.jsx` 接入主动复制（写入本地剪贴板失败给清晰提示）与主动粘贴（弹出确认或用户主动触发，不后台同步）。
   - **Commit 节点**：`feat(remote-browser): add controlled plain-text copy/paste with fixed isolated probe`
 
-- [ ] **M2.2 受控单文件上传与下载（进度、限额与取消）**
+- [x] **M2.2 受控单文件上传与下载（进度、限额与取消）**
   - Worker 侧实现 `Page.setInterceptFileChooserDialog` → 签发绑定 `(session, tab, epoch)` 的一次性短期 `chooserId` → 流式写入专属目录（校验单文件 ≤ `max_file_mib`、会话暂存目录 ≤ 64 MiB、拒目录/路径穿越/符号链接）→ `DOM.setFileInputFiles` 交给原输入框；任何导航/超时/撤权/取消立即作废并清理。
   - Worker 侧实现 `Browser.setDownloadBehavior`（落会话专属目录）+ `Browser.downloadWillBegin` / `Browser.downloadProgress` → 仅对已完成文件签发 `transferId`；超限立即中止并删残余。
   - Console 侧实现 `POST /sessions/{id}/uploads/{chooserId}`（流式透传 Worker，不落 Console 盘，`MaxBytesReader` 硬截断）与 `GET /sessions/{id}/downloads/{transferId}`（认证流式附件、`Content-Disposition: attachment`、`Cache-Control: no-store`），及 `cancelTransfer` 幂等取消与审计（仅记方向、字节数、结果与 `traceId`）。

@@ -117,6 +117,15 @@ type sessionController struct {
 	leaseTTL         time.Duration
 	leaseExpiresAt   time.Time
 	closeOnce        sync.Once
+
+	transferRootDir  string
+	uploadDir        string
+	downloadDir      string
+	transferMu       sync.Mutex
+	pendingChooser   *pendingFileChooser
+	activeTransferID string
+	transfers        map[string]*workerTransfer
+	downloadsByGUID  map[string]*workerTransfer
 }
 
 // newSessionController launches one isolated Chromium process tree, attaches its
@@ -211,6 +220,10 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
 
+	if err := c.initTransferDirs(); err != nil {
+		return cleanup(err)
+	}
+
 	if _, err := c.cdp.Call(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}); err != nil {
 		return cleanup(fmt.Errorf("Target.setDiscoverTargets 失败: %w", err))
 	}
@@ -237,14 +250,22 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		return cleanup(fmt.Errorf("Target.createBrowserContext 响应非法: %w", err))
 	}
 	c.browserContextID = browserContext.BrowserContextID
-	// Upload/download transport is a per-site M2 capability. Until explicitly implemented,
-	// downloads are denied at the isolated browser-context level so a page cannot stage
-	// uncontrolled files inside the session profile.
-	if _, err := c.cdp.Call(ctx, "", "Browser.setDownloadBehavior", map[string]any{
-		"behavior":         "deny",
-		"browserContextId": browserContext.BrowserContextID,
-	}); err != nil {
-		return cleanup(fmt.Errorf("禁用未受控下载失败: %w", err))
+	if c.site.Capabilities.AllowDownload {
+		if _, err := c.cdp.Call(ctx, "", "Browser.setDownloadBehavior", map[string]any{
+			"behavior":         "allowAndName",
+			"downloadPath":     c.downloadDir,
+			"eventsEnabled":    true,
+			"browserContextId": browserContext.BrowserContextID,
+		}); err != nil {
+			return cleanup(fmt.Errorf("配置受控下载目录失败: %w", err))
+		}
+	} else {
+		if _, err := c.cdp.Call(ctx, "", "Browser.setDownloadBehavior", map[string]any{
+			"behavior":         "deny",
+			"browserContextId": browserContext.BrowserContextID,
+		}); err != nil {
+			return cleanup(fmt.Errorf("禁用未受控下载失败: %w", err))
+		}
 	}
 	ctRes, err := c.cdp.Call(ctx, "", "Target.createTarget", map[string]any{
 		"url":              "about:blank",
@@ -458,6 +479,7 @@ func (c *sessionController) configurePageSession(ctx context.Context, tab *sessi
 	commands := []CDPCommand{
 		{Method: "Page.enable"},
 		{Method: "Page.getFrameTree"},
+		{Method: "Page.setInterceptFileChooserDialog", Params: map[string]any{"enabled": true}},
 		{Method: "Runtime.enable"},
 		{Method: "Runtime.addBinding", Params: map[string]any{"name": printBindingName}},
 		{Method: "Page.addScriptToEvaluateOnNewDocument", Params: map[string]any{"source": printOverrideJS}},
@@ -541,6 +563,7 @@ func (c *sessionController) Close(reason string) error {
 			c.frameTimer = nil
 		}
 		c.mu.Unlock()
+		c.closeAllTransfers()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		err = c.browser.Close(ctx)
 		cancel()

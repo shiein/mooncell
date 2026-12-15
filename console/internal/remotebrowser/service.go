@@ -766,58 +766,6 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleUpload streams a single file bound to chooserId to the site's Worker (M2, §8).
-// TODO(devin)[M2]: Enforce site.Capabilities.AllowUpload, MaxBytesReader(max_file_mib),
-// single concurrent transfer per session, stream directly to Worker without writing to Console disk.
-func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
-	p, ok := PrincipalFromContext(r)
-	if !ok {
-		WriteError(w, http.StatusUnauthorized, browserproto.CodeUnauthorized, "未登录", false)
-		return
-	}
-	if !s.checkGuard(w, r, false) {
-		return
-	}
-	sessionID := strings.TrimSpace(r.PathValue("id"))
-	snap, found := s.sessions.GetForLogin(p, sessionID)
-	if !found {
-		WriteError(w, http.StatusNotFound, browserproto.CodeSessionNotFound, "会话不存在或已结束", false)
-		return
-	}
-	site, _ := s.catalog.Get(snap.SiteID)
-	if site == nil || !site.Capabilities.AllowUpload {
-		WriteError(w, http.StatusForbidden, browserproto.CodeCapabilityDisabled, "该站点未开启文件上传", false)
-		return
-	}
-	WriteError(w, http.StatusNotImplemented, browserproto.CodeCapabilityDisabled, "受控文件上传待在 M2 实现", false)
-}
-
-// handleDownload streams a completed remote browser download as attachment (M2, §8).
-// TODO(devin)[M2]: Enforce site.Capabilities.AllowDownload, session ownership, completed transferId,
-// Content-Disposition: attachment, Cache-Control: no-store, audit transfer direction/size/result.
-func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
-	p, ok := PrincipalFromContext(r)
-	if !ok {
-		WriteError(w, http.StatusUnauthorized, browserproto.CodeUnauthorized, "未登录", false)
-		return
-	}
-	if !s.checkGuard(w, r, false) {
-		return
-	}
-	sessionID := strings.TrimSpace(r.PathValue("id"))
-	snap, found := s.sessions.GetForLogin(p, sessionID)
-	if !found {
-		WriteError(w, http.StatusNotFound, browserproto.CodeSessionNotFound, "会话不存在或已结束", false)
-		return
-	}
-	site, _ := s.catalog.Get(snap.SiteID)
-	if site == nil || !site.Capabilities.AllowDownload {
-		WriteError(w, http.StatusForbidden, browserproto.CodeCapabilityDisabled, "该站点未开启文件下载", false)
-		return
-	}
-	WriteError(w, http.StatusNotImplemented, browserproto.CodeCapabilityDisabled, "受控文件下载待在 M2 实现", false)
-}
-
 func (s *Service) authorizeSite(w http.ResponseWriter, p Principal, siteID string) bool {
 	site, exists := s.catalog.Get(siteID)
 	if !exists {
