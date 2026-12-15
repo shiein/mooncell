@@ -21,6 +21,9 @@ import { ServerResourcesPage } from './pages/ServerResources.jsx';
 const ServerWorkspacePage = React.lazy(() => import('./pages/ServerWorkspace.jsx').then((m) => ({ default: m.ServerWorkspacePage })));
 // 数据集成按需加载：画布库只在进入该模块时下载
 const EtlModule = React.lazy(() => import('./etl/EtlModule.jsx').then((m) => ({ default: m.EtlModule })));
+// 轻量远程浏览器按需加载：站点列表与独立全屏工作台
+const RemoteBrowserPage = React.lazy(() => import('./pages/RemoteBrowser.jsx').then((m) => ({ default: m.RemoteBrowserPage })));
+const BrowserWorkspacePage = React.lazy(() => import('./pages/BrowserWorkspace.jsx').then((m) => ({ default: m.BrowserWorkspacePage })));
 import { logout as apiLogout, getSession, touchSession, hydrateData, putEntity, saveAppConfig, saveAppTags, deleteEntity, appDelete, appTrashRestore, appOperationLock, listAppConfigs, setUnauthorizedHandler, removeCabinetFile, setCabinetFilePublic, setAppLifecycle } from './lib/api.js';
 
 const TWEAK_DEFAULTS = {
@@ -34,12 +37,15 @@ function clampRoute(route, role, features) {
   if (route.page === "server-operations" && !features.serverOperations) {
     return { page: role === "admin" ? "overview" : "apps" };
   }
+  if (route.page === "remote-browser" && !features.remoteBrowser) {
+    return { page: role === "admin" ? "overview" : "apps" };
+  }
   const etlRoute = ["etl", "etl-designer", "etl-run"].includes(route.page);
   if (etlRoute && !features.etl) {
     return { page: role === "admin" ? "overview" : "apps" };
   }
   if (role && role !== "admin" && !etlRoute &&
-      !["apps", "app-detail", "data-resources", "data-workspace", "server-operations"].includes(route.page)) {
+      !["apps", "app-detail", "data-resources", "data-workspace", "server-operations", "remote-browser"].includes(route.page)) {
     return { page: "apps" };
   }
   return route;
@@ -74,17 +80,23 @@ function App() {
   const [features, setFeatures] = React.useState({ serverOperations: false });
   const user = session || "admin";
 
-  // 独立工作台 hash：/#/server-operations/{id} — 不写入 mc_route
-  const [workspaceResourceId, setWorkspaceResourceId] = React.useState(() => {
+  // 独立工作台 hash：/#/server-operations/{id} 与 /#/remote-browser/{siteId} — 不写入 mc_route
+  const parseWorkspaceHash = () => {
     const h = (typeof location !== "undefined" && location.hash) || "";
-    const m = h.match(/^#\/server-operations\/([^/?#]+)/);
-    return m ? decodeURIComponent(m[1]) : null;
-  });
+    const sm = h.match(/^#\/server-operations\/([^/?#]+)/);
+    const bm = h.match(/^#\/remote-browser\/([^/?#]+)/);
+    return {
+      serverId: sm ? decodeURIComponent(sm[1]) : null,
+      browserSiteId: bm ? decodeURIComponent(bm[1]) : null,
+    };
+  };
+  const [workspaceResourceId, setWorkspaceResourceId] = React.useState(() => parseWorkspaceHash().serverId);
+  const [remoteBrowserSiteId, setRemoteBrowserSiteId] = React.useState(() => parseWorkspaceHash().browserSiteId);
   React.useEffect(() => {
     const sync = () => {
-      const h = location.hash || "";
-      const m = h.match(/^#\/server-operations\/([^/?#]+)/);
-      setWorkspaceResourceId(m ? decodeURIComponent(m[1]) : null);
+      const next = parseWorkspaceHash();
+      setWorkspaceResourceId(next.serverId);
+      setRemoteBrowserSiteId(next.browserSiteId);
     };
     window.addEventListener("hashchange", sync);
     sync();
@@ -161,8 +173,9 @@ function App() {
   }, [resetSessionRoute]);
 
   // 只让真实交互滑动续期；5 秒数据轮询、状态查询和其它后台请求只校验会话。
+  // 远程浏览器独立工作台挂载时跳过此全局监听，改由服务端可信交互节流续期（§5.4 / A09）。
   React.useEffect(() => {
-    if (!session) return;
+    if (!session || remoteBrowserSiteId) return;
     let lastTouch = 0;
     const onActivity = () => {
       const now = Date.now();
@@ -175,7 +188,7 @@ function App() {
     return () => {
       for (const event of events) window.removeEventListener(event, onActivity, { capture: true });
     };
-  }, [session]);
+  }, [session, remoteBrowserSiteId]);
 
   // 会话/角色就绪后同步钳制(含 localStorage 里的 admin-only 旧路由)。
   React.useEffect(() => {
@@ -198,7 +211,7 @@ function App() {
   const [audit, setAudit] = React.useState([]);
   const [backupRevision, setBackupRevision] = React.useState({});
   React.useEffect(() => {
-    if (!session) return;
+    if (!session || remoteBrowserSiteId) return;
     let alive = true;
     // 每次会话身份/角色变化先 fail-closed 清空,再加载该身份可见的数据。
     setApps([]); setReleases([]); setBackups([]); setCabinet([]); setAudit([]);
@@ -216,13 +229,13 @@ function App() {
       setAudit(byTimeDesc(data.audit));
     });
     return () => { alive = false; };
-  }, [session, role]);
+  }, [session, role, remoteBrowserSiteId]);
 
   // 周期性重拉应用列表:后台巡检更新的 status/pid、其他用户的增改删都会反映,不必重新登录。
   // 只覆盖 apps(不动 releases/audit 等视图,避免打断浏览);AppDetail 编辑用独立 draft,不受影响。
   // 落库均为"await 服务端确认后才更新本地",故此刷新读到的已是含本次改动的权威态,不会回退。
   React.useEffect(() => {
-    if (!session) return;
+    if (!session || remoteBrowserSiteId) return;
     const request = new AbortController();
     let inFlight = false;
     const pollApps = async () => {
@@ -244,7 +257,7 @@ function App() {
       document.removeEventListener("visibilitychange", pollApps);
       request.abort();
     };
-  }, [session, role]);
+  }, [session, role, remoteBrowserSiteId]);
 
   // 镜像写:乐观更新已在前端完成,这里把结果落库(失败仅 console 告警,不打断 UI)。
   // app 走类型化校验入口(saveAppConfig),其余走通用 putEntity。
@@ -586,6 +599,7 @@ function App() {
     route.page === "data-resources" ? [{ label: "数据资源" }] :
     route.page === "data-workspace" ? [{ label: "数据资源", onClick: () => nav("data-resources") }, { label: route.resource?.name || "工作台" }] :
     route.page === "server-operations" ? [{ label: "服务器运维" }] :
+    route.page === "remote-browser" ? [{ label: "远程浏览器" }] :
     route.page === "etl" ? [{ label: "数据集成" }] :
     route.page === "etl-run" ? [{ label: "数据集成", onClick: () => nav("etl", { tab: "runs" }) }, { label: "运行详情" }] :
     route.page === "etl-designer" ? [{ label: "数据集成", onClick: () => nav("etl") }, { label: "设计器" }] :
@@ -600,8 +614,43 @@ function App() {
     route.page === "app-detail" ? `应用详情 · ${detailApp ? detailApp.name : ""}` :
     route.page === "data-workspace" ? `数据工作台 · ${route.resource?.name || ""}` :
     route.page === "server-operations" ? "服务器运维" :
+    route.page === "remote-browser" ? "远程浏览器" :
     route.page === "etl" || route.page === "etl-designer" || route.page === "etl-run" ? "数据集成" :
     ({ overview: "总览", apps: "应用列表", "data-resources": "数据资源", cabinet: "文件柜", audit: "审计日志", users: "用户管理", agents: "Agent 管理", system: "系统" })[route.page] || route.page;
+
+  // 远程浏览器独立全屏工作台（已登录 + hash 匹配）；功能关闭或无权限时 fail-closed。
+  if (view === "console" && remoteBrowserSiteId) {
+    if (!(features && features.remoteBrowser)) {
+      return (
+        <MCStore.Provider value={store}>
+          <div data-screen-label="远程浏览器工作台" style={{ height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div style={{ textAlign: "center", color: "var(--muted-fg)", maxWidth: 380 }}>
+              <div style={{ fontWeight: 600, color: "var(--fg)", marginBottom: 8 }}>远程浏览器未启用或无站点权限</div>
+              <div style={{ fontSize: 13 }}>请确认管理员已在 config.toml 开启 remote_browser.enabled=true 并授予该站点权限。</div>
+            </div>
+          </div>
+          <ToastHost />
+          <ConfirmHost />
+        </MCStore.Provider>
+      );
+    }
+    return (
+      <MCStore.Provider value={store}>
+        <div data-screen-label="远程浏览器工作台" style={{ height: "100%" }}>
+          <React.Suspense fallback={<div className="card-pad" role="status">正在加载远程浏览器工作台…</div>}>
+            <BrowserWorkspacePage
+              siteId={remoteBrowserSiteId}
+              user={user}
+              theme={t.dark ? "dark" : "light"}
+              onTheme={() => setTweak("dark", !t.dark)}
+            />
+          </React.Suspense>
+        </div>
+        <ToastHost />
+        <ConfirmHost />
+      </MCStore.Provider>
+    );
+  }
 
   // 工作台独立全页（已登录 + hash 匹配）；功能关闭时 fail-closed 并给出明确提示。
   if (view === "console" && workspaceResourceId) {
@@ -665,6 +714,11 @@ function App() {
               <DataResourcesPage onOpenWorkspace={(res, workspace) => nav("data-workspace", { resourceId: res.id, resource: res, workspace })} />
             ) : null}
             {route.page === "server-operations" ? <ServerResourcesPage /> : null}
+            {route.page === "remote-browser" ? (
+              <React.Suspense fallback={<div className="card-pad" role="status">正在加载远程浏览器…</div>}>
+                <RemoteBrowserPage />
+              </React.Suspense>
+            ) : null}
             {route.page === "etl" || route.page === "etl-designer" || route.page === "etl-run" ? (
               <React.Suspense fallback={<div style={{ padding: 60, textAlign: "center", color: "var(--muted-fg)" }}>正在加载数据集成…</div>}>
                 <EtlModule route={route} nav={nav} role={role} />

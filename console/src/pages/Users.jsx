@@ -7,11 +7,13 @@ import { useAsync } from '../lib/async.js';
 import { listUsers, createUser, updateUser, deleteUser } from '../lib/api.js';
 import { listDataResources } from '../lib/dataresource-api.js';
 import { listServerResources } from '../lib/serverops-api.js';
+import { listRemoteBrowserSites } from '../lib/remotebrowser-api.js';
 import { etlApi } from '../etl/api.js';
 
 function UsersPage({ features }) {
   const store = useMC();
   const etlOn = !!(features && features.etl); // ETL 模块未启用时不显示数据集成列与授权区块
+  const rbOn = !!(features && features.remoteBrowser); // 远程浏览器未启用时不显示该列与授权区块
   const [open, setOpen] = React.useState(false);
   const [editUser, setEditUser] = React.useState(null);
   const { data: users, error, loading, retry } = useAsync(listUsers, []);
@@ -43,7 +45,7 @@ function UsersPage({ features }) {
 
       <div className="card" style={{ overflow: "hidden" }}>
         <table className="table">
-          <thead><tr><th>用户名</th><th>角色</th><th>授权应用</th><th>数据资源</th>{etlOn ? <th>数据集成</th> : null}<th>服务器</th><th>创建时间</th><th style={{ width: 120 }}></th></tr></thead>
+          <thead><tr><th>用户名</th><th>角色</th><th>授权应用</th><th>数据资源</th>{etlOn ? <th>数据集成</th> : null}<th>服务器</th>{rbOn ? <th>远程浏览器</th> : null}<th>创建时间</th><th style={{ width: 120 }}></th></tr></thead>
           <tbody>
             {(users || []).map((u) => (
               <tr key={u.username}>
@@ -94,6 +96,17 @@ function UsersPage({ features }) {
                     <span style={{ fontSize: 12.5 }}>{(u.serverResourceGrants || []).length} 项</span>
                   )}
                 </td>
+                {rbOn ? (
+                <td>
+                  {u.role === "admin" ? (
+                    <span style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>全部站点</span>
+                  ) : !(u.remoteBrowserGrants || []).length ? (
+                    <span style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>未授权</span>
+                  ) : (
+                    <span style={{ fontSize: 12.5 }}>{(u.remoteBrowserGrants || []).length} 项</span>
+                  )}
+                </td>
+                ) : null}
                 <td><span style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>{fmtTime(u.createdAt)}</span></td>
                 <td>
                   <div style={{ display: "flex", gap: 4, justifyContent: "flex-end" }}>
@@ -117,9 +130,9 @@ function UsersPage({ features }) {
         {!loading && !error && users && users.length === 0 ? <EmptyState icon="user" title="暂无用户" /> : null}
       </div>
 
-      <CreateUserDialog open={open} apps={store.apps || []} etlOn={etlOn} onClose={() => setOpen(false)}
+      <CreateUserDialog open={open} apps={store.apps || []} etlOn={etlOn} rbOn={rbOn} onClose={() => setOpen(false)}
         onCreated={() => { setOpen(false); retry(); }} />
-      <EditUserDialog user={editUser} apps={store.apps || []} etlOn={etlOn} open={!!editUser}
+      <EditUserDialog user={editUser} apps={store.apps || []} etlOn={etlOn} rbOn={rbOn} open={!!editUser}
         onClose={() => setEditUser(null)} onSaved={() => { setEditUser(null); retry(); }} />
     </div>
   );
@@ -235,36 +248,101 @@ function ServerResourceGrantPicker({ resources, grants, onChange }) {
   );
 }
 
-function CreateUserDialog({ open, onClose, onCreated, apps, etlOn }) {
+/** 远程浏览器站点授权：按 policyDigest 绑定；过期摘要单列提示，不静默替换（§5.3）。 */
+function RemoteBrowserGrantPicker({ sites, loadState, grants, onChange }) {
+  if (loadState === "error") {
+    return <div style={{ fontSize: 12.5, color: "var(--warn)" }}>站点列表加载失败（保存时将保留原有远程浏览器授权，不会误清空）</div>;
+  }
+  if (loadState === "loading") {
+    return <div style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>正在加载站点清单…</div>;
+  }
+  if (!sites.length) {
+    return <div style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>暂无已登记的远程浏览器站点（由运维在 sites.toml 配置）</div>;
+  }
+  const bySite = {};
+  (grants || []).forEach((g) => { bySite[g.siteId] = g.policyDigest; });
+  const toggle = (site) => {
+    const curDigest = bySite[site.id];
+    const next = (grants || []).filter((g) => g.siteId !== site.id);
+    // 已按当前摘要授权则取消；未授权或摘要已过期时勾选即显式按当前摘要重新授权
+    if (curDigest !== site.policyDigest) {
+      next.push({ siteId: site.id, policyDigest: site.policyDigest });
+    }
+    onChange(next);
+  };
+  const siteIds = new Set(sites.map((s) => s.id));
+  const orphanGrants = (grants || []).filter((g) => !siteIds.has(g.siteId));
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto",
+      border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }}>
+      {sites.map((s) => {
+        const curDigest = bySite[s.id];
+        const valid = curDigest === s.policyDigest;
+        const stale = !!curDigest && curDigest !== s.policyDigest;
+        return (
+          <label key={s.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+            <Checkbox checked={valid} onChange={() => toggle(s)} ariaLabel={s.name} />
+            <span style={{ fontWeight: 500 }}>{s.name}</span>
+            <span className="mono" style={{ fontSize: 11, color: "var(--muted-fg)" }}>{s.id}</span>
+            {stale ? <Badge tone="warn">策略已变更·需重新授权</Badge> : null}
+          </label>
+        );
+      })}
+      {orphanGrants.length > 0 ? (
+        <div style={{ fontSize: 11.5, color: "var(--warn)", marginTop: 4 }}>
+          以下旧授权对应站点已下线（重新保存将移除）：{orphanGrants.map((g) => g.siteId).join("、")}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function CreateUserDialog({ open, onClose, onCreated, apps, etlOn, rbOn }) {
   const [u, setU] = React.useState("");
   const [p, setP] = React.useState("");
   const [appIds, setAppIds] = React.useState([]);
   const [drGrants, setDrGrants] = React.useState([]);
   const [srvGrants, setSrvGrants] = React.useState([]);
   const [etlGrants, setEtlGrants] = React.useState([]);
+  const [rbGrants, setRbGrants] = React.useState([]);
+  const [rbSites, setRbSites] = React.useState([]);
+  const [rbLoadState, setRbLoadState] = React.useState("idle");
   const [etlDefs, setEtlDefs] = React.useState([]);
   const [resources, setResources] = React.useState([]);
   const [servers, setServers] = React.useState([]);
   const [busy, setBusy] = React.useState(false);
   React.useEffect(() => {
     if (open) {
-      setU(""); setP(""); setAppIds([]); setDrGrants([]); setSrvGrants([]); setEtlGrants([]); setBusy(false);
+      setU(""); setP(""); setAppIds([]); setDrGrants([]); setSrvGrants([]); setEtlGrants([]); setRbGrants([]); setBusy(false);
       listDataResources().then(setResources).catch(() => setResources([]));
       listServerResources().then((d) => setServers(d.resources || [])).catch(() => setServers([]));
       if (etlOn) etlApi.definitions().then(setEtlDefs).catch(() => setEtlDefs([]));
+      if (rbOn) {
+        setRbLoadState("loading");
+        listRemoteBrowserSites()
+          .then((d) => { setRbSites(d.sites || []); setRbLoadState("ok"); })
+          .catch(() => { setRbSites([]); setRbLoadState("error"); });
+      } else {
+        setRbSites([]);
+        setRbLoadState("idle");
+      }
     }
-  }, [open]);
+  }, [open, etlOn, rbOn]);
 
   const submit = async () => {
     if (!u.trim() || !p) { toast("用户名与密码不能为空", { tone: "warn" }); return; }
     setBusy(true);
     try {
-      await createUser({
+      const payload = {
         username: u.trim(), password: p, appIds,
         dataResourceGrants: drGrants.map((g) => ({ resourceId: g.resourceId, accessMode: g.accessMode })),
         serverResourceGrants: srvGrants.map((g) => ({ resourceId: g.resourceId })),
         etlGrants: etlGrants.map((g) => ({ definitionId: g.definitionId, accessMode: g.accessMode })),
-      });
+      };
+      if (rbOn && rbLoadState === "ok" && rbGrants.length > 0) {
+        payload.remoteBrowserGrants = rbGrants.map((g) => ({ siteId: g.siteId, policyDigest: g.policyDigest }));
+      }
+      await createUser(payload);
       toast(`已创建用户 ${u.trim()}`);
       onCreated();
     } catch (e) {
@@ -296,17 +374,26 @@ function CreateUserDialog({ open, onClose, onCreated, apps, etlOn }) {
         <Field label="服务器运维授权" hint="可运维即能打开 Web SSH/SFTP；SSH 账号权限由远端决定，不提供假只读终端">
           <ServerResourceGrantPicker resources={servers} grants={srvGrants} onChange={setSrvGrants} />
         </Field>
+        {rbOn ? (
+        <Field label="远程浏览器站点授权" hint="按站点策略摘要授权；策略变更后需管理员重新审阅授权">
+          <RemoteBrowserGrantPicker sites={rbSites} loadState={rbLoadState} grants={rbGrants} onChange={setRbGrants} />
+        </Field>
+        ) : null}
       </div>
     </Dialog>
   );
 }
 
-function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn }) {
+function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn, rbOn }) {
   const [p, setP] = React.useState("");
   const [appIds, setAppIds] = React.useState([]);
   const [drGrants, setDrGrants] = React.useState([]);
   const [srvGrants, setSrvGrants] = React.useState([]);
   const [etlGrants, setEtlGrants] = React.useState([]);
+  const [rbGrants, setRbGrants] = React.useState([]);
+  const [rbSites, setRbSites] = React.useState([]);
+  const [rbLoadState, setRbLoadState] = React.useState("idle");
+  const [rbDirty, setRbDirty] = React.useState(false);
   const [etlDefs, setEtlDefs] = React.useState([]);
   const [resources, setResources] = React.useState([]);
   const [servers, setServers] = React.useState([]);
@@ -324,12 +411,25 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn }) {
       setEtlGrants([...(user.etlGrants || [])].map((g) => ({
         definitionId: g.definitionId, accessMode: g.accessMode,
       })));
+      setRbGrants([...(user.remoteBrowserGrants || [])].map((g) => ({
+        siteId: g.siteId, policyDigest: g.policyDigest,
+      })));
+      setRbDirty(false);
       setBusy(false);
       listDataResources().then(setResources).catch(() => setResources([]));
       listServerResources().then((d) => setServers(d.resources || [])).catch(() => setServers([]));
       if (etlOn) etlApi.definitions().then(setEtlDefs).catch(() => setEtlDefs([]));
+      if (rbOn) {
+        setRbLoadState("loading");
+        listRemoteBrowserSites()
+          .then((d) => { setRbSites(d.sites || []); setRbLoadState("ok"); })
+          .catch(() => { setRbSites([]); setRbLoadState("error"); });
+      } else {
+        setRbSites([]);
+        setRbLoadState("idle");
+      }
     }
-  }, [open, user]);
+  }, [open, user, etlOn, rbOn]);
 
   const submit = async () => {
     setBusy(true);
@@ -340,6 +440,14 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn }) {
         serverResourceGrants: srvGrants.map((g) => ({ resourceId: g.resourceId })),
         etlGrants: etlGrants.map((g) => ({ definitionId: g.definitionId, accessMode: g.accessMode })),
       };
+      // 仅当模块开启、站点列表加载成功且管理员显式改动远程浏览器授权时提交，避免误清空（§5.3 / A05）
+      if (rbOn && rbLoadState === "ok" && rbDirty) {
+        const validMap = {};
+        rbSites.forEach((s) => { validMap[s.id] = s.policyDigest; });
+        payload.remoteBrowserGrants = rbGrants
+          .filter((g) => validMap[g.siteId] === g.policyDigest)
+          .map((g) => ({ siteId: g.siteId, policyDigest: g.policyDigest }));
+      }
       if (p.trim()) payload.password = p.trim();
       await updateUser(user.username, payload);
       toast(`已更新用户 ${user.username}`);
@@ -373,6 +481,16 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn }) {
         <Field label="服务器运维授权" hint="撤销后会立即终止该用户在对应服务器上的活动会话">
           <ServerResourceGrantPicker resources={servers} grants={srvGrants} onChange={setSrvGrants} />
         </Field>
+        {rbOn ? (
+        <Field label="远程浏览器站点授权" hint="撤销后会立即终止该用户在对应站点上的远程浏览器会话；未修改本区不会覆盖旧授权">
+          <RemoteBrowserGrantPicker
+            sites={rbSites}
+            loadState={rbLoadState}
+            grants={rbGrants}
+            onChange={(next) => { setRbGrants(next); setRbDirty(true); }}
+          />
+        </Field>
+        ) : null}
       </div>
     </Dialog>
   );

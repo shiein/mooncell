@@ -1,0 +1,510 @@
+/* Mooncell 轻量远程浏览器工作台与列表页样式（严格兼容 Chrome 92 基线，遵循全局设计令牌） */
+
+.rb-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.rb-status-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rb-status-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rb-status-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--muted-fg);
+}
+
+.rb-cap-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* ---------- 独立全屏工作台壳 ---------- */
+.rb-shell {
+  height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sunken);
+  color: var(--fg);
+  overflow: hidden;
+  user-select: none;
+}
+
+/* 顶层远程会话标签栏 */
+.rb-tabbar {
+  flex: none;
+  height: 38px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--border);
+}
+
+.rb-tabs-scroll {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  padding-top: 5px;
+}
+
+.rb-tab {
+  height: 32px;
+  max-width: 220px;
+  min-width: 112px;
+  padding: 0 8px 0 12px;
+  border-radius: 7px 7px 0 0;
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background .15s, color .15s, border-color .15s;
+}
+
+.rb-tab:hover {
+  background: var(--muted);
+  color: var(--fg);
+}
+
+.rb-tab[data-active="true"] {
+  background: var(--card);
+  color: var(--fg);
+  font-weight: 500;
+  border-color: var(--border);
+  box-shadow: 0 1px 0 var(--card);
+}
+
+.rb-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.rb-tab-close {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-fg);
+  cursor: pointer;
+  flex: none;
+}
+
+.rb-tab-close:hover {
+  background: var(--muted);
+  color: var(--fg);
+}
+
+.rb-tab-add {
+  width: 28px;
+  height: 28px;
+  margin-bottom: 3px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  flex: none;
+}
+
+.rb-tab-add:hover:not(:disabled) {
+  background: var(--muted);
+  color: var(--fg);
+}
+
+.rb-tab-add:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+
+.rb-tabbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 5px;
+  flex: none;
+}
+
+/* 浏览器导航工具栏 */
+.rb-toolbar {
+  flex: none;
+  min-height: 44px;
+  padding: 6px 10px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rb-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.rb-url-form {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 10px;
+  gap: 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  transition: border-color .15s, box-shadow .15s;
+}
+
+.rb-url-form:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+  background: var(--card);
+}
+
+.rb-url-scheme {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  flex: none;
+}
+
+.rb-url-scheme[data-plain="true"] {
+  color: var(--warn);
+}
+
+.rb-url-scheme[data-plain="false"] {
+  color: var(--success);
+}
+
+.rb-url-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  user-select: text;
+}
+
+.rb-url-input::placeholder {
+  color: var(--muted-fg);
+}
+
+.rb-tools-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.rb-zoom-select {
+  height: 28px;
+  width: 78px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+/* 远端页面视口舞台 */
+.rb-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--console-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.rb-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  background: #ffffff;
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+
+/* 隐藏但可聚焦的中文 IME 组合输入桥（§7.3） */
+.rb-ime-float {
+  position: absolute;
+  width: 2px;
+  height: 20px;
+  opacity: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  resize: none;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 4;
+}
+
+/* 无法确定输入框坐标时的固定中文输入条（§7.3） */
+.rb-ime-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: min(520px, calc(100% - 28px));
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 6px 8px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 10;
+}
+
+.rb-ime-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+  user-select: text;
+}
+
+/* 状态占位卡（首次启动 / 冲突 / 断线 / 结束 / 错误） */
+.rb-state-card {
+  width: min(460px, calc(100% - 32px));
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 24px 26px;
+  box-shadow: var(--shadow-lg);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.rb-state-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rb-state-icon[data-tone="warn"] {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.rb-state-icon[data-tone="error"] {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.rb-state-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.rb-state-desc {
+  font-size: 13px;
+  color: var(--muted-fg);
+  line-height: 1.55;
+}
+
+.rb-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* 遮罩层：空闲倒计时提醒 & 远端网页 JS 对话框（§5.4 / §7.1） */
+.rb-overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  background: rgba(20, 18, 14, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+  padding: 16px;
+}
+
+.rb-modal {
+  width: min(440px, 100%);
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 20px 22px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  user-select: text;
+}
+
+.rb-modal-origin {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted-fg);
+  word-break: break-all;
+}
+
+.rb-modal-body {
+  font-size: 13.5px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.rb-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* 底部状态与传输控制栏 */
+.rb-statusbar {
+  flex: none;
+  min-height: 36px;
+  padding: 4px 12px;
+  background: var(--card);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.rb-statusbar-left,
+.rb-statusbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+/* 传输抽屉面板（M2 受控上传/下载） */
+.rb-transfer-drawer {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: min(360px, calc(100% - 24px));
+  max-height: 280px;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  z-index: 15;
+  overflow: hidden;
+}
+
+.rb-transfer-head {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rb-transfer-list {
+  padding: 8px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rb-transfer-row {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+@media (max-width: 720px) {
+  .rb-toolbar {
+    flex-wrap: wrap;
+  }
+  .rb-url-form {
+    order: 3;
+    flex-basis: 100%;
+  }
+}
