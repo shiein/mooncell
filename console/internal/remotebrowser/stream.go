@@ -522,12 +522,19 @@ func (s *Service) pumpWorkerEvents(ctx context.Context, cancel context.CancelFun
 					enqueueControl(streamErrorEvent(snap, browserproto.ErrorPayload{
 						Code: browserproto.CodeRuntimeUnavailable, Message: "浏览器服务事件通道已断开", Retryable: true,
 					}))
+					// A subscription channel must never close independently while this stream is
+					// still active. Treat an unexpected close as loss of the worker event plane;
+					// keeping a phantom resumable session would violate the A11 lifecycle boundary.
+					go s.closeSessionAfterWorkerEnded(snap.ID, "浏览器服务事件通道已断开")
 					cancel()
 				}
 				return
 			}
 			if ev.Err != nil {
 				enqueueControl(streamErrorEvent(snap, streamErrorPayload(ev.Err)))
+				if errors.Is(ev.Err, ErrWorkerManagementClosed) {
+					go s.closeSessionAfterWorkerEnded(snap.ID, "浏览器服务连接已断开")
+				}
 				cancel()
 				return
 			}

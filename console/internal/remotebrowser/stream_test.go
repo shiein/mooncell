@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -558,6 +559,46 @@ func TestSessionStreamWorkerClosedEventFinalizesSession(t *testing.T) {
 	})
 	if _, found := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID); found {
 		t.Fatal("closed worker session must no longer be attachable")
+	}
+}
+
+func TestSessionStreamWorkerManagementFailureFinalizesSession(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	_ = readWSEvent(t, conn)
+
+	h.worker.events <- WorkerEvent{Err: fmt.Errorf("%w: EOF", ErrWorkerManagementClosed)}
+	waitForCondition(t, "worker-management failure finalization", func() bool {
+		select {
+		case <-h.worker.closeCalls:
+			return true
+		default:
+			return false
+		}
+	})
+	if _, found := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID); found {
+		t.Fatal("session must be finalized when the owning worker management connection dies")
+	}
+}
+
+func TestSessionStreamUnexpectedEventChannelCloseFinalizesSession(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	_ = readWSEvent(t, conn)
+
+	close(h.worker.events)
+	waitForCondition(t, "unexpected event-channel close finalization", func() bool {
+		select {
+		case <-h.worker.closeCalls:
+			return true
+		default:
+			return false
+		}
+	})
+	if _, found := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID); found {
+		t.Fatal("session must be finalized when its worker event channel closes unexpectedly")
 	}
 }
 

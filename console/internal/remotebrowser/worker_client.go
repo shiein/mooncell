@@ -27,6 +27,12 @@ type SiteStatus struct {
 	ErrorCode      string                    `json:"errorCode,omitempty"`
 }
 
+// ErrWorkerManagementClosed marks a Worker event-stream failure caused by loss of the
+// site's management connection. Worker-owned sessions cannot survive that connection
+// (the Worker reclaims them on EOF), so Console must finalize its session record instead
+// of leaving a phantom session behind for a later restart.
+var ErrWorkerManagementClosed = errors.New("worker management connection closed")
+
 // WorkerEvent is one asynchronous event received from the site's persistent IPC mux.
 // Exactly one of Event, Frame, or Err is meaningful.
 type WorkerEvent struct {
@@ -256,6 +262,7 @@ func (m *siteMuxConn) close(err error) {
 		err = errors.New("worker management connection closed")
 	}
 	m.closeOnce.Do(func() {
+		streamErr := fmt.Errorf("%w: %w", ErrWorkerManagementClosed, err)
 		m.mu.Lock()
 		m.closed = true
 		m.closeErr = err
@@ -273,7 +280,7 @@ func (m *siteMuxConn) close(err error) {
 		for _, byID := range subs {
 			for _, ch := range byID {
 				select {
-				case ch <- WorkerEvent{Err: err}:
+				case ch <- WorkerEvent{Err: streamErr}:
 				default:
 				}
 				close(ch)
