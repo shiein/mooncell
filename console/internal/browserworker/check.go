@@ -89,13 +89,20 @@ func RunCheck(ctx context.Context, loaded *LoadedConfig) CheckReport {
 		})
 	}
 
-	// 3. Work directory writable check.
-	if err := checkWorkDirWritable(loaded.Worker.WorkDir); err != nil {
+	// 3. Work directory & socket parent directory security checks (skip writes when root).
+	if host.IsRoot {
 		rep.add(CheckItem{
 			Name:   "work_dir",
 			Status: "fail",
-			Detail: fmt.Sprintf("工作目录不可写: %v", err),
-			Hint:   "确认 work_dir 属主与权限（建议 0750）及剩余磁盘空间",
+			Detail: "当前以 root 身份运行，已跳过工作目录写入与真机探针以避免产生 root 属主文件",
+			Hint:   "请切换至部署配置中的非 root worker_user 后重新执行 --check",
+		})
+	} else if err := checkWorkDirWritable(loaded.Worker.WorkDir); err != nil {
+		rep.add(CheckItem{
+			Name:   "work_dir",
+			Status: "fail",
+			Detail: fmt.Sprintf("工作目录不可用或不符合隔离权限: %v", err),
+			Hint:   "确认 work_dir 非符号链接、非全局可写（建议 0750）且剩余磁盘空间充足",
 		})
 	} else {
 		rep.add(CheckItem{
@@ -105,14 +112,41 @@ func RunCheck(ctx context.Context, loaded *LoadedConfig) CheckReport {
 		})
 	}
 
+	sockParent := filepath.Dir(loaded.Site.Policy.Socket)
+	if err := validatePrivateDir(sockParent); err != nil {
+		rep.add(CheckItem{
+			Name:   "socket_dir",
+			Status: "fail",
+			Detail: fmt.Sprintf("套接字目录不可用或权限不安全 %s: %v", sockParent, err),
+			Hint:   "确认套接字目录存在、非符号链接且非全局可写（建议 0750）",
+		})
+	} else {
+		rep.add(CheckItem{
+			Name:   "socket_dir",
+			Status: "pass",
+			Detail: sockParent,
+		})
+	}
+
 	// 4. Shared memory diagnostics (/dev/shm on Linux).
 	if runtime.GOOS == "linux" {
-		rep.add(CheckItem{
-			Name:   "shared_memory",
-			Status: "pass",
-			Detail: fmt.Sprintf("/dev/shm total=%d MiB avail=%d MiB userns=%s",
-				host.ShmTotalBytes>>20, host.ShmAvailBytes>>20, host.UnprivilegedUsernsClone),
-		})
+		const minShmBytes = 64 << 20
+		if host.ShmTotalBytes == 0 || host.ShmAvailBytes < minShmBytes {
+			rep.add(CheckItem{
+				Name:   "shared_memory",
+				Status: "fail",
+				Detail: fmt.Sprintf("/dev/shm 不可用或可用空间不足（total=%d MiB avail=%d MiB，建议 ≥ 64 MiB）userns=%s",
+					host.ShmTotalBytes>>20, host.ShmAvailBytes>>20, host.UnprivilegedUsernsClone),
+				Hint: "增大 /dev/shm 挂载容量后重试，避免 Chromium 多标签渲染进程崩溃",
+			})
+		} else {
+			rep.add(CheckItem{
+				Name:   "shared_memory",
+				Status: "pass",
+				Detail: fmt.Sprintf("/dev/shm total=%d MiB avail=%d MiB userns=%s",
+					host.ShmTotalBytes>>20, host.ShmAvailBytes>>20, host.UnprivilegedUsernsClone),
+			})
+		}
 	} else {
 		rep.add(CheckItem{
 			Name:   "shared_memory",
@@ -138,6 +172,15 @@ func RunCheck(ctx context.Context, loaded *LoadedConfig) CheckReport {
 	}
 
 	// 6. Live Chromium sandbox / CDP pipe / font / cleanup probe (§3.2).
+	if host.IsRoot {
+		rep.add(CheckItem{
+			Name:   "chromium_live_probe",
+			Status: "fail",
+			Detail: "拒绝以 root 身份启动 Chromium 自检探针",
+			Hint:   "请使用非 root worker_user 身份执行 --check",
+		})
+		return rep
+	}
 	if live, err := runLiveChromiumProbe(ctx, loaded); err != nil {
 		detail := fmt.Sprintf("真实 Chromium 自检失败: %v", err)
 		if live != nil && live.BrowserVersion != "" {
@@ -199,12 +242,8 @@ func (r CheckReport) FormatJSON() ([]byte, error) {
 }
 
 func checkWorkDirWritable(dir string) error {
-	info, err := os.Stat(dir)
-	if err != nil {
+	if err := validatePrivateDir(dir); err != nil {
 		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s 不是目录", dir)
 	}
 	probe := filepath.Join(dir, fmt.Sprintf(".mc-check-%d", time.Now().UnixNano()))
 	f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)

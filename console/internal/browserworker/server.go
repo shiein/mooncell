@@ -40,10 +40,11 @@ type Server struct {
 }
 
 type workerSession struct {
-	id      string
-	traceID string
-	ctl     *sessionController
-	owner   *serverConn
+	id          string
+	traceID     string
+	ctl         *sessionController
+	owner       *serverConn
+	cancelOpen  context.CancelFunc
 	// openingDone is closed after an asynchronous open has either published ctl or
 	// completely reclaimed a late-started browser. Close paths wait for it so Console
 	// never releases quota before process-tree cleanup has actually finished.
@@ -89,12 +90,26 @@ func NewServer(loaded *LoadedConfig) (*Server, error) {
 
 // Serve binds the site's Unix domain socket (mode 0660) and serves until ctx is canceled.
 func (s *Server) Serve(ctx context.Context) error {
+	if err := validatePrivateDir(s.loaded.Worker.WorkDir); err != nil {
+		return fmt.Errorf("工作目录安全校验失败 %s: %w", s.loaded.Worker.WorkDir, err)
+	}
+	cleanupStaleSessionDirs(s.loaded.Worker.WorkDir)
+
 	sockPath := s.loaded.Site.Policy.Socket
 	parent := filepath.Dir(sockPath)
-	if info, err := os.Stat(parent); err != nil || !info.IsDir() {
+	if err := validatePrivateDir(parent); err != nil {
 		return fmt.Errorf("套接字目录不可用 %s: %w", parent, err)
 	}
-	_ = os.Remove(sockPath)
+	if st, err := os.Lstat(sockPath); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("套接字路径已存在非 socket 文件: %s", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return fmt.Errorf("清理旧套接字失败 %s: %w", sockPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("检查套接字路径失败 %s: %w", sockPath, err)
+	}
 
 	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
 	ln, err := net.ListenUnix("unix", addr)
@@ -103,6 +118,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	if err := os.Chmod(sockPath, 0o660); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(sockPath)
 		return fmt.Errorf("设置套接字权限 0660 失败: %w", err)
 	}
 	defer func() { _ = os.Remove(sockPath) }()
@@ -111,15 +127,17 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.listener = ln
 	s.mu.Unlock()
 
+	var connWG sync.WaitGroup
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
-		s.closeAllSessions()
 	}()
 
 	// Lease expiry is a defense-in-depth complement to management-connection EOF.
 	// Console renews leases on accepted activity/continue; expired sessions are closed locally.
+	leaseDone := make(chan struct{})
 	go func() {
+		defer close(leaseDone)
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -135,20 +153,71 @@ func (s *Server) Serve(ctx context.Context) error {
 	log.Printf("[mooncell-browser] site=%s listening on %s (policy=%s)",
 		s.loaded.Site.Policy.ID, sockPath, s.loaded.Site.PolicyDigest)
 
+	var serveErr error
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
+				break
 			}
 			log.Printf("[mooncell-browser] accept error: %v", err)
 			continue
 		}
-		go s.handleConn(ctx, conn)
+		connWG.Add(1)
+		go func(c *net.UnixConn) {
+			defer connWG.Done()
+			s.handleConn(ctx, c)
+		}(conn)
+	}
+
+	// Wait synchronously for all sessions and active connection cleanup before Serve returns (§5.4).
+	s.closeAllSessions()
+	connWG.Wait()
+	<-leaseDone
+	return serveErr
+}
+
+func validatePrivateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("不允许使用符号链接目录")
+	}
+	if !info.IsDir() {
+		return errors.New("目标路径不是目录")
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return errors.New("目录不能对其他用户全局可写")
+	}
+	return nil
+}
+
+// cleanupStaleSessionDirs removes only session-owned ws_* directories left in workDir
+// by a prior abnormal worker crash, never touching unrelated files (§5.4).
+func cleanupStaleSessionDirs(workDir string) {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasPrefix(name, "ws_") {
+			continue
+		}
+		target := filepath.Join(workDir, name)
+		st, err := os.Lstat(target)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			continue
+		}
+		if err := os.RemoveAll(target); err != nil {
+			log.Printf("[mooncell-browser] 启动清理过期会话目录失败（已隔离）: %v", err)
+		}
 	}
 }
 
-func (s *Server) handleConn(_ context.Context, conn *net.UnixConn) {
+func (s *Server) handleConn(serverCtx context.Context, conn *net.UnixConn) {
 	if !s.skipPeerCred {
 		if err := VerifyConsolePeerUID(conn, s.expectedUID); err != nil {
 			log.Printf("[mooncell-browser] 拒绝非授权 Unix 对端连接: %v", err)
@@ -158,6 +227,13 @@ func (s *Server) handleConn(_ context.Context, conn *net.UnixConn) {
 	}
 	sc := newServerConn(s, conn)
 	go sc.writeLoop()
+	go func() {
+		select {
+		case <-serverCtx.Done():
+			sc.close()
+		case <-sc.done:
+		}
+	}()
 	defer func() {
 		sc.close()
 		s.closeSessionsForConn(sc)
@@ -196,11 +272,11 @@ func (s *Server) handleConn(_ context.Context, conn *net.UnixConn) {
 		if wasFirst {
 			_ = conn.SetReadDeadline(time.Time{})
 		}
-		s.handleIPCMessage(sc, env)
+		s.handleIPCMessage(serverCtx, sc, env)
 	}
 }
 
-func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) {
+func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env browserproto.IPCEnvelope) {
 	respond := func(payload any) {
 		if env.RequestID == "" && env.Kind != browserproto.IPCHello && env.Kind != browserproto.IPCCheck {
 			return
@@ -222,13 +298,15 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 	case browserproto.IPCHello, browserproto.IPCCheck:
 		s.mu.Lock()
 		active := len(s.sessions)
+		browserVer := s.browserVersion
+		checkedAt := s.checkedAtUnixMs
 		s.mu.Unlock()
 		respond(browserproto.HelloPayload{
 			ProtocolVersion: browserproto.ProtocolVersion,
 			SiteID:          s.loaded.Site.Policy.ID,
 			PolicyDigest:    s.loaded.Site.PolicyDigest,
-			BrowserVersion:  s.browserVersion,
-			CheckedAtUnixMs: s.checkedAtUnixMs,
+			BrowserVersion:  browserVer,
+			CheckedAtUnixMs: checkedAt,
 			Capabilities:    s.loaded.Site.Capabilities,
 			ActiveSessions:  active,
 		})
@@ -243,25 +321,36 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "workerSessionId 不一致")
 			return
 		}
-		// Reserve the workerSessionId before launching Chromium. This makes duplicate opens
-		// atomic while allowing the management read loop to continue serving existing sessions
-		// during process startup. If the owner connection drops or the placeholder is closed
-		// before startup finishes, the late browser is closed immediately instead of leaking.
+		openCtx, cancelOpen := context.WithTimeout(serverCtx, 15*time.Second)
 		s.mu.Lock()
 		if _, duplicate := s.sessions[req.WorkerSessionID]; duplicate {
 			s.mu.Unlock()
+			cancelOpen()
 			respondErr(browserproto.CodeSessionConflict, "workerSessionId 已存在")
 			return
 		}
-		placeholder := &workerSession{id: req.WorkerSessionID, traceID: req.TraceID, owner: sc, openingDone: make(chan struct{})}
+		placeholder := &workerSession{
+			id:          req.WorkerSessionID,
+			traceID:     req.TraceID,
+			owner:       sc,
+			cancelOpen:  cancelOpen,
+			openingDone: make(chan struct{}),
+		}
 		s.sessions[req.WorkerSessionID] = placeholder
 		s.mu.Unlock()
 
 		go func() {
 			defer close(placeholder.openingDone)
-			openCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancelOpen()
+			// Also cancel in-flight startup immediately if the owning management connection drops.
+			go func() {
+				select {
+				case <-sc.done:
+					cancelOpen()
+				case <-openCtx.Done():
+				}
+			}()
 			ctl, result, err := newSessionController(openCtx, s.loaded, req, sc)
-			cancel()
 
 			s.mu.Lock()
 			current, stillPresent := s.sessions[req.WorkerSessionID]
@@ -321,13 +410,20 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "navigate 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleNavigate(p); err != nil {
-			respondErr(browserproto.CodeNavigationDenied, sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		// Dispatch blocking CDP operations off the mux read loop so JS dialogs or slow tabs
+		// cannot head-of-line block IPCDialogResponse or other sessions on the same connection.
+		go func() {
+			if err := ctl.handleNavigate(p); err != nil {
+				respondErr(browserproto.CodeNavigationDenied, sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCTab:
 		var p browserproto.TabControlPayload
@@ -335,13 +431,18 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "tab 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleTab(p); err != nil {
-			respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		go func() {
+			if err := ctl.handleTab(p); err != nil {
+				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCResize:
 		var p browserproto.ResizePayload
@@ -349,13 +450,18 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "resize 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleResize(p); err != nil {
-			respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		go func() {
+			if err := ctl.handleResize(p); err != nil {
+				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCDialogResponse:
 		var p browserproto.DialogResponsePayload
@@ -363,13 +469,18 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "dialogResponse 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleDialogResponse(p); err != nil {
-			respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		go func() {
+			if err := ctl.handleDialogResponse(p); err != nil {
+				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCFrameAck:
 		var p browserproto.FrameAckPayload
@@ -388,12 +499,15 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "streamControl 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else {
+			return
+		}
+		go func() {
 			_ = ctl.handleTab(browserproto.TabControlPayload{Action: map[bool]string{true: "pauseStream", false: "resumeStream"}[p.Paused]})
 			respond(nil)
-		}
+		}()
 
 	case browserproto.IPCContinue:
 		var p browserproto.ContinuePayload
@@ -419,10 +533,9 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 		}
 
 	case browserproto.IPCClose:
-		// Process-tree reaping can take seconds. Keep the response semantics (the client only
-		// releases Console quota after cleanup finishes) without head-of-line blocking the mux.
+		// Only the owning management connection may close a session.
 		go func() {
-			s.closeSession(env.WorkerSessionID)
+			s.closeSessionForOwner(env.WorkerSessionID, sc)
 			respond(nil)
 		}()
 
@@ -432,13 +545,18 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "copy 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleClipboardCopy(p); err != nil {
-			respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		go func() {
+			if err := ctl.handleClipboardCopy(p); err != nil {
+				respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCPaste:
 		var p browserproto.ClipboardPastePayload
@@ -446,13 +564,18 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respondErr(browserproto.CodeInvalidRequest, "paste 参数非法")
 			return
 		}
-		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+		ctl := s.controllerForConn(env.WorkerSessionID, sc)
+		if ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
-		} else if err := ctl.handleClipboardPaste(p); err != nil {
-			respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
-		} else {
-			respond(nil)
+			return
 		}
+		go func() {
+			if err := ctl.handleClipboardPaste(p); err != nil {
+				respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+			} else {
+				respond(nil)
+			}
+		}()
 
 	case browserproto.IPCUploadBind, browserproto.IPCTransferChunk, browserproto.IPCDownloadRead, browserproto.IPCCancelTransfer:
 		respondErr(browserproto.CodeCapabilityDisabled, "受控文件传输将在 M2.2 启用")
@@ -520,8 +643,20 @@ func (c *serverConn) enqueue(body []byte, highPriority bool) {
 	case ch <- ipcWritePacket{body: body}:
 	case <-c.done:
 	default:
+		if !highPriority {
+			// Only image frames are droppable (§7.2): never tear down the shared
+			// management connection because of transient frame bursts; replace oldest frame.
+			select {
+			case <-c.lowCh:
+			default:
+			}
+			select {
+			case c.lowCh <- ipcWritePacket{body: body}:
+			default:
+			}
+			return
+		}
 		// A persistently full control queue means the peer is wedged; close fail-closed.
-		// Frame backlog is bounded by FrameGate, so reaching this state is abnormal for low too.
 		c.close()
 	}
 }
@@ -638,14 +773,25 @@ func (s *Server) controllerForConn(workerSessionID string, owner *serverConn) *s
 }
 
 func (s *Server) closeSession(workerSessionID string) {
+	s.closeSessionForOwner(workerSessionID, nil)
+}
+
+func (s *Server) closeSessionForOwner(workerSessionID string, owner *serverConn) {
 	s.mu.Lock()
 	sess, ok := s.sessions[workerSessionID]
+	if ok && owner != nil && sess != nil && sess.owner != owner {
+		s.mu.Unlock()
+		return
+	}
 	if ok {
 		delete(s.sessions, workerSessionID)
 	}
 	s.mu.Unlock()
 	if !ok || sess == nil {
 		return
+	}
+	if sess.cancelOpen != nil {
+		sess.cancelOpen()
 	}
 	if sess.ctl == nil {
 		if sess.openingDone != nil {
@@ -678,16 +824,21 @@ func (s *Server) closeSessionsForConn(owner *serverConn) {
 
 func (s *Server) closeExpiredLeases(now time.Time) {
 	s.mu.Lock()
-	ids := make([]string, 0)
+	type expiredEntry struct {
+		id  string
+		ctl *sessionController
+	}
+	expired := make([]expiredEntry, 0)
 	for id, sess := range s.sessions {
 		if sess.ctl != nil && sess.ctl.leaseExpired(now) {
-			ids = append(ids, id)
+			expired = append(expired, expiredEntry{id: id, ctl: sess.ctl})
 		}
 	}
 	s.mu.Unlock()
-	for _, id := range ids {
-		log.Printf("[mooncell-browser] 租约到期回收会话 %s", id)
-		s.closeSession(id)
+	for _, entry := range expired {
+		log.Printf("[mooncell-browser] 租约到期回收会话 %s", entry.id)
+		entry.ctl.emitClosed("会话租约已到期")
+		s.closeSession(entry.id)
 	}
 }
 

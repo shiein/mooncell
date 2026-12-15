@@ -115,9 +115,11 @@ func runLiveChromiumProbe(ctx context.Context, loaded *LoadedConfig) (*liveProbe
 		return nil, err
 	}
 	out := &liveProbeResult{BrowserVersion: inst.Version}
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cleanupCancel()
-	defer func() { _ = inst.Close(cleanupCtx) }()
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_ = inst.Close(closeCtx)
+		cancel()
+	}()
 
 	targetID, pageSession, err := attachToInitialPage(ctx, inst.CDP())
 	if err != nil {
@@ -226,7 +228,10 @@ func runLiveChromiumProbe(ctx context.Context, loaded *LoadedConfig) (*liveProbe
 
 	// Graceful lifecycle cleanup.
 	closeStart := time.Now()
-	if err := inst.Close(cleanupCtx); err != nil {
+	closeCtx1, cancelClose1 := context.WithTimeout(context.Background(), 8*time.Second)
+	err = inst.Close(closeCtx1)
+	cancelClose1()
+	if err != nil {
 		return out, fmt.Errorf("正常关闭回收失败: %w", err)
 	}
 	out.NormalCleanup = time.Since(closeStart).String()
@@ -252,7 +257,10 @@ func runLiveChromiumProbe(ctx context.Context, loaded *LoadedConfig) (*liveProbe
 	}
 	inst2.ForceKill()
 	forcedStart := time.Now()
-	if err := inst2.Close(cleanupCtx); err != nil {
+	closeCtx2, cancelClose2 := context.WithTimeout(context.Background(), 8*time.Second)
+	err = inst2.Close(closeCtx2)
+	cancelClose2()
+	if err != nil {
 		return out, fmt.Errorf("异常退出回收失败: %w", err)
 	}
 	out.ForcedCleanup = time.Since(forcedStart).String()
@@ -282,6 +290,11 @@ func collectSelfTestFrames(ctx context.Context, cdp *PipeCDPClient, events <-cha
 	defer deadline.Stop()
 	loadSeen := false
 	var loadTimer *time.Timer
+	defer func() {
+		if loadTimer != nil {
+			loadTimer.Stop()
+		}
+	}()
 	var loadC <-chan time.Time
 	var latest []byte
 	var meta selfTestFrameMeta

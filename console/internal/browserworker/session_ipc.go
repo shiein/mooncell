@@ -41,6 +41,14 @@ func (c *sessionController) requireActiveTab(tabID string, epoch uint64) (*sessi
 	return tab, nil
 }
 
+const maxIMECommitBytes = 512
+
+func (c *sessionController) currentViewport() browserproto.Viewport {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.viewport
+}
+
 func (c *sessionController) handleInput(p browserproto.InputPayload) error {
 	tab, err := c.requireActiveTab(p.TabID, p.Epoch)
 	if err != nil {
@@ -94,10 +102,11 @@ func (c *sessionController) handleInput(p browserproto.InputPayload) error {
 		if p.ClickCount < 0 || p.ClickCount > 4 {
 			return errors.New("点击次数越界")
 		}
+		vp := c.currentViewport()
 		params := map[string]any{
 			"type":      typ,
-			"x":         clampFloat(p.X, 0, float64(c.viewport.Width)),
-			"y":         clampFloat(p.Y, 0, float64(c.viewport.Height)),
+			"x":         clampFloat(p.X, 0, float64(vp.Width)),
+			"y":         clampFloat(p.Y, 0, float64(vp.Height)),
 			"button":    button,
 			"buttons":   p.Buttons,
 			"modifiers": p.Modifiers,
@@ -117,10 +126,11 @@ func (c *sessionController) handleInput(p browserproto.InputPayload) error {
 		if p.Modifiers < 0 || p.Modifiers > 15 {
 			return errors.New("修饰键状态越界")
 		}
+		vp := c.currentViewport()
 		err := c.cdp.Send(tab.cdpSessionID, "Input.dispatchMouseEvent", map[string]any{
 			"type":      "mouseWheel",
-			"x":         clampFloat(p.X, 0, float64(c.viewport.Width)),
-			"y":         clampFloat(p.Y, 0, float64(c.viewport.Height)),
+			"x":         clampFloat(p.X, 0, float64(vp.Width)),
+			"y":         clampFloat(p.Y, 0, float64(vp.Height)),
 			"deltaX":    clampFloat(p.DeltaX, -2400, 2400),
 			"deltaY":    clampFloat(p.DeltaY, -2400, 2400),
 			"modifiers": p.Modifiers,
@@ -168,8 +178,13 @@ func (c *sessionController) handleInput(p browserproto.InputPayload) error {
 		if p.Text == "" {
 			return errors.New("IME 文本为空")
 		}
-		if len(p.Text) > browserproto.DefaultClipboardMaxBytes {
-			return errors.New("单次输入文本过长")
+		// Keep IME commits bounded to single-composition granularity so IME cannot be used
+		// to smuggle bulk/multiline clipboard pastes when allow_clipboard=false (§8).
+		if len(p.Text) > maxIMECommitBytes {
+			return errors.New("单次 IME 文本超过 512 字节上限")
+		}
+		if strings.ContainsAny(p.Text, "\r\n") {
+			return errors.New("IME 文本不允许包含换行，请使用回车键或受控粘贴")
 		}
 		err := c.cdp.Send(tab.cdpSessionID, "Input.insertText", map[string]any{"text": p.Text})
 		return err
@@ -338,7 +353,7 @@ func (c *sessionController) setStreamPaused(paused bool) {
 	active := c.tabs[c.activeTabID]
 	c.mu.Unlock()
 	c.screencastMu.Lock()
-	c.frameGate.AdvanceEpoch()
+	c.advanceEpoch()
 	if paused {
 		if active != nil {
 			c.stopScreencastLocked(active)
@@ -434,7 +449,7 @@ func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
 	c.mu.Lock()
 	streamPaused := c.streamPaused
 	c.mu.Unlock()
-	c.frameGate.AdvanceEpoch()
+	c.advanceEpoch()
 	if !streamPaused {
 		c.stopScreencastLocked(tab)
 		err = c.startScreencastLocked(tab)

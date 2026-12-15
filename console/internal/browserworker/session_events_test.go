@@ -52,6 +52,9 @@ func TestValidatePausedFetchRedirectTargets(t *testing.T) {
 		"http://oa.example.test@evil.example.test/landing",
 		"file:///etc/passwd",
 		"https://assets.example.test/must-not-be-top-level",
+		`/\assets.example.test/whatwg-backslash`,
+		`\\evil.example.test/whatwg-backslash`,
+		"http://oa.example.test/\r\nX-Injected: 1",
 	} {
 		if err := validatePausedFetchRedirect(site, "http://oa.example.test/start", location, "Document", true); err == nil {
 			t.Fatalf("redirect target %q must be rejected", location)
@@ -62,6 +65,31 @@ func TestValidatePausedFetchRedirectTargets(t *testing.T) {
 	}
 	if err := validatePausedFetchRedirect(site, "http://oa.example.test/app.js", "http://evil.example.test/app.js", "Script", false); err == nil {
 		t.Fatal("cross-origin script redirect must be rejected")
+	}
+}
+
+func TestIsTopLevelFrameFailsClosedForUnknownFrames(t *testing.T) {
+	c := &sessionController{
+		tabs:       make(map[string]*sessionTab),
+		byTargetID: make(map[string]*sessionTab),
+	}
+	tab := &sessionTab{
+		id:          "t1",
+		targetID:    "target-1",
+		mainFrameID: "frame-main",
+		childFrames: map[string]struct{}{"frame-child": {}},
+	}
+	c.tabs["t1"] = tab
+	c.byTargetID["target-1"] = tab
+
+	if !c.isTopLevelFrame("frame-main") {
+		t.Fatal("main frame must be top-level")
+	}
+	if !c.isTopLevelFrame("frame-unknown-popup") {
+		t.Fatal("unknown frame must fail closed as top-level")
+	}
+	if c.isTopLevelFrame("frame-child") {
+		t.Fatal("known attached child frame must be classified as subframe")
 	}
 }
 

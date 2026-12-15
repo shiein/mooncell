@@ -2,6 +2,7 @@ package browserworker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -35,13 +37,14 @@ const (
 // request, including persistent connections. CONNECT is reserved for WebSocket
 // and TLS-style tunnels and is allowlisted by exact host/port.
 type egressProxy struct {
-	listener  net.Listener
-	server    *http.Server
-	transport *http.Transport
-	reverse   *httputil.ReverseProxy
-	username  string
-	password  string
-	origin    string
+	listener   net.Listener
+	listenPort string
+	server     *http.Server
+	transport  *http.Transport
+	reverse    *httputil.ReverseProxy
+	username   string
+	password   string
+	origin     string
 
 	plainHTTP  map[egressHostPort]struct{}
 	plainWS    map[egressHostPort]struct{}
@@ -115,11 +118,12 @@ func startEgressProxy(site *remotebrowser.CompiledSite) (*egressProxy, error) {
 		_ = ln.Close()
 		return nil, fmt.Errorf("解析受控出口地址失败: %w", err)
 	}
+	p.listenPort = port
 	p.origin = "http://127.0.0.1:" + port
 
 	p.transport = &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DialContext:           p.dialAllowedTCP,
 		DisableCompression:    true,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   4,
@@ -194,7 +198,85 @@ func egressOriginKey(origin string) (egressHostPort, string, error) {
 }
 
 func normalizeEgressHost(host string) string {
-	return strings.ToLower(strings.TrimSpace(host))
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap().String()
+	}
+	return h
+}
+
+var cloudMetadataIPv6 = netip.MustParseAddr("fd00:ec2::254")
+
+// dialAllowedTCP resolves host once, enforces IP-layer SSRF/DNS-rebinding guards
+// (rejecting unspecified, multicast, link-local, cloud metadata, self-proxy port,
+// and unexpected loopback resolutions for non-loopback domains), and dials the
+// validated IP directly so DNS cannot rebind between check and connect (§5.2).
+func (p *egressProxy) dialAllowedTCP(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("受控出口目标地址无效: %w", err)
+	}
+	host = normalizeEgressHost(host)
+	if !validTCPPort(port) {
+		return nil, fmt.Errorf("受控出口目标端口无效: %q", port)
+	}
+	explicitLoopbackHost := host == "localhost"
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+
+	if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
+		ip := literal.Unmap()
+		explicitLoopbackHost = ip.IsLoopback()
+		if err := p.checkResolvedIP(ip, port, explicitLoopbackHost); err != nil {
+			return nil, err
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		if err == nil {
+			err = errors.New("未解析到有效 IP")
+		}
+		return nil, fmt.Errorf("受控出口解析目标失败: %w", err)
+	}
+	var lastErr error
+	for _, ipa := range addrs {
+		ip, ok := netip.AddrFromSlice(ipa.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if err := p.checkResolvedIP(ip, port, explicitLoopbackHost); err != nil {
+			return nil, err
+		}
+		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("受控出口无可拨号目标地址")
+}
+
+func (p *egressProxy) checkResolvedIP(ip netip.Addr, port string, allowExplicitLoopback bool) error {
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() ||
+		ip == cloudMetadataIPv6 {
+		return fmt.Errorf("受控出口拒绝受限目标地址: %s", ip)
+	}
+	if ip.IsLoopback() {
+		if p != nil && p.listenPort != "" && port == p.listenPort {
+			return errors.New("受控出口拒绝回环拨号至自身监听端口")
+		}
+		if !allowExplicitLoopback {
+			return fmt.Errorf("受控出口拒绝域名解析到回环地址: %s", ip)
+		}
+	}
+	return nil
 }
 
 func validTCPPort(port string) bool {
@@ -212,6 +294,7 @@ func (p *egressProxy) addr() string {
 func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !p.validAuth(r.Header) {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="mooncell-egress"`)
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusProxyAuthRequired)
 		return
 	}
@@ -219,7 +302,8 @@ func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r)
 		return
 	}
-	if _, err := p.validatePlainURL(r.URL); err != nil {
+	if _, err := p.validatePlainRequest(r); err != nil {
+		w.Header().Set("Connection", "close")
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
@@ -241,6 +325,34 @@ func (p *egressProxy) validAuth(header http.Header) bool {
 	}
 	want := p.username + ":" + p.password
 	return subtle.ConstantTimeCompare(decoded, []byte(want)) == 1
+}
+
+func (p *egressProxy) validatePlainRequest(r *http.Request) (egressHostPort, error) {
+	key, err := p.validatePlainURL(r.URL)
+	if err != nil {
+		return egressHostPort{}, err
+	}
+	if strings.EqualFold(r.URL.Scheme, "ws") && !isWebSocketUpgradeRequest(r) {
+		return egressHostPort{}, errors.New("仅允许合法 WebSocket 升级请求访问 ws 来源")
+	}
+	return key, nil
+}
+
+func isWebSocketUpgradeRequest(r *http.Request) bool {
+	if r == nil || !strings.EqualFold(r.Method, http.MethodGet) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, val := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *egressProxy) validatePlainURL(u *url.URL) (egressHostPort, error) {
@@ -297,68 +409,111 @@ func (p *egressProxy) rewritePlainRequest(pr *httputil.ProxyRequest) {
 func (p *egressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	key, err := parseConnectAuthority(r.RequestURI)
 	if err != nil {
+		w.Header().Set("Connection", "close")
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}
 	_, tlsAllowed := p.connectTLS[key]
 	_, wsAllowed := p.plainWS[key]
 	if !tlsAllowed && !wsAllowed {
+		w.Header().Set("Connection", "close")
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	target, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(key.host, key.port))
-	cancel()
-	if err != nil {
-		http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 		return
 	}
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
-		_ = target.Close()
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	client, rw, err := hijacker.Hijack()
 	if err != nil {
-		_ = target.Close()
 		return
 	}
-	if !p.setTargetConn(client, target) {
+	cleanupClient := func() {
 		_ = client.Close()
-		_ = target.Close()
-		return
+		p.untrackConn(client)
 	}
 	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
 		err = rw.Flush()
 	}
 	if err != nil {
-		_ = client.Close()
-		_ = target.Close()
-		p.untrackConn(client)
+		cleanupClient()
 		return
 	}
-	// Chromium tunnels even plain ws through CONNECT. TLS ClientHello starts with
-	// record type 0x16, while a cleartext WebSocket HTTP Upgrade starts with an
-	// ASCII method. Inspect that first byte without consuming it so a CONNECT to a
-	// plaintext-only endpoint cannot silently become TLS, and vice versa. HTTPS and
-	// WSS remain indistinguishable at this layer by design; both require a secure
-	// origin for the same exact host/port before this point is reached.
+
+	// Inspect the first byte class BEFORE dialing upstream so protocol mismatches
+	// never open a TCP connection to the target. For ws-only endpoints, also verify
+	// that the cleartext tunnel begins with a genuine HTTP/1.1 WebSocket Upgrade.
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	first, peekErr := rw.Reader.Peek(1)
-	_ = client.SetReadDeadline(time.Time{})
 	if peekErr != nil || !connectByteClassAllowed(first[0], tlsAllowed, wsAllowed) {
-		_ = client.Close()
-		_ = target.Close()
-		p.untrackConn(client)
+		_ = client.SetReadDeadline(time.Time{})
+		cleanupClient()
 		return
 	}
-	p.wg.Add(1)
+	var initialPrefix []byte
+	if first[0] != 0x16 {
+		hdr, herr := readWebSocketUpgradeHeader(rw.Reader)
+		if herr != nil {
+			_ = client.SetReadDeadline(time.Time{})
+			cleanupClient()
+			return
+		}
+		initialPrefix = hdr
+	}
+	_ = client.SetReadDeadline(time.Time{})
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	target, err := p.dialAllowedTCP(dialCtx, "tcp", net.JoinHostPort(key.host, key.port))
+	cancel()
+	if err != nil {
+		cleanupClient()
+		return
+	}
+	if !p.attachTunnel(client, target) {
+		_ = target.Close()
+		cleanupClient()
+		return
+	}
 	go func() {
 		defer p.wg.Done()
 		defer p.untrackConn(client)
-		proxyTunnel(client, target, rw.Reader)
+		var upstreamReader io.Reader = rw.Reader
+		if len(initialPrefix) > 0 {
+			upstreamReader = io.MultiReader(bytes.NewReader(initialPrefix), rw.Reader)
+		}
+		proxyTunnel(client, target, upstreamReader)
 	}()
+}
+
+func readWebSocketUpgradeHeader(r *bufio.Reader) ([]byte, error) {
+	var buf bytes.Buffer
+	for buf.Len() < maxProxyHeaderBytes {
+		line, err := r.ReadSlice('\n')
+		if len(line) > 0 {
+			if buf.Len()+len(line) > maxProxyHeaderBytes {
+				return nil, errors.New("websocket handshake header too large")
+			}
+			buf.Write(line)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if bytes.HasSuffix(buf.Bytes(), []byte("\r\n\r\n")) {
+			break
+		}
+	}
+	if !bytes.HasSuffix(buf.Bytes(), []byte("\r\n\r\n")) {
+		return nil, errors.New("incomplete websocket handshake header")
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(buf.Bytes())))
+	if err != nil {
+		return nil, err
+	}
+	if !isWebSocketUpgradeRequest(req) {
+		return nil, errors.New("cleartext CONNECT only permits WebSocket upgrade")
+	}
+	return buf.Bytes(), nil
 }
 
 func connectByteClassAllowed(first byte, tlsAllowed, wsAllowed bool) bool {
@@ -425,7 +580,7 @@ func (p *egressProxy) untrackConn(conn net.Conn) {
 	p.mu.Unlock()
 }
 
-func (p *egressProxy) setTargetConn(client, target net.Conn) bool {
+func (p *egressProxy) attachTunnel(client, target net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closing {
@@ -437,13 +592,14 @@ func (p *egressProxy) setTargetConn(client, target net.Conn) bool {
 		p.conns[client] = state
 	}
 	state.target = target
+	p.wg.Add(1)
 	return true
 }
 
-func proxyTunnel(client, target net.Conn, clientReader *bufio.Reader) {
+func proxyTunnel(client, target net.Conn, clientReader io.Reader) {
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(target, io.MultiReader(clientReader, client))
+		_, _ = io.Copy(target, clientReader)
 		closeWrite(target)
 		done <- struct{}{}
 	}()
@@ -453,9 +609,16 @@ func proxyTunnel(client, target net.Conn, clientReader *bufio.Reader) {
 		done <- struct{}{}
 	}()
 	<-done
-	_ = client.Close()
-	_ = target.Close()
-	<-done
+	// Allow brief half-close drain before forcibly closing both sockets.
+	select {
+	case <-done:
+		_ = client.Close()
+		_ = target.Close()
+	case <-time.After(2 * time.Second):
+		_ = client.Close()
+		_ = target.Close()
+		<-done
+	}
 }
 
 func closeWrite(conn net.Conn) {

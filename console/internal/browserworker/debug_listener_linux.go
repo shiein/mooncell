@@ -19,6 +19,8 @@ func VerifyNoExternalDebugListener(pgid int) error {
 	if err != nil {
 		return fmt.Errorf("读取 /proc 失败: %w", err)
 	}
+	inspectedMain := false
+	mainPIDStr := strconv.Itoa(pgid)
 	for _, ent := range entries {
 		if !ent.IsDir() {
 			continue
@@ -30,10 +32,16 @@ func VerifyNoExternalDebugListener(pgid int) error {
 		if !ok || procPgrp != pgid {
 			continue
 		}
+		if err := verifyLinuxProcCmdlineNoSandboxBypass(ent.Name()); err != nil {
+			return err
+		}
 		fdDir := filepath.Join("/proc", ent.Name(), "fd")
 		fds, err := os.ReadDir(fdDir)
 		if err != nil {
 			continue
+		}
+		if ent.Name() == mainPIDStr {
+			inspectedMain = true
 		}
 		for _, fd := range fds {
 			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
@@ -45,6 +53,9 @@ func VerifyNoExternalDebugListener(pgid int) error {
 			}
 		}
 	}
+	if !inspectedMain {
+		return fmt.Errorf("无法读取浏览器主进程 /proc/%d/fd，未能确认无外部调试监听", pgid)
+	}
 	if len(inodes) == 0 {
 		return nil
 	}
@@ -55,6 +66,21 @@ func VerifyNoExternalDebugListener(pgid int) error {
 		}
 		if len(matches) > 0 {
 			return fmt.Errorf("浏览器进程组存在外部 TCP 监听: %s", strings.Join(matches, ","))
+		}
+	}
+	return nil
+}
+
+func verifyLinuxProcCmdlineNoSandboxBypass(pid string) error {
+	raw, err := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	for _, arg := range strings.Split(string(raw), "\x00") {
+		lower := strings.ToLower(strings.TrimSpace(arg))
+		if lower == "--no-sandbox" || lower == "--disable-setuid-sandbox" ||
+			strings.HasPrefix(lower, "--remote-debugging-port") {
+			return fmt.Errorf("检测到浏览器进程 %s 携带禁止参数 %s（请检查包装脚本）", pid, arg)
 		}
 	}
 	return nil

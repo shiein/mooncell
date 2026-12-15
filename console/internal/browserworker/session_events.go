@@ -32,12 +32,20 @@ func (c *sessionController) handleCDPEvent(ev CDPEvent) {
 		c.handleFetchAuthRequired(ev)
 	case "Page.frameNavigated":
 		c.handleFrameNavigated(ev)
+	case "Page.navigatedWithinDocument":
+		c.handleNavigatedWithinDocument(ev)
+	case "Page.frameAttached":
+		c.handleFrameAttached(ev)
+	case "Page.frameDetached":
+		c.handleFrameDetached(ev)
 	case "Page.frameStartedLoading", "Page.frameStoppedLoading":
 		c.handleFrameLoading(ev)
 	case "Page.loadEventFired":
 		if tab := c.tabByCDPSessionID(ev.SessionID); tab != nil {
-			c.refreshHistoryState(tab)
-			c.emitTabs()
+			go func(t *sessionTab) {
+				c.refreshHistoryState(t)
+				c.emitTabs()
+			}(tab)
 		}
 	case "Page.javascriptDialogOpening":
 		c.handleJavaScriptDialogOpening(ev)
@@ -70,22 +78,39 @@ func (c *sessionController) handleTargetAttached(ev CDPEvent) {
 	// Older Chromium versions may not support the page-only auto-attach filter.
 	// Never control or retain service workers/browser internals; detach them fail-closed.
 	if info.TargetInfo.Type != "page" {
-		detachCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = c.cdp.Call(detachCtx, "", "Target.detachFromTarget", map[string]any{"sessionId": info.SessionID})
-		cancel()
+		sid := info.SessionID
+		go func() {
+			detachCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = c.cdp.Call(detachCtx, "", "Target.detachFromTarget", map[string]any{"sessionId": sid})
+			cancel()
+		}()
 		return
 	}
 
 	c.mu.Lock()
-	if _, exists := c.byTargetID[info.TargetInfo.TargetID]; exists {
+	if existing, exists := c.byTargetID[info.TargetInfo.TargetID]; exists {
+		dupSID := ""
+		if existing != nil && existing.cdpSessionID != info.SessionID {
+			dupSID = info.SessionID
+		}
 		c.mu.Unlock()
+		if dupSID != "" {
+			go func() {
+				detachCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = c.cdp.Call(detachCtx, "", "Target.detachFromTarget", map[string]any{"sessionId": dupSID})
+				cancel()
+			}()
+		}
 		return
 	}
 	if len(c.tabs) >= c.maxTabs {
 		c.mu.Unlock()
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": info.TargetInfo.TargetID})
-		cancel()
+		tid := info.TargetInfo.TargetID
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": tid})
+			cancel()
+		}()
 		c.emitNotice(fmt.Sprintf("远程标签数量已达上限 %d，已阻止新窗口", c.maxTabs))
 		return
 	}
@@ -101,14 +126,17 @@ func (c *sessionController) handleTargetAttached(ev CDPEvent) {
 	// A target created directly for a disallowed URL is closed before it is resumed.
 	if raw := strings.TrimSpace(info.TargetInfo.URL); raw != "" && raw != "about:blank" {
 		if _, err := validateWorkerFetchURL(c.site, raw, "Document", true); err != nil {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": info.TargetInfo.TargetID})
-			cancel()
 			c.mu.Lock()
 			delete(c.tabs, tab.id)
 			delete(c.byTargetID, tab.targetID)
 			delete(c.byCDPSession, tab.cdpSessionID)
 			c.mu.Unlock()
+			tid := info.TargetInfo.TargetID
+			go func() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": tid})
+				cancel()
+			}()
 			c.emitNotice("已阻止站点范围外的新窗口或弹窗")
 			c.emitTabs()
 			return
@@ -183,10 +211,15 @@ func (c *sessionController) removeTabForSetupFailure(tab *sessionTab) {
 	}
 	c.mu.Unlock()
 	if nextActive != nil {
-		activateCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = c.cdp.Call(activateCtx, "", "Target.activateTarget", map[string]any{"targetId": nextActive.targetID})
-		cancel()
-		c.switchScreencast(nextActive)
+		// Re-activate fallback tab asynchronously through activateTab so viewport/zoom
+		// and activationMu ordering stay consistent without blocking eventLoop.
+		go func(t *sessionTab) {
+			if c.isClosing() || !c.tabExists(t) {
+				return
+			}
+			_ = c.activateTab(t, true)
+		}(nextActive)
+		return
 	}
 	c.emitTabs()
 }
@@ -223,14 +256,12 @@ func (c *sessionController) handleTargetDetached(ev CDPEvent) {
 	remaining := len(c.tabs)
 	var nextActive *sessionTab
 	if wasActive && remaining > 0 {
+		c.activeTabID = ""
 		for i := c.nextTabSeq; i >= 1; i-- {
 			if candidate := c.tabs[fmt.Sprintf("t%d", i)]; candidate != nil {
 				nextActive = candidate
 				break
 			}
-		}
-		if nextActive != nil {
-			c.activeTabID = nextActive.id
 		}
 	}
 	c.mu.Unlock()
@@ -243,10 +274,13 @@ func (c *sessionController) handleTargetDetached(ev CDPEvent) {
 		return
 	}
 	if nextActive != nil {
-		activateCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = c.cdp.Call(activateCtx, "", "Target.activateTarget", map[string]any{"targetId": nextActive.targetID})
-		cancel()
-		c.switchScreencast(nextActive)
+		go func(t *sessionTab) {
+			if c.isClosing() || !c.tabExists(t) {
+				return
+			}
+			_ = c.activateTab(t, true)
+		}(nextActive)
+		return
 	}
 	c.emitTabs()
 }
@@ -262,13 +296,18 @@ func (c *sessionController) handleTargetInfoChanged(ev CDPEvent) {
 	if err := json.Unmarshal(ev.Params, &params); err != nil {
 		return
 	}
+	changed := false
 	c.mu.Lock()
 	tab := c.byTargetID[params.TargetInfo.TargetID]
 	if tab != nil && params.TargetInfo.Title != "" {
-		tab.title = sanitizeTabTitleForURL(params.TargetInfo.Title, params.TargetInfo.URL)
+		next := sanitizeTabTitleForURL(params.TargetInfo.Title, params.TargetInfo.URL)
+		if next != "" && next != tab.title {
+			tab.title = next
+			changed = true
+		}
 	}
 	c.mu.Unlock()
-	if tab != nil {
+	if changed {
 		c.emitTabs()
 	}
 }
@@ -311,10 +350,9 @@ func validateWorkerFetchURL(site *remotebrowser.CompiledSite, raw, resourceType 
 	return origin, nil
 }
 
-// isTopLevelFrame reports whether a CDP frame id is the main frame of any controlled tab.
-// In Chromium page targets the initial main-frame id is normally the target id; after
-// navigation we also track the committed mainFrameID. Unknown frames are treated as
-// top-level fail-closed for document policy decisions.
+// isTopLevelFrame reports whether a CDP frame id should be enforced as a top-level
+// document navigation. Returns false ONLY when frameID is explicitly known to be a
+// child subframe of a controlled tab; unknown frame IDs fail closed as top-level (§5.2).
 func (c *sessionController) isTopLevelFrame(frameID string) bool {
 	if frameID == "" {
 		return true
@@ -326,7 +364,44 @@ func (c *sessionController) isTopLevelFrame(frameID string) bool {
 			return true
 		}
 	}
-	return false
+	for _, tab := range c.tabs {
+		if _, isChild := tab.childFrames[frameID]; isChild {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *sessionController) handleFrameAttached(ev CDPEvent) {
+	var params struct {
+		FrameID       string `json:"frameId"`
+		ParentFrameID string `json:"parentFrameId"`
+	}
+	if err := json.Unmarshal(ev.Params, &params); err != nil || params.FrameID == "" || params.ParentFrameID == "" {
+		return
+	}
+	c.mu.Lock()
+	if tab := c.byCDPSession[ev.SessionID]; tab != nil && params.FrameID != tab.mainFrameID && params.FrameID != tab.targetID {
+		if tab.childFrames == nil {
+			tab.childFrames = make(map[string]struct{})
+		}
+		tab.childFrames[params.FrameID] = struct{}{}
+	}
+	c.mu.Unlock()
+}
+
+func (c *sessionController) handleFrameDetached(ev CDPEvent) {
+	var params struct {
+		FrameID string `json:"frameId"`
+	}
+	if err := json.Unmarshal(ev.Params, &params); err != nil || params.FrameID == "" {
+		return
+	}
+	c.mu.Lock()
+	if tab := c.byCDPSession[ev.SessionID]; tab != nil {
+		delete(tab.childFrames, params.FrameID)
+	}
+	c.mu.Unlock()
 }
 
 func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
@@ -354,35 +429,33 @@ func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
 		c.failPausedFetch(ev.SessionID, params.RequestID, "AccessDenied")
 		if strings.EqualFold(params.ResourceType, "Document") || params.IsNavigationRequest {
 			if origin != "" {
-				c.emitNotice("已阻止站点范围外的导航或子框架来源")
+				c.emitThrottledDenyNotice("已阻止站点范围外的导航或子框架来源")
 			} else {
-				c.emitNotice("已阻止非法或非 HTTP(S) 导航")
+				c.emitThrottledDenyNotice("已阻止非法或非 HTTP(S) 导航")
 			}
 		}
 		return
 	}
 
 	// Chromium does not consistently emit a fresh request-stage pause for the target of
-	// an HTTP redirect. At response stage, validate the Location target before allowing
-	// the redirect to proceed; otherwise a permitted OA URL could bounce users and data
-	// to an unauthorized origin despite the request-stage guard.
+	// an HTTP redirect. At response stage, validate every Location header before allowing
+	// the redirect to proceed; duplicate Location headers or backslashes fail closed.
 	if isHTTPRedirectStatus(params.ResponseStatusCode) {
-		location := ""
+		locations := make([]string, 0, 1)
 		for _, h := range params.ResponseHeaders {
 			if strings.EqualFold(strings.TrimSpace(h.Name), "location") {
-				location = strings.TrimSpace(h.Value)
-				break
+				locations = append(locations, strings.TrimSpace(h.Value))
 			}
 		}
-		if location == "" {
+		if len(locations) != 1 || locations[0] == "" {
 			c.failPausedFetch(ev.SessionID, params.RequestID, "AccessDenied")
-			c.emitNotice("已阻止缺少目标的重定向")
+			c.emitThrottledDenyNotice("已阻止缺少目标或含多个 Location 头的重定向")
 			return
 		}
-		if err := validatePausedFetchRedirect(c.site, params.Request.URL, location, params.ResourceType, topLevel); err != nil {
+		if err := validatePausedFetchRedirect(c.site, params.Request.URL, locations[0], params.ResourceType, topLevel); err != nil {
 			c.failPausedFetch(ev.SessionID, params.RequestID, "AccessDenied")
 			if strings.EqualFold(params.ResourceType, "Document") || params.IsNavigationRequest {
-				c.emitNotice("已阻止站点范围外的导航或子框架来源")
+				c.emitThrottledDenyNotice("已阻止站点范围外的导航或子框架来源")
 			}
 			return
 		}
@@ -390,14 +463,55 @@ func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
 	c.continuePausedFetch(ev.SessionID, params.RequestID)
 }
 
+func (c *sessionController) emitThrottledDenyNotice(text string) {
+	const (
+		denyBurst  = 4
+		denyRefill = 500 * time.Millisecond
+	)
+	now := time.Now()
+	c.mu.Lock()
+	if c.denyNoticeRefillAt.IsZero() {
+		c.denyNoticeTokens = denyBurst
+		c.denyNoticeRefillAt = now
+	} else if elapsed := now.Sub(c.denyNoticeRefillAt); elapsed >= denyRefill {
+		added := int(elapsed / denyRefill)
+		c.denyNoticeTokens += added
+		if c.denyNoticeTokens > denyBurst {
+			c.denyNoticeTokens = denyBurst
+		}
+		c.denyNoticeRefillAt = c.denyNoticeRefillAt.Add(time.Duration(added) * denyRefill)
+	}
+	emit := false
+	if c.denyNoticeTokens > 0 {
+		c.denyNoticeTokens--
+		emit = true
+	}
+	c.mu.Unlock()
+	if emit {
+		c.emitNotice(text)
+	}
+}
+
 // validatePausedFetchRedirect resolves a redirect Location against the already validated
 // request URL and applies exactly the same document/resource origin rules to the target.
 func validatePausedFetchRedirect(site *remotebrowser.CompiledSite, requestURL, location, resourceType string, topLevel bool) error {
+	loc := strings.TrimSpace(location)
+	if loc == "" {
+		return errors.New("空重定向目标")
+	}
+	// Reject backslashes and ASCII control chars so Chromium WHATWG URL normalization
+	// (which turns '\' into '/' in special schemes) can never diverge from Go net/url.
+	for i := 0; i < len(loc); i++ {
+		ch := loc[i]
+		if ch == '\\' || ch < 0x20 || ch == 0x7f {
+			return errors.New("重定向目标含非法反斜杠或控制字符")
+		}
+	}
 	base, err := url.Parse(strings.TrimSpace(requestURL))
 	if err != nil {
 		return errors.New("非法重定向源地址")
 	}
-	target, err := url.Parse(strings.TrimSpace(location))
+	target, err := url.Parse(loc)
 	if err != nil {
 		return errors.New("非法重定向目标")
 	}
@@ -510,10 +624,13 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 		if _, err := validateWorkerFetchURL(c.site, raw, "Document", params.Frame.ParentID == ""); err != nil {
 			// Defense in depth: Fetch is the enforcement point; if a non-HTTP bypass or
 			// internal-page navigation is observed after commit, close the affected tab.
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": tab.targetID})
-			cancel()
-			c.emitNotice("检测到未授权导航结果，已关闭受影响标签")
+			tid := tab.targetID
+			go func() {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = c.cdp.Call(closeCtx, "", "Target.closeTarget", map[string]any{"targetId": tid})
+				cancel()
+			}()
+			c.emitThrottledDenyNotice("检测到未授权导航结果，已关闭受影响标签")
 			return
 		}
 	}
@@ -521,6 +638,7 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 	c.mu.Lock()
 	if params.Frame.ParentID == "" {
 		tab.mainFrameID = params.Frame.ID
+		tab.childFrames = make(map[string]struct{})
 		tab.documentEpoch++
 		// Fetch.failRequest deliberately produces Chromium's internal error document for a
 		// blocked navigation. That error page is a consequence of our enforcement, not a
@@ -529,11 +647,45 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 		if !isChromiumErrorPage {
 			c.setDisplayURL(tab, raw)
 		}
+	} else if params.Frame.ID != "" && params.Frame.ID != tab.mainFrameID {
+		if tab.childFrames == nil {
+			tab.childFrames = make(map[string]struct{})
+		}
+		tab.childFrames[params.Frame.ID] = struct{}{}
 	}
 	c.mu.Unlock()
 	if params.Frame.ParentID == "" {
-		c.refreshHistoryState(tab)
-		c.emitTabs()
+		go func(t *sessionTab) {
+			c.refreshHistoryState(t)
+			c.emitTabs()
+		}(tab)
+	}
+}
+
+func (c *sessionController) handleNavigatedWithinDocument(ev CDPEvent) {
+	var params struct {
+		FrameID string `json:"frameId"`
+		URL     string `json:"url"`
+	}
+	if err := json.Unmarshal(ev.Params, &params); err != nil || params.URL == "" {
+		return
+	}
+	tab := c.tabByCDPSessionID(ev.SessionID)
+	if tab == nil {
+		return
+	}
+	c.mu.Lock()
+	isMain := tab.mainFrameID == "" || tab.mainFrameID == params.FrameID
+	if isMain {
+		tab.documentEpoch++
+		c.setDisplayURL(tab, params.URL)
+	}
+	c.mu.Unlock()
+	if isMain {
+		go func(t *sessionTab) {
+			c.refreshHistoryState(t)
+			c.emitTabs()
+		}(tab)
 	}
 }
 
@@ -546,12 +698,22 @@ func (c *sessionController) handleFrameLoading(ev CDPEvent) {
 	if tab == nil {
 		return
 	}
+	nextLoading := ev.Method == "Page.frameStartedLoading"
+	changed := false
 	c.mu.Lock()
 	if tab.mainFrameID == "" || tab.mainFrameID == params.FrameID {
-		tab.loading = ev.Method == "Page.frameStartedLoading"
+		if nextLoading {
+			tab.documentEpoch++
+		}
+		if tab.loading != nextLoading {
+			tab.loading = nextLoading
+			changed = true
+		}
 	}
 	c.mu.Unlock()
-	c.emitTabs()
+	if changed {
+		c.emitTabs()
+	}
 }
 
 func sanitizeTabTitle(title string) string {
@@ -689,7 +851,15 @@ func (c *sessionController) handleRuntimeBindingCalled(ev CDPEvent) {
 	if err := json.Unmarshal(ev.Params, &params); err != nil || params.Name != printBindingName {
 		return
 	}
-	c.emitNotice("远端网页调用了 window.print()；首版不支持原生打印，请使用站点自身导出入口")
+	c.mu.Lock()
+	emit := time.Since(c.lastPrintNotice) > 3*time.Second
+	if emit {
+		c.lastPrintNotice = time.Now()
+	}
+	c.mu.Unlock()
+	if emit {
+		c.emitNotice("远端网页调用了 window.print()；首版不支持原生打印，请使用站点自身导出入口")
+	}
 }
 
 func (c *sessionController) handleScreencastFrame(ev CDPEvent) {
@@ -770,11 +940,14 @@ func (c *sessionController) startScreencastLocked(tab *sessionTab) error {
 	if tab == nil {
 		return errors.New("nil tab")
 	}
-	maxW := c.viewport.Width
+	c.mu.Lock()
+	vp := c.viewport
+	c.mu.Unlock()
+	maxW := vp.Width
 	if maxW > maxScreencastWidth {
 		maxW = maxScreencastWidth
 	}
-	maxH := c.viewport.Height
+	maxH := vp.Height
 	if maxH > maxScreencastHeight {
 		maxH = maxScreencastHeight
 	}
@@ -834,7 +1007,19 @@ func (c *sessionController) switchScreencast(tab *sessionTab) {
 	}
 }
 
+func (c *sessionController) advanceEpoch() uint64 {
+	c.mu.Lock()
+	c.pendingFrame = nil
+	if c.frameTimer != nil {
+		c.frameTimer.Stop()
+		c.frameTimer = nil
+	}
+	c.mu.Unlock()
+	return c.frameGate.AdvanceEpoch()
+}
+
 func (c *sessionController) enqueueFrame(tabID string, codec browserproto.ImageCodec, width, height int, payload []byte) {
+	epoch := c.frameGate.Epoch()
 	c.mu.Lock()
 	if c.closing || c.streamPaused || tabID != c.activeTabID {
 		c.mu.Unlock()
@@ -842,7 +1027,7 @@ func (c *sessionController) enqueueFrame(tabID string, codec browserproto.ImageC
 	}
 	now := time.Now()
 	if !c.lastFrameEnqueue.IsZero() && now.Sub(c.lastFrameEnqueue) < screencastMinInterval {
-		c.pendingFrame = &pendingScreencastFrame{tabID: tabID, codec: codec, width: width, height: height, payload: payload}
+		c.pendingFrame = &pendingScreencastFrame{tabID: tabID, epoch: epoch, codec: codec, width: width, height: height, payload: payload}
 		if c.frameTimer == nil {
 			wait := screencastMinInterval - now.Sub(c.lastFrameEnqueue)
 			c.frameTimer = time.AfterFunc(wait, c.flushPendingFrame)
@@ -852,25 +1037,29 @@ func (c *sessionController) enqueueFrame(tabID string, codec browserproto.ImageC
 	}
 	c.lastFrameEnqueue = now
 	c.mu.Unlock()
-	c.offerFrame(tabID, codec, width, height, payload)
+	c.offerFrame(tabID, epoch, codec, width, height, payload)
 }
 
 func (c *sessionController) flushPendingFrame() {
+	currentEpoch := c.frameGate.Epoch()
 	c.mu.Lock()
 	frame := c.pendingFrame
 	c.pendingFrame = nil
 	c.frameTimer = nil
-	valid := frame != nil && !c.closing && !c.streamPaused && frame.tabID == c.activeTabID
+	valid := frame != nil && !c.closing && !c.streamPaused && frame.tabID == c.activeTabID && frame.epoch == currentEpoch
 	if valid {
 		c.lastFrameEnqueue = time.Now()
 	}
 	c.mu.Unlock()
 	if valid {
-		c.offerFrame(frame.tabID, frame.codec, frame.width, frame.height, frame.payload)
+		c.offerFrame(frame.tabID, frame.epoch, frame.codec, frame.width, frame.height, frame.payload)
 	}
 }
 
-func (c *sessionController) offerFrame(tabID string, codec browserproto.ImageCodec, width, height int, payload []byte) {
+func (c *sessionController) offerFrame(tabID string, expectedEpoch uint64, codec browserproto.ImageCodec, width, height int, payload []byte) {
+	if expectedEpoch != c.frameGate.Epoch() {
+		return
+	}
 	frame, ok := c.frameGate.Enqueue(tabID, codec, width, height, payload)
 	if !ok || frame == nil {
 		return

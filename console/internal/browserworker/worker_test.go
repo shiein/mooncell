@@ -288,7 +288,7 @@ func TestWorkerContinueRequiresCurrentEpoch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+		srv.handleIPCMessage(context.Background(), sc, browserproto.IPCEnvelope{
 			ProtocolVersion: browserproto.ProtocolVersion,
 			RequestID:       requestID,
 			Kind:            browserproto.IPCContinue,
@@ -353,7 +353,7 @@ func TestWorkerClipboardIPCRouteAndCapabilityError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+		srv.handleIPCMessage(context.Background(), sc, browserproto.IPCEnvelope{
 			ProtocolVersion: browserproto.ProtocolVersion,
 			RequestID:       "req-" + string(kind),
 			Kind:            kind,
@@ -384,7 +384,7 @@ func TestWorkerClipboardIPCRouteAndCapabilityError(t *testing.T) {
 		t.Fatalf("paste capability response: %+v", pasteRes)
 	}
 
-	srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+	srv.handleIPCMessage(context.Background(), sc, browserproto.IPCEnvelope{
 		ProtocolVersion: browserproto.ProtocolVersion,
 		RequestID:       "req-bad-paste",
 		Kind:            browserproto.IPCPaste,
@@ -404,5 +404,31 @@ func TestWorkerClipboardIPCRouteAndCapabilityError(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for malformed paste response")
+	}
+}
+
+func TestLowPriorityFrameOverflowDoesNotCloseServerConnAndIMECap(t *testing.T) {
+	sc := newServerConn(&Server{}, nil)
+	for i := 0; i < 32; i++ {
+		sc.enqueue([]byte{byte(i)}, false)
+	}
+	if sc.isClosed() {
+		t.Fatal("low-priority frame bursts must drop frames, never close the shared management connection")
+	}
+
+	ctl := &sessionController{
+		tabs:        map[string]*sessionTab{"t1": {id: "t1", cdpSessionID: "s1"}},
+		activeTabID: "t1",
+		frameGate:   NewFrameGate(),
+	}
+	if err := ctl.handleInput(browserproto.InputPayload{
+		InputType: "ime", TabID: "t1", Epoch: 1, Text: strings.Repeat("a", maxIMECommitBytes+1),
+	}); err == nil {
+		t.Fatal("oversized IME commit must be rejected")
+	}
+	if err := ctl.handleInput(browserproto.InputPayload{
+		InputType: "ime", TabID: "t1", Epoch: 1, Text: "line1\nline2",
+	}); err == nil {
+		t.Fatal("multiline IME commit must be rejected so clipboard policy cannot be bypassed")
 	}
 }

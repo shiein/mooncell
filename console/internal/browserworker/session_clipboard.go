@@ -209,7 +209,10 @@ func (c *sessionController) handleClipboardPaste(p browserproto.ClipboardPastePa
 	if !c.clipboardTargetStillCurrent(target) {
 		return errors.New("远端文档已切换，粘贴已取消")
 	}
-	return c.cdp.Send(target.tab.cdpSessionID, "Input.insertText", map[string]any{"text": p.Text})
+	pasteCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	_, err = c.cdp.Call(pasteCtx, target.tab.cdpSessionID, "Input.insertText", map[string]any{"text": p.Text})
+	return err
 }
 
 func clipboardIPCErrorCode(err error) string {

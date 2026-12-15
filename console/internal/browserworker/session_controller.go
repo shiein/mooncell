@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mooncell/console/internal/browserproto"
@@ -56,6 +57,7 @@ type sessionTab struct {
 	cdpSessionID  string
 	openerID      string
 	mainFrameID   string
+	childFrames   map[string]struct{}
 	title         string
 	displayURL    string
 	plainHTTP     bool
@@ -67,6 +69,7 @@ type sessionTab struct {
 
 type pendingScreencastFrame struct {
 	tabID   string
+	epoch   uint64
 	codec   browserproto.ImageCodec
 	width   int
 	height  int
@@ -107,7 +110,10 @@ type sessionController struct {
 	lastFrameEnqueue time.Time
 	pendingFrame     *pendingScreencastFrame
 	frameTimer       *time.Timer
-	lastAuthNotice   map[string]time.Time
+	lastAuthNotice     map[string]time.Time
+	lastPrintNotice    time.Time
+	denyNoticeTokens   int
+	denyNoticeRefillAt time.Time
 	leaseTTL         time.Duration
 	leaseExpiresAt   time.Time
 	closeOnce        sync.Once
@@ -134,20 +140,21 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 	if err != nil {
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
-	var inst *ChromiumInstance
+	var instPtr atomic.Pointer[ChromiumInstance]
 	var closeTransportOnce sync.Once
 	closeTransport := func() {
+		inst := instPtr.Load()
+		if inst == nil || inst.CDP() == nil {
+			return
+		}
 		closeTransportOnce.Do(func() {
-			// Before LaunchChromium returns only the initial handshake is in flight, so the
-			// bounded queue cannot legitimately fill. Once the instance exists, closing the
-			// transport is a deliberate fail-closed runtime failure: dropping Fetch or
-			// screencast events could either pause navigation forever or break frame progress.
-			if inst != nil && inst.CDP() != nil {
-				_ = inst.CDP().Close()
-			}
+			// Once the instance exists, closing the transport on queue overflow is a
+			// deliberate fail-closed runtime failure: dropping Fetch or screencast events
+			// could either pause navigation forever or break frame progress.
+			_ = inst.CDP().Close()
 		})
 	}
-	inst, err = LaunchChromiumWithProxy(ctx, loaded.Worker.BrowserBin, loaded.Worker.WorkDir, req.WorkerSessionID, req.Viewport, egress.addr(), func(ev CDPEvent) {
+	inst, err := LaunchChromiumWithProxy(ctx, loaded.Worker.BrowserBin, loaded.Worker.WorkDir, req.WorkerSessionID, req.Viewport, egress.addr(), func(ev CDPEvent) {
 		select {
 		case events <- ev:
 		default:
@@ -159,6 +166,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		egress.close()
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
+	instPtr.Store(inst)
 
 	leaseTTL := time.Duration(req.LeaseTTLSeconds) * time.Second
 	if leaseTTL <= 0 {
@@ -201,19 +209,6 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		cancel()
 		egress.close()
 		return nil, browserproto.OpenSessionResultPayload{}, err
-	}
-
-	if _, err := c.cdp.Call(ctx, "", "Fetch.enable", map[string]any{
-		// Redirect responses are not re-emitted as ordinary request-stage pauses on all
-		// supported Chromium builds. Intercept response stages as well so a redirect target
-		// is validated before Chromium is allowed to follow it.
-		"patterns": []any{
-			map[string]any{"urlPattern": "*", "requestStage": "Request"},
-			map[string]any{"urlPattern": "*", "requestStage": "Response"},
-		},
-		"handleAuthRequests": true,
-	}); err != nil {
-		return cleanup(fmt.Errorf("Fetch.enable 失败: %w", err))
 	}
 
 	if _, err := c.cdp.Call(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}); err != nil {
@@ -279,6 +274,21 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 
 	if err := c.configurePageSession(ctx, tab, attached.WaitingForDebugger); err != nil {
 		return cleanup(err)
+	}
+	// Enable browser-wide Fetch only after waitForAttachedPage finishes so startup cannot
+	// drop Fetch.requestPaused events, and before Page.navigate so every business request
+	// is intercepted from the very first navigation.
+	if _, err := c.cdp.Call(ctx, "", "Fetch.enable", map[string]any{
+		// Redirect responses are not re-emitted as ordinary request-stage pauses on all
+		// supported Chromium builds. Intercept response stages as well so a redirect target
+		// is validated before Chromium is allowed to follow it.
+		"patterns": []any{
+			map[string]any{"urlPattern": "*", "requestStage": "Request"},
+			map[string]any{"urlPattern": "*", "requestStage": "Response"},
+		},
+		"handleAuthRequests": true,
+	}); err != nil {
+		return cleanup(fmt.Errorf("Fetch.enable 失败: %w", err))
 	}
 	if err := c.startScreencast(tab); err != nil {
 		return cleanup(err)
@@ -370,6 +380,7 @@ func (c *sessionController) newTabLocked(targetID, cdpSessionID, openerID string
 		targetID:     targetID,
 		cdpSessionID: cdpSessionID,
 		openerID:     openerID,
+		childFrames:  make(map[string]struct{}),
 		title:        "加载中…",
 		displayURL:   "about:blank",
 	}
@@ -379,8 +390,46 @@ func (c *sessionController) newTabLocked(targetID, cdpSessionID, openerID string
 	return tab
 }
 
+type cdpFrameTreeNode struct {
+	Frame struct {
+		ID       string `json:"id"`
+		ParentID string `json:"parentId"`
+	} `json:"frame"`
+	ChildFrames []cdpFrameTreeNode `json:"childFrames"`
+}
+
+func (c *sessionController) recordFrameTree(tab *sessionTab, raw json.RawMessage) {
+	var res struct {
+		FrameTree cdpFrameTreeNode `json:"frameTree"`
+	}
+	if err := decodeCDPResult(raw, &res); err != nil || res.FrameTree.Frame.ID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tabs[tab.id] != tab {
+		return
+	}
+	tab.mainFrameID = res.FrameTree.Frame.ID
+	if tab.childFrames == nil {
+		tab.childFrames = make(map[string]struct{})
+	}
+	var walk func(nodes []cdpFrameTreeNode)
+	walk = func(nodes []cdpFrameTreeNode) {
+		for _, n := range nodes {
+			if n.Frame.ID != "" && n.Frame.ID != tab.mainFrameID {
+				tab.childFrames[n.Frame.ID] = struct{}{}
+			}
+			walk(n.ChildFrames)
+		}
+	}
+	walk(res.FrameTree.ChildFrames)
+}
+
 func (c *sessionController) configurePageSession(ctx context.Context, tab *sessionTab, resumeAfterSetup bool) error {
+	c.mu.Lock()
 	vp := c.viewport
+	c.mu.Unlock()
 	dsf := vp.DeviceScaleFactor
 	if dsf == 0 {
 		dsf = 1
@@ -403,14 +452,15 @@ func (c *sessionController) configurePageSession(ctx context.Context, tab *sessi
 		boundsCancel()
 	}
 
+	// Note: Network.enable is intentionally omitted because Fetch handles all request/response
+	// inspection and unused Network.* events can flood the bounded CDP event queue.
+	// Browser-level Target.setAutoAttach already covers popup/new targets without duplicate attaches.
 	commands := []CDPCommand{
 		{Method: "Page.enable"},
 		{Method: "Page.getFrameTree"},
 		{Method: "Runtime.enable"},
-		{Method: "Network.enable"},
 		{Method: "Runtime.addBinding", Params: map[string]any{"name": printBindingName}},
 		{Method: "Page.addScriptToEvaluateOnNewDocument", Params: map[string]any{"source": printOverrideJS}},
-		{Method: "Target.setAutoAttach", Params: map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}},
 		{Method: "Emulation.setFocusEmulationEnabled", Params: map[string]any{"enabled": true}},
 		{Method: "Emulation.setDeviceMetricsOverride", Params: map[string]any{
 			"width": vp.Width, "height": vp.Height,
@@ -422,8 +472,12 @@ func (c *sessionController) configurePageSession(ctx context.Context, tab *sessi
 	if resumeAfterSetup {
 		commands = append(commands, CDPCommand{Method: "Runtime.runIfWaitingForDebugger"})
 	}
-	if _, err := c.cdp.CallBatch(ctx, tab.cdpSessionID, commands); err != nil {
+	results, err := c.cdp.CallBatch(ctx, tab.cdpSessionID, commands)
+	if err != nil {
 		return fmt.Errorf("配置页面会话失败: %w", err)
+	}
+	if len(results) > 1 {
+		c.recordFrameTree(tab, results[1])
 	}
 	return nil
 }
@@ -617,7 +671,7 @@ func (c *sessionController) activateTab(tab *sessionTab, captureStatic bool) err
 	if !already && previous != nil && previous != tab {
 		c.stopScreencastLocked(previous)
 	}
-	c.frameGate.AdvanceEpoch()
+	c.advanceEpoch()
 	if !paused {
 		if captureStatic {
 			// A pre-existing static background tab may produce no damage when screencast

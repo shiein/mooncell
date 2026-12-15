@@ -209,16 +209,26 @@ func (c *PipeCDPClient) CallBatch(ctx context.Context, sessionID string, command
 	}
 	pending := make([]pendingCall, 0, len(commands))
 	payloads := make([][]byte, 0, len(commands))
+	cleanup := func() {
+		c.mu.Lock()
+		for _, p := range pending {
+			delete(c.pending, p.id)
+		}
+		c.mu.Unlock()
+	}
 	for _, cmd := range commands {
 		if cmd.Method == "" {
+			cleanup()
 			return nil, errors.New("empty cdp method in batch")
 		}
 		id := c.nextID.Add(1)
 		payload, err := json.Marshal(cdpRequest{ID: id, SessionID: sessionID, Method: cmd.Method, Params: cmd.Params})
 		if err != nil {
+			cleanup()
 			return nil, err
 		}
 		if len(payload)+1 > c.maxBytes {
+			cleanup()
 			return nil, fmt.Errorf("cdp request %s size %d exceeds pipe limit %d", cmd.Method, len(payload), c.maxBytes)
 		}
 		ch := make(chan cdpCallResult, 1)
@@ -226,19 +236,13 @@ func (c *PipeCDPClient) CallBatch(ctx context.Context, sessionID string, command
 		if c.closed {
 			err := c.closedErrLocked()
 			c.mu.Unlock()
+			cleanup()
 			return nil, err
 		}
 		c.pending[id] = ch
 		c.mu.Unlock()
 		pending = append(pending, pendingCall{id: id, ch: ch})
 		payloads = append(payloads, payload)
-	}
-	cleanup := func() {
-		c.mu.Lock()
-		for _, p := range pending {
-			delete(c.pending, p.id)
-		}
-		c.mu.Unlock()
 	}
 
 	c.writeMu.Lock()
@@ -335,18 +339,23 @@ func (c *PipeCDPClient) readLoop() {
 			return
 		}
 		if len(msg) > 0 {
-			c.dispatchRaw(msg)
+			if !c.dispatchRaw(msg) {
+				return
+			}
 		}
 		acc.Reset()
 	}
 }
 
-func (c *PipeCDPClient) dispatchRaw(raw []byte) {
+func (c *PipeCDPClient) dispatchRaw(raw []byte) bool {
 	var env cdpEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		// Malformed CDP JSON terminates the transport fail-closed.
+		// Malformed CDP JSON terminates the transport fail-closed and stops reading.
 		c.failAll(fmt.Errorf("invalid cdp JSON: %w", err))
-		return
+		if c.evtReader != nil {
+			_ = c.evtReader.Close()
+		}
+		return false
 	}
 	if env.ID != 0 {
 		c.mu.Lock()
@@ -362,7 +371,7 @@ func (c *PipeCDPClient) dispatchRaw(raw []byte) {
 			}
 			ch <- cdpCallResult{result: env.Result, err: callErr}
 		}
-		return
+		return true
 	}
 	if env.Method != "" && c.eventHandler != nil {
 		c.eventHandler(CDPEvent{
@@ -371,6 +380,7 @@ func (c *PipeCDPClient) dispatchRaw(raw []byte) {
 			Params:    env.Params,
 		})
 	}
+	return true
 }
 
 func (c *PipeCDPClient) failAll(err error) {

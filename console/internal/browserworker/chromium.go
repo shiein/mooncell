@@ -107,24 +107,19 @@ func LaunchChromiumWithProxy(ctx context.Context, browserBin, workDir, sessionID
 	if info.IsDir() || info.Mode()&0o111 == 0 {
 		return nil, errors.New("browserBin 不是可执行文件")
 	}
-	if st, err := os.Stat(workDir); err != nil || !st.IsDir() {
-		if err == nil {
-			err = errors.New("不是目录")
-		}
+	if err := validatePrivateDir(workDir); err != nil {
 		return nil, fmt.Errorf("工作目录不可用: %w", err)
 	}
 
 	userDir := filepath.Join(workDir, sessionID)
-	// Reject a pre-existing path instead of reusing potentially attacker-controlled state.
-	if _, err := os.Lstat(userDir); err == nil {
-		return nil, fmt.Errorf("会话用户目录已存在: %s", userDir)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	// Atomic directory creation eliminates Lstat->MkdirAll TOCTOU and prevents reusing state.
+	if err := os.Mkdir(userDir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("会话用户目录已存在: %s", userDir)
+		}
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(userDir, "home"), 0o700); err != nil {
-		return nil, err
-	}
-	for _, sub := range []string{"tmp", "xdg-config", "xdg-cache"} {
+	for _, sub := range []string{"home", "tmp", "xdg-config", "xdg-cache"} {
 		if err := os.Mkdir(filepath.Join(userDir, sub), 0o700); err != nil {
 			_ = os.RemoveAll(userDir)
 			return nil, err
@@ -323,6 +318,22 @@ func (b *ChromiumInstance) closeLocked(ctx context.Context) error {
 	if b.cdp != nil {
 		_ = b.cdp.Close()
 	}
+	// After the main browser process exits, helper/renderer processes in the same process
+	// group can trail briefly. Wait briefly, then escalate to SIGKILL on the group before
+	// declaring residual descendants or removing the user-data directory (§3.3).
+	if ProcessGroupAlive(b.PID) {
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for ProcessGroupAlive(b.PID) && time.Now().Before(deadline) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if ProcessGroupAlive(b.PID) {
+			_ = KillProcessGroup(b.PID)
+			killDeadline := time.Now().Add(1 * time.Second)
+			for ProcessGroupAlive(b.PID) && time.Now().Before(killDeadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	}
 	if ProcessGroupAlive(b.PID) {
 		errs = append(errs, fmt.Sprintf("进程组 %d 仍有后代残留", b.PID))
 	}
@@ -347,7 +358,7 @@ func sanitizeChromiumStderr(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > 240 {
-		s = s[:240] + "…"
+		s = truncateUTF8Bytes(s, 240) + "…"
 	}
 	return s
 }

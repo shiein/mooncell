@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -315,25 +316,114 @@ func TestEgressProxyCONNECTAllowlistAndTunnel(t *testing.T) {
 	if _, err := conn2.Write([]byte(allowed)); err != nil {
 		t.Fatal(err)
 	}
-	status, err = bufio.NewReader(conn2).ReadString('\n')
+	reader2 := bufio.NewReader(conn2)
+	headerBlock, err := readHeaderBlock(reader2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(status, "200") {
-		t.Fatalf("allowed CONNECT status=%q", status)
+	if !strings.Contains(headerBlock, "200") {
+		t.Fatalf("allowed CONNECT status=%q", headerBlock)
 	}
-	upstreamConn := <-accepted
-	defer upstreamConn.Close()
-	_ = upstreamConn.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := conn2.Write([]byte{'\x16', 'i', 'n', 'g'}); err != nil {
 		t.Fatal(err)
 	}
+	var upstreamConn net.Conn
+	select {
+	case upstreamConn = <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream did not receive tunneled TLS connection")
+	}
+	defer upstreamConn.Close()
+	_ = upstreamConn.SetDeadline(time.Now().Add(3 * time.Second))
 	buf := make([]byte, 4)
 	if _, err := io.ReadFull(upstreamConn, buf); err != nil {
 		t.Fatal(err)
 	}
 	if string(buf) != "\x16ing" {
 		t.Fatalf("tunneled bytes=%q", string(buf))
+	}
+}
+
+func TestEgressProxyCONNECTCleartextRequiresWebSocketUpgrade(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(upstream.Addr().String())
+	site := compileEgressTestSite(t, "http://127.0.0.1:1", []string{"ws://127.0.0.1:" + port})
+	proxy, err := startEgressProxy(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.close()
+
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	// Plain non-WebSocket HTTP inside ws-only CONNECT must be rejected BEFORE dialing upstream.
+	connBad, err := net.Dial("tcp", proxy.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connBad.Close()
+	_ = connBad.SetDeadline(time.Now().Add(3 * time.Second))
+	connectReq := fmt.Sprintf("CONNECT 127.0.0.1:%s HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nProxy-Authorization: %s\r\n\r\n", port, port, proxyAuthHeader(proxy))
+	if _, err := connBad.Write([]byte(connectReq)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHeaderBlock(bufio.NewReader(connBad)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connBad.Write([]byte("GET /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+		t.Fatal("plain HTTP inside ws-only CONNECT reached upstream")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Genuine WebSocket Upgrade inside ws-only CONNECT must succeed and preserve handshake bytes.
+	connWS, err := net.Dial("tcp", proxy.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connWS.Close()
+	_ = connWS.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := connWS.Write([]byte(connectReq)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHeaderBlock(bufio.NewReader(connWS)); err != nil {
+		t.Fatal(err)
+	}
+	wsUpgrade := "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := connWS.Write([]byte(wsUpgrade)); err != nil {
+		t.Fatal(err)
+	}
+	var upConn net.Conn
+	select {
+	case upConn = <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("valid WebSocket upgrade inside ws CONNECT did not reach upstream")
+	}
+	defer upConn.Close()
+	_ = upConn.SetDeadline(time.Now().Add(3 * time.Second))
+	gotHdr, err := readHeaderBlock(bufio.NewReader(upConn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHdr != wsUpgrade {
+		t.Fatalf("forwarded ws upgrade mismatch:\ngot:  %q\nwant: %q", gotHdr, wsUpgrade)
 	}
 }
 
@@ -385,5 +475,37 @@ func TestBuildChromiumArgsWithProxyGuardrails(t *testing.T) {
 	}
 	if _, err := BuildChromiumArgsWithProxy("/var/lib/mooncell-browser/oa/s1", browserproto.Viewport{Width: 1366, Height: 768}, "192.0.2.1:8080"); err == nil {
 		t.Fatal("non-loopback controlled egress address must be rejected")
+	}
+}
+
+func TestEgressCheckResolvedIPBlocksRebindingAndMetadata(t *testing.T) {
+	p := &egressProxy{listenPort: "18080"}
+	for _, blocked := range []struct {
+		ip            string
+		port          string
+		allowLoopback bool
+	}{
+		{"127.0.0.1", "8080", false},            // DNS rebinding to loopback
+		{"::1", "8080", false},                  // IPv6 loopback rebinding
+		{"127.0.0.1", "18080", true},            // self-dialing egress proxy port
+		{"169.254.169.254", "80", true},         // AWS/cloud metadata link-local
+		{"fe80::1", "443", true},                // IPv6 link-local
+		{"fd00:ec2::254", "80", true},           // IPv6 cloud metadata
+		{"0.0.0.0", "80", true},                 // unspecified IPv4
+		{"::", "80", true},                      // unspecified IPv6
+		{"224.0.0.1", "80", true},               // multicast
+	} {
+		addr := netip.MustParseAddr(blocked.ip)
+		if err := p.checkResolvedIP(addr, blocked.port, blocked.allowLoopback); err == nil {
+			t.Fatalf("expected ip=%s port=%s allowLoopback=%v to be blocked", blocked.ip, blocked.port, blocked.allowLoopback)
+		}
+	}
+	// Explicit loopback target on a different port (e.g., local OA test server) is allowed.
+	if err := p.checkResolvedIP(netip.MustParseAddr("127.0.0.1"), "8080", true); err != nil {
+		t.Fatalf("explicit loopback test port rejected: %v", err)
+	}
+	// Private intranet RFC1918 address is allowed.
+	if err := p.checkResolvedIP(netip.MustParseAddr("10.20.30.40"), "443", false); err != nil {
+		t.Fatalf("intranet RFC1918 target rejected: %v", err)
 	}
 }
