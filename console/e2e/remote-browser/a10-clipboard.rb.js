@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import {
   clickRemote,
+  closeCurrentSessionApi,
   endWorkspaceSession,
   login,
   requireHarnessEnv,
@@ -37,10 +38,11 @@ async function readLocalClipboard(page) {
 test('M2.1/A10-clipboard: 按站点开关的复制粘贴只传用户触发纯文本且不后台同步', async ({ page }) => {
   test.setTimeout(35000);
   const sent = observeClipboardControls(page);
-  await resetTelemetry(page);
-  await login(page);
-  await startWorkspaceSession(page, 'oacap');
-  await waitTelemetry(page, 'page-loaded');
+  try {
+    await resetTelemetry(page);
+    await login(page);
+    await startWorkspaceSession(page, 'oacap');
+    await waitTelemetry(page, 'page-loaded');
 
   // 在远端 textarea 用真实键盘路径输入并全选；复制结果必须经 Worker 固定探针
   // 回到本地剪贴板，而不是前端读取远端 DOM 或后台同步。
@@ -76,4 +78,7 @@ test('M2.1/A10-clipboard: 按站点开关的复制粘贴只传用户触发纯文
   expect(sent.filter((t) => t === 'clipboardPaste')).toHaveLength(1);
 
   await endWorkspaceSession(page);
+  } finally {
+    await closeCurrentSessionApi(page, 'oacap').catch(() => {});
+  }
 });

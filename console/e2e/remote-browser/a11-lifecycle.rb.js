@@ -61,6 +61,7 @@ test('A11: 活动会话阻止自更新、排空失败恢复准入，Worker 异�
   const workDir = `${root}/browser-work`;
   const workerPid = Number(fs.readFileSync(process.env.RB_E2E_WORKER_PID_FILE, 'utf8').trim());
   let crashedPgids = [];
+  let workerKilled = false;
   let restartedWorkerPid = null;
 
   try {
@@ -87,6 +88,7 @@ test('A11: 活动会话阻止自更新、排空失败恢复准入，Worker 异�
     crashedPgids = browserPgids(workDir);
     expect(crashedPgids.length, 'expected live Chromium process group before worker crash').toBeGreaterThan(0);
     process.kill(workerPid, 'SIGKILL');
+    workerKilled = true;
     await expect.poll(() => currentStatus(page), { timeout: 9000, intervals: [250, 500, 1000] }).toBe(204);
 
     // Chromium 私有控制管道随 Worker 消亡后，会话进程组不得成为孤儿残留。
@@ -109,10 +111,14 @@ test('A11: 活动会话阻止自更新、排空失败恢复准入，Worker 异�
     await page.getByRole('button', { name: '启动会话' }).click();
     await waitCanvasReady(page);
     await endWorkspaceSession(page);
+
+    // Worker 启动清扫 + 正常结束后，workDir 不得遗留任何 ws_* 临时目录（A11）。
+    const leftoverDirs = fs.readdirSync(workDir).filter((name) => name.startsWith('ws_'));
+    expect(leftoverDirs, `unexpected leftover session dirs in ${workDir}: ${leftoverDirs.join(',')}`).toEqual([]);
   } finally {
     if (crashedPgids.length) killPgids(crashedPgids);
-    if (restartedWorkerPid) {
-      // 留给 runner 的统一清理路径杀 restartedWorkerPid；这里仅确保句柄存在且 pid 文件已更新。
+    if (workerKilled && !restartedWorkerPid) {
+      restartedWorkerPid = restartWorker();
     }
   }
 });

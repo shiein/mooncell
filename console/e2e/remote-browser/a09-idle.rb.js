@@ -54,7 +54,7 @@ function observeRemoteWebSocket(page) {
 }
 
 test('A09: 空闲提醒严格 continue、误触阻断、登录续期不续浏览器、撤权/改密/到期回收', async ({ page, browser }) => {
-  test.setTimeout(86000);
+  test.setTimeout(120000);
   const suffix = Date.now().toString(36);
   const password = 'User@12345';
   const password2 = 'User@23456';
@@ -88,27 +88,35 @@ test('A09: 空闲提醒严格 continue、误触阻断、登录续期不续浏览
     const wsPassword = observeRemoteWebSocket(pagePassword);
     const wsExpire = observeRemoteWebSocket(pageExpire);
     let touchPosts = 0;
-    let sessionPolls = 0;
+    let appPolls = 0;
+    let dataPosts = 0;
+    let workspaceMounted = false;
     pageContinue.on('request', (req) => {
+      if (!workspaceMounted) return;
       const path = new URL(req.url()).pathname;
       if (req.method() === 'POST' && path === '/api/session/touch') touchPosts += 1;
-      if (req.method() === 'GET' && path === '/api/session') sessionPolls += 1;
+      if (req.method() === 'GET' && path === '/api/apps') appPolls += 1;
+      if (req.method() === 'POST' && path === '/api/data') dataPosts += 1;
     });
 
     // 三个普通用户并发占用三路会话；撤权、改密与自然到期互不误杀。
     await startWorkspaceSession(pageContinue, 'oa');
+    workspaceMounted = true;
     await startWorkspaceSession(pagePassword, 'oa');
     await startWorkspaceSession(pageExpire, 'oa');
     const expireStartedAt = Date.now();
 
-    // idle Console 使用最小 1 分钟空闲配置，因此首轮巡检内必须出现服务端提醒。
-    await expect(pageContinue.getByText('远程浏览器会话即将空闲到期')).toBeVisible({ timeout: 10000 });
+    // idle Console 使用 1 分钟空闲配置（最后 1/3 即最后 20 秒发提醒），因此约 40~45 秒后出现服务端提醒；
+    // 整个等待期远超 5 秒，借此实证工作台不触发全局 touchSession、/api/apps 轮询或 /api/data 写入。
+    await expect(pageContinue.getByText('远程浏览器会话即将空闲到期')).toBeVisible({ timeout: 52000 });
     expect(touchPosts, 'workspace must not emit global login touch').toBe(0);
-    expect(sessionPolls, 'workspace must not run the application 5s session poll').toBe(0);
+    expect(appPolls, 'workspace must not run the application 5s /api/apps poll').toBe(0);
+    expect(dataPosts, 'workspace must not emit background /api/data writes').toBe(0);
 
-    // 提醒期间误触画布和键盘不会进入远端输入协议；frameAck/continue 以外的控制被本地阻断。
+    // 提醒期间误触画布和向聚焦输入宿主按键都不会进入远端输入协议；frameAck/continue 以外的控制被阻断。
     const inputCountBefore = wsContinue.controlTypes.filter((t) => t === 'pointer' || t === 'key' || t === 'ime').length;
     await clickRemote(pageContinue, 18, 16);
+    await pageContinue.locator('.rb-ime-float').focus().catch(() => {});
     await pageContinue.keyboard.press('x');
     await pageContinue.waitForTimeout(300);
     const inputCountAfter = wsContinue.controlTypes.filter((t) => t === 'pointer' || t === 'key' || t === 'ime').length;

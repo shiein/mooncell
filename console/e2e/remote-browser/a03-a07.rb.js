@@ -11,11 +11,13 @@ import {
   waitTelemetry,
   waitCanvasReady,
   endWorkspaceSession,
+  closeCurrentSessionApi,
 } from './helpers.js';
 
 test.beforeEach(() => requireHarnessEnv());
 
 test('A03/A04: 隔离 OA 经 WSS 加载，客户端不直连业务站，跨源子资源/重定向被拦截', async ({ page }) => {
+  try {
   await resetTelemetry(page);
   await login(page);
 
@@ -63,26 +65,36 @@ test('A03/A04: 隔离 OA 经 WSS 加载，客户端不直连业务站，跨源�
   await waitTelemetry(page, 'login-redirect');
   await waitTelemetry(page, 'page-loaded', (ev) => ev.sso === '1');
 
-  // 站点内地址栏显式访问跨站重定向：Guard 必须阻断，接收端保持零命中。
-  await page.locator('input[aria-label="站点内地址栏"]').fill(`${process.env.RB_E2E_OA_URL}/redirect-cross`);
+  // 站点内地址栏显式访问授权源上的跨站 302 重定向（/redirect-cross）：
+  // 先清遥测以消除前面 iframe 拦截提示干扰，确认 OA 真实返回 302 后被 Worker Fetch 拦截且跨站接收端零命中。
+  await resetTelemetry(page);
+  await page.locator('input[aria-label="站点内地址栏"]').fill('/redirect-cross');
   await page.locator('input[aria-label="站点内地址栏"]').press('Enter');
+  await waitTelemetry(page, 'redirect-cross-hit');
   await expect(page.getByText(/站点范围外|已被拦截|跨站/).first()).toBeVisible({ timeout: 8000 });
+  await page.waitForTimeout(250);
   current = await telemetryState(page);
-  expect(current.crossHits, `跨站重定向不得触达接收端: ${JSON.stringify((current.events || []).filter((ev) => String(ev.kind).startsWith('cross')))}`).toBe(0);
+  expect(current.crossHits, `跨站 302 重定向不得触达接收端: ${JSON.stringify((current.events || []).filter((ev) => String(ev.kind).startsWith('cross')))}`).toBe(0);
 
   await endWorkspaceSession(page);
+  } finally {
+    await closeCurrentSessionApi(page, 'oa').catch(() => {});
+  }
 });
 
 
 test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/禁用能力与响应式画面', async ({ page }) => {
   test.setTimeout(75000);
-  await resetTelemetry(page);
-  await login(page);
-  await startWorkspaceSession(page);
-  await waitTelemetry(page, 'page-loaded');
+  try {
+    await resetTelemetry(page);
+    await login(page);
+    await startWorkspaceSession(page);
+    await waitTelemetry(page, 'page-loaded');
 
-  // 中文 IME 桥接与退格编辑：服务端遥测确认远端真实表单值。
+  // 点击画布后焦点必须稳定停留在浮窗 IME 宿主（不回落到 canvas），保证原生中文输入法候选窗可用（§7.3）。
   await clickRemote(page, 18, 16);
+  const focusedImeHost = await page.evaluate(() => !!(document.activeElement && document.activeElement.classList.contains('rb-ime-float')));
+  expect(focusedImeHost, 'clicking canvas must keep focus in .rb-ime-float for floating Chinese IME').toBe(true);
   await sendImeText(page, '张三');
   await waitTelemetry(page, 'name-input', (ev) => ev.value === '张三');
   await clickRemote(page, 18, 16);
@@ -127,10 +139,15 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   await clickRemote(page, 20, 86);
   await expect(page.getByText(/window\.print\(\)/)).toBeVisible({ timeout: 8000 });
 
-  // target=_blank/window.open 被接管为受控第二标签，关闭后回到原标签，表单状态仍在。
+  // target=_blank/window.open 被接管为受控第二标签，地址栏与标题均不得泄露 query 敏感串，关闭后回到原标签。
   await clickRemote(page, 33, 86);
   await expect(page.locator('[role="tab"]')).toHaveCount(2, { timeout: 8000 });
   await waitTelemetry(page, 'detail-hit');
+  const detailUrlValue = await page.locator('input[aria-label="站点内地址栏"]').inputValue();
+  expect(detailUrlValue).not.toContain('secret-hidden');
+  expect(detailUrlValue).not.toContain('ticket=');
+  const tabTexts = await page.locator('[role="tab"]').allInnerTexts();
+  expect(tabTexts.join(' ')).not.toContain('secret-hidden');
   await page.locator('.rb-tab[data-active="true"] .rb-tab-close').click();
   await expect(page.locator('[role="tab"]')).toHaveCount(1, { timeout: 8000 });
 
@@ -169,6 +186,9 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   }, before, { timeout: 10000 });
 
   await endWorkspaceSession(page);
+  } finally {
+    await closeCurrentSessionApi(page, 'oa').catch(() => {});
+  }
 });
 
 async function telemetryState(page) {

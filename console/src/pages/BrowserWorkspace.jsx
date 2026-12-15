@@ -23,20 +23,45 @@ import '../styles/remote-browser.css';
 
 /**
  * 将 Canvas 上的客户端坐标换算到远端视口 CSS 像素，扣除留白且不重复乘 DPR（§7.3）。
+ * 当 clamp 为 true（用于按键抬起或拖拽移动）时，将越界坐标钳制到视口边界以防按键卡死。
  */
-export function canvasPointToRemoteCSS(clientX, clientY, canvasEl, remoteViewport) {
+export function canvasPointToRemoteCSS(clientX, clientY, canvasEl, remoteViewport, clamp = false) {
   if (!canvasEl || !remoteViewport || !remoteViewport.width || !remoteViewport.height) {
     return null;
   }
   const rect = canvasEl.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const rx = (clientX - rect.left) / rect.width;
-  const ry = (clientY - rect.top) / rect.height;
-  if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
+  let rx = (clientX - rect.left) / rect.width;
+  let ry = (clientY - rect.top) / rect.height;
+  if (!clamp && (rx < 0 || rx > 1 || ry < 0 || ry > 1)) return null;
+  rx = Math.max(0, Math.min(1, rx));
+  ry = Math.max(0, Math.min(1, ry));
   return {
     x: Math.round(rx * remoteViewport.width),
     y: Math.round(ry * remoteViewport.height),
   };
+}
+
+function humanizeCloseReason(reason) {
+  switch (String(reason || '').trim()) {
+    case '': return '远程浏览器会话已结束';
+    case 'idle_expired': return '会话因空闲时间到期已自动关闭';
+    case 'reconnect_expired': return '会话超过断线保留时间已自动关闭';
+    case 'grant_revoked':
+    case 'grant_invalid':
+    case 'authorization_invalidated':
+    case 'authorization_invalidated_before_ready':
+      return '站点授权或策略已变更，会话已关闭';
+    case 'login_invalidated': return 'Mooncell 登录会话已失效，远程浏览器已关闭';
+    case 'user_invalidated': return '用户状态已变更，会话已关闭';
+    case 'user_closed': return '会话已由用户主动结束';
+    case 'worker_disconnected':
+    case 'worker_session_closed': return '浏览器服务连接已断开，会话已回收';
+    case 'site_removed': return '站点配置已移除，会话已关闭';
+    case 'startup_timeout': return '会话启动超时，已自动清理';
+    case 'shutdown': return 'Console 服务正在停机，会话已关闭';
+    default: return reason;
+  }
 }
 
 function remoteModifiersOf(e) {
@@ -80,7 +105,6 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [phase, setPhase] = React.useState('checking');
   const [phaseError, setPhaseError] = React.useState('');
   const [sessionId, setSessionId] = React.useState(null);
-  const [pendingRequestId, setPendingRequestId] = React.useState(null);
 
   // 远端浏览器状态
   const [tabs, setTabs] = React.useState([]);
@@ -94,7 +118,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [showImeBar, setShowImeBar] = React.useState(false);
   const [imeBarText, setImeBarText] = React.useState('');
   const [imePos, setImePos] = React.useState(null); // {x, y} 最近一次页内点击位置
-  const [idleWarning, setIdleWarning] = React.useState(null); // {deadlineUnixMs, remainingSec}
+  const [idleWarning, setIdleWarning] = React.useState(null); // {deadlineUnixMs, remainingSec, receivedAt}
   const [idleContinuePending, setIdleContinuePending] = React.useState(false);
   const [idleNow, setIdleNow] = React.useState(() => Date.now());
   const [dialog, setDialog] = React.useState(null); // {dialogId, tabId, kind, origin, message, defaultPrompt}
@@ -108,28 +132,40 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const canvasRef = React.useRef(null);
   const imeFloatRef = React.useRef(null);
   const wsRef = React.useRef(null);
+  const mountedRef = React.useRef(true);
+  const probeSeqRef = React.useRef(0);
+  const pendingStartRef = React.useRef(null); // { requestId, viewport } 仅在结果不确定的网络失败时保留重试
   const epochRef = React.useRef(0);
   const lastSeqRef = React.useRef(0);
-  const viewportRef = React.useRef({ width: 1366, height: 768 });
+  const viewportRef = React.useRef({ width: 1366, height: 768, deviceScaleFactor: 1 });
   const composingRef = React.useRef(false);
+  const justCommittedCompRef = React.useRef(false);
   const phaseRef = React.useRef(phase);
   const activeTabIdRef = React.useRef(activeTabId);
   const zoomRef = React.useRef(zoom);
+  const idleWarningRef = React.useRef(idleWarning);
+  const streamPausedLocallyRef = React.useRef(false);
   const sendControlRef = React.useRef(null);
   const pressedKeysRef = React.useRef(new Map());
   const pressedButtonsRef = React.useRef(0);
   const lastPointerRef = React.useRef(null);
+  const clickTrackerRef = React.useRef({ at: 0, x: 0, y: 0, button: -1, count: 0 });
   const moveStateRef = React.useRef({ timer: null, lastSentAt: 0, pending: null });
   const wheelStateRef = React.useRef({ timer: null, dx: 0, dy: 0, x: 0, y: 0, modifiers: 0, tabId: '', epoch: 0 });
-  const imeDedupRef = React.useRef({ text: '', at: 0 });
 
   const supportsBitmap = typeof window !== 'undefined' && typeof window.createImageBitmap === 'function';
   const activeTab = tabs.find((t) => t.tabId === activeTabId) || tabs[0] || null;
   const caps = (limits && limits.capabilities) || (siteMeta && siteMeta.capabilities) || {};
+  const inputLocked = phase !== 'active' || !!idleWarning;
 
   React.useEffect(() => { phaseRef.current = phase; }, [phase]);
   React.useEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
   React.useEffect(() => { zoomRef.current = zoom; }, [zoom]);
+  React.useEffect(() => { idleWarningRef.current = idleWarning; }, [idleWarning]);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // 同步未编辑态地址栏（始终由服务端已提交导航事件更新，§7.1）
   React.useEffect(() => {
@@ -138,13 +174,13 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     }
   }, [activeTab, editingUrl]);
 
+  // 纯测量函数：只读舞台尺寸，不提前篡改 viewportRef（仅在收到 ready 或发送 resize 时更新）。
   const measureViewport = React.useCallback(() => {
     const el = stageRef.current;
-    if (!el) return { width: 1366, height: 768 };
+    if (!el) return { width: 1366, height: 768, deviceScaleFactor: 1 };
     const w = Math.max(320, Math.min(1920, Math.floor(el.clientWidth || 1366)));
     const h = Math.max(240, Math.min(1080, Math.floor(el.clientHeight || 768)));
     const dsf = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-    viewportRef.current = { width: w, height: h, deviceScaleFactor: dsf };
     return { width: w, height: h, deviceScaleFactor: dsf };
   }, []);
 
@@ -158,13 +194,13 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const sendControl = React.useCallback((payload) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    // 空闲提醒期间仅允许发送 continue 或停止，禁止转发普通输入（§5.4）
-    if (idleWarning && payload.type !== 'continue' && payload.type !== 'frameAck') {
+    // 空闲提醒期间仅允许发送 continue 或 frameAck，禁止转发普通输入（§5.4）
+    if (idleWarningRef.current && payload.type !== 'continue' && payload.type !== 'frameAck') {
       return false;
     }
     ws.send(JSON.stringify(payload));
     return true;
-  }, [idleWarning]);
+  }, []);
 
   React.useEffect(() => {
     sendControlRef.current = sendControl;
@@ -286,19 +322,24 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       });
     });
     pressedButtonsRef.current = 0;
+    clickTrackerRef.current = { at: 0, x: 0, y: 0, button: -1, count: 0 };
   }, [sendControlDirect]);
 
   const sendKeyEvent = React.useCallback((action, e) => {
     const native = e.nativeEvent || e;
-    if (composingRef.current || native.isComposing) return false;
-    if (shouldUseLocalBrowserShortcut(native)) return false;
     const key = String(native.key || '');
+    const keyCode = native.keyCode || 0;
+    // 正在组合输入或 IME 起始/死键（Process / Dead / 229）必须放行给本地输入法，绝不 preventDefault 或写入 pressedKeysRef。
+    if (composingRef.current || native.isComposing || key === 'Process' || key === 'Dead' || keyCode === 229) {
+      return false;
+    }
+    if (shouldUseLocalBrowserShortcut(native)) return false;
     if (!key) return false;
     const code = String(native.code || '');
-    const keyCode = native.keyCode || 0;
     const modifiers = remoteModifiersOf(native);
     const pressedId = code || key;
     if (action === 'down') {
+      justCommittedCompRef.current = false;
       pressedKeysRef.current.set(pressedId, { key, code, keyCode, modifiers });
       // Tab 后远端焦点位置不再能由最近一次点击可靠推断；展示固定输入条，
       // 让中文组合输入有一个始终可见且位置确定的本地桥接入口（§7.3）。
@@ -323,10 +364,6 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const commitIMEText = React.useCallback((text) => {
     const value = String(text || '');
     if (!value) return false;
-    const now = performance.now();
-    const last = imeDedupRef.current;
-    if (last.text === value && now - last.at < 120) return false;
-    imeDedupRef.current = { text: value, at: now };
     return sendControlDirect({
       type: 'ime',
       tabId: activeTabIdRef.current,
@@ -337,20 +374,24 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
 
   const attachStream = React.useCallback((sid) => {
     if (wsRef.current) {
-      try { wsRef.current.close(); } catch (_) {}
+      const prev = wsRef.current;
       wsRef.current = null;
+      try { prev.close(); } catch (_) {}
     }
+    streamPausedLocallyRef.current = false;
     setPhase('connecting');
     const ws = new WebSocket(remoteBrowserWsUrl(sid), [RB_WS_SUBPROTOCOL]);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       setPhase('active');
       setPhaseError('');
     };
 
     ws.onmessage = async (ev) => {
+      if (wsRef.current !== ws) return;
       if (ev.data instanceof ArrayBuffer) {
         if (!supportsBitmap) return;
         try {
@@ -359,7 +400,8 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
           if (header.epoch === epochRef.current && header.seq <= lastSeqRef.current) return;
           const bmp = await window.createImageBitmap(blob);
           try {
-            // 异步解码后复核代次与序号，防旧帧覆盖新标签（§7.2 / A07）
+            // 异步解码后复核连接归属与代次序号，防旧连接或旧帧覆盖新画面（§7.2 / A07）
+            if (wsRef.current !== ws) return;
             if (header.epoch < epochRef.current || (header.epoch === epochRef.current && header.seq <= lastSeqRef.current)) {
               return;
             }
@@ -399,7 +441,19 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             epochRef.current = msg.epoch || 1;
             lastSeqRef.current = 0;
             if (msg.viewport) viewportRef.current = msg.viewport;
-            if (msg.capabilities) setLimits((prev) => ({ ...prev, capabilities: msg.capabilities }));
+            if (msg.capabilities || msg.maxTabs) {
+              setLimits((prev) => ({
+                ...prev,
+                maxTabs: msg.maxTabs || prev.maxTabs || 3,
+                capabilities: msg.capabilities || prev.capabilities || {},
+              }));
+            }
+            let effectiveZoom = zoomRef.current;
+            if (msg.zoom && Number.isFinite(msg.zoom) && msg.zoom >= 0.5 && msg.zoom <= 2.0) {
+              effectiveZoom = Math.round(msg.zoom * 100);
+              zoomRef.current = effectiveZoom;
+              setZoom(effectiveZoom);
+            }
             if (Array.isArray(msg.tabs)) setTabs(msg.tabs);
             if (msg.activeTabId) setActiveTabId(msg.activeTabId);
             const measured = measureViewport();
@@ -407,12 +461,15 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             if (measured.width !== remote.width || measured.height !== remote.height ||
                 Math.abs((measured.deviceScaleFactor || 1) - (remote.deviceScaleFactor || 1)) > 0.01) {
               setTimeout(() => {
-                sendControlDirect({
+                if (wsRef.current !== ws || phaseRef.current !== 'active') return;
+                if (sendControlDirect({
                   type: 'resize',
                   epoch: epochRef.current,
-                  zoom: zoomRef.current / 100,
+                  zoom: effectiveZoom / 100,
                   viewport: measured,
-                });
+                })) {
+                  viewportRef.current = measured;
+                }
               }, 0);
             }
             break;
@@ -427,16 +484,32 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             if (msg.activeTabId) setActiveTabId(msg.activeTabId);
             break;
           case 'dialog':
+            releaseAllInputs();
             setDialog(msg.dialog || null);
             setDialogPrompt((msg.dialog && msg.dialog.defaultPrompt) || '');
             break;
-          case 'idleWarning':
-            setIdleWarning(msg.idleWarning || null);
+          case 'idleWarning': {
+            releaseAllInputs();
+            const nextWarn = msg.idleWarning ? { ...msg.idleWarning, receivedAt: Date.now() } : null;
+            idleWarningRef.current = nextWarn;
+            setIdleWarning(nextWarn);
             setIdleContinuePending(false);
             break;
+          }
           case 'idleContinue':
+            idleWarningRef.current = null;
             setIdleContinuePending(false);
             setIdleWarning(null);
+            if (streamPausedLocallyRef.current && !document.hidden) {
+              if (sendControlDirect({
+                type: 'tab',
+                tabId: activeTabIdRef.current,
+                epoch: epochRef.current,
+                action: 'resumeStream',
+              })) {
+                streamPausedLocallyRef.current = false;
+              }
+            }
             break;
           case 'clipboard': {
             if (msg.epoch && msg.epoch !== epochRef.current) break;
@@ -450,6 +523,10 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
                 }
               }).catch(() => {
                 toast('浏览器拒绝写入本地剪贴板；远端内容不会被自动保留', { tone: 'error', icon: 'alert' });
+              }).finally(() => {
+                if (phaseRef.current === 'active' && !idleWarningRef.current && imeFloatRef.current) {
+                  try { imeFloatRef.current.focus({ preventScroll: true }); } catch (_) {}
+                }
               });
             } else {
               toast(clipboardCopyReasonText(msg.reason), { tone: 'info', icon: 'copy' });
@@ -478,14 +555,18 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             break;
           case 'closed':
             clearCanvas();
+            idleWarningRef.current = null;
             setIdleWarning(null);
             setIdleContinuePending(false);
             setDialog(null);
+            setPasteFallbackOpen(false);
+            setPasteFallbackText('');
             setSessionId(null);
             pressedKeysRef.current.clear();
             pressedButtonsRef.current = 0;
+            streamPausedLocallyRef.current = false;
             setPhase('ended');
-            setPhaseError(msg.reason || '远程浏览器会话已结束');
+            setPhaseError(humanizeCloseReason(msg.reason));
             break;
           default:
             break;
@@ -494,15 +575,24 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     };
 
     ws.onclose = () => {
-      if (wsRef.current === ws) wsRef.current = null;
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
       pressedKeysRef.current.clear();
       pressedButtonsRef.current = 0;
+      streamPausedLocallyRef.current = false;
+      idleWarningRef.current = null;
+      setIdleWarning(null);
+      setIdleContinuePending(false);
+      setDialog(null);
+      setPasteFallbackOpen(false);
+      setPasteFallbackText('');
       setPhase((cur) => (cur === 'ended' || cur === 'error' ? cur : 'detached'));
     };
-  }, [clearCanvas, measureViewport, sendControlDirect, supportsBitmap]);
+  }, [clearCanvas, measureViewport, releaseAllInputs, sendControlDirect, supportsBitmap]);
 
   // 挂载、刷新或切换站点时仅只读探测可恢复会话，绝不隐式创建（§7.1 / A08）
   const probeCurrent = React.useCallback(async () => {
+    const seq = ++probeSeqRef.current;
     setPhase('checking');
     setPhaseError('');
     try {
@@ -510,6 +600,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         listRemoteBrowserSites().catch(() => ({ sites: [] })),
         getCurrentRemoteBrowserSession(siteId),
       ]);
+      if (!mountedRef.current || seq !== probeSeqRef.current) return;
       const meta = (sitesRes.sites || []).find((s) => s.id === siteId) || null;
       setSiteMeta(meta);
       if (!current) {
@@ -522,12 +613,17 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         setPhase('conflict');
         return;
       }
+      if (current.state === 'starting') {
+        setPhase('starting');
+        return;
+      }
       if (current.recoverable) {
         attachStream(current.sessionId);
         return;
       }
       setPhase('idle-ready');
     } catch (e) {
+      if (!mountedRef.current || seq !== probeSeqRef.current) return;
       setPhase('error');
       setPhaseError(friendlyRemoteBrowserError(e));
     }
@@ -560,12 +656,14 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
           Math.abs((vp.deviceScaleFactor || 1) - (prev.deviceScaleFactor || 1)) < 0.01) {
         return;
       }
-      sendControlDirect({
+      if (sendControlDirect({
         type: 'resize',
         epoch: epochRef.current,
         zoom: zoomRef.current / 100,
         viewport: vp,
-      });
+      })) {
+        viewportRef.current = vp;
+      }
     };
     const observer = new ResizeObserver(() => {
       if (timer) clearTimeout(timer);
@@ -580,37 +678,41 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
 
   React.useEffect(() => {
     let resumeTimer = null;
-    const sendStreamControl = (action) => {
-      sendControlDirect({
-        type: 'tab',
-        tabId: activeTabIdRef.current,
-        epoch: epochRef.current,
-        action,
-      });
-    };
+    const sendStreamControl = (action) => sendControlDirect({
+      type: 'tab',
+      tabId: activeTabIdRef.current,
+      epoch: epochRef.current,
+      action,
+    });
     const onVisibility = () => {
       if (phaseRef.current !== 'active') return;
       if (document.hidden) {
         releaseAllInputs();
-        sendStreamControl('pauseStream');
+        if (sendStreamControl('pauseStream')) {
+          streamPausedLocallyRef.current = true;
+        }
         return;
       }
-      sendStreamControl('resumeStream');
+      if (sendStreamControl('resumeStream')) {
+        streamPausedLocallyRef.current = false;
+      }
       if (resumeTimer) clearTimeout(resumeTimer);
       resumeTimer = setTimeout(() => {
-        if (phaseRef.current !== 'active') return;
+        if (phaseRef.current !== 'active' || idleWarningRef.current) return;
         const prev = { ...(viewportRef.current || {}) };
         const measured = measureViewport();
         if (measured.width === prev.width && measured.height === prev.height &&
             Math.abs((measured.deviceScaleFactor || 1) - (prev.deviceScaleFactor || 1)) < 0.01) {
           return;
         }
-        sendControlDirect({
+        if (sendControlDirect({
           type: 'resize',
           epoch: epochRef.current,
           zoom: zoomRef.current / 100,
           viewport: measured,
-        });
+        })) {
+          viewportRef.current = measured;
+        }
       }, 120);
     };
     const onWindowBlur = () => {
@@ -641,25 +743,42 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       toast('当前浏览器不支持 createImageBitmap，无法渲染远程画面', { tone: 'error', icon: 'alert' });
       return;
     }
-    const reqId = pendingRequestId || generateRequestId();
-    setPendingRequestId(reqId);
     setPhase('starting');
     setPhaseError('');
     try {
-      const vp = measureViewport();
+      // 若上一次创建因网络超时/中断导致结果不确定，先只读探测当前会话再按原 requestId+viewport 幂等重试（§7.1）
+      if (pendingStartRef.current) {
+        const current = await getCurrentRemoteBrowserSession(siteId).catch(() => null);
+        if (current) {
+          pendingStartRef.current = null;
+          setSessionId(current.sessionId);
+          if (current.hasController) { setPhase('conflict'); return; }
+          if (current.recoverable) { attachStream(current.sessionId); return; }
+          if (current.state === 'starting') { setPhase('starting'); return; }
+        }
+      }
+      const attempt = pendingStartRef.current || {
+        requestId: generateRequestId(),
+        viewport: measureViewport(),
+      };
+      pendingStartRef.current = attempt;
       const created = await createRemoteBrowserSession({
         siteId,
-        requestId: reqId,
-        viewport: vp,
+        requestId: attempt.requestId,
+        viewport: attempt.viewport,
       });
-      setPendingRequestId(null);
+      pendingStartRef.current = null;
+      viewportRef.current = attempt.viewport;
       setSessionId(created.sessionId);
       if (created.limits) setLimits(created.limits);
       attachStream(created.sessionId);
     } catch (e) {
+      // 服务端已返回明确 HTTP 状态码时，清理 pendingStartRef，避免下次点击复用旧 requestId 撞 409。
+      if (e && typeof e.status === 'number') {
+        pendingStartRef.current = null;
+      }
       setPhase('error');
       setPhaseError(friendlyRemoteBrowserError(e));
-      if (e && e.status === 409) setPendingRequestId(null);
     }
   };
 
@@ -681,13 +800,17 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       return;
     }
     if (wsRef.current) {
-      try { wsRef.current.close(); } catch (_) {}
+      const prev = wsRef.current;
       wsRef.current = null;
+      try { prev.close(); } catch (_) {}
     }
     clearCanvas();
+    idleWarningRef.current = null;
     setIdleWarning(null);
     setIdleContinuePending(false);
     setDialog(null);
+    setPasteFallbackOpen(false);
+    setPasteFallbackText('');
     setSessionId(null);
     setTabs([]);
     setPhase('ended');
@@ -727,12 +850,12 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     }
     setPasteFallbackOpen(false);
     setPasteFallbackText('');
-    toast('粘贴文本已发送到远端当前焦点', { tone: 'success', icon: 'paste' });
+    toast('已提交纯文本粘贴请求', { tone: 'info', icon: 'paste' });
     return true;
   }, [sendControlDirect]);
 
   const handleRemotePaste = React.useCallback(async () => {
-    if (phaseRef.current !== 'active' || !caps.allowClipboard) return;
+    if (phaseRef.current !== 'active' || idleWarningRef.current || !caps.allowClipboard) return;
     if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
       try {
         const text = await navigator.clipboard.readText();
@@ -742,18 +865,22 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         // 浏览器拒绝 direct clipboard-read 时，不后台重试；退到用户显式粘贴/输入确认框。
       }
     }
+    releaseAllInputs();
     setPasteFallbackText('');
     setPasteFallbackOpen(true);
-  }, [caps.allowClipboard, sendPlainTextPaste]);
+  }, [caps.allowClipboard, releaseAllInputs, sendPlainTextPaste]);
 
   // TODO(devin)[M2.2]: wire upload file chooser, download progress/cancel (§8).
 
   const handleCanvasPointer = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
-    const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvasRef.current, viewportRef.current);
+    if (action !== 'move' && e.button > 2) return;
+    const clamped = action === 'up' || (action === 'move' && pressedButtonsRef.current !== 0);
+    const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvasRef.current, viewportRef.current, clamped);
     if (!pt) return;
     lastPointerRef.current = pt;
     const modifiers = remoteModifiersOf(e.nativeEvent || e);
+    const safeButtons = (e.buttons || 0) & 7;
 
     if (action === 'move') {
       sendPointerMoveThrottled({
@@ -761,35 +888,50 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         epoch: epochRef.current,
         x: pt.x,
         y: pt.y,
-        buttons: e.buttons || 0,
+        buttons: safeButtons,
         modifiers,
       });
       return;
     }
 
     flushPointerMove();
+    let clickCount = 1;
     if (action === 'down') {
+      // 阻止默认 canvas 聚焦行为，确保焦点稳定停留在浮窗 IME 宿主 textarea，支撑原生中文输入法候选窗定位（§7.3）
+      e.preventDefault();
+      const wasFocusedOnCanvas = !!(imeFloatRef.current && document.activeElement === imeFloatRef.current);
       const stageRect = stageRef.current && stageRef.current.getBoundingClientRect();
       if (stageRect) {
         setImePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
       }
-      if (imeFloatRef.current) imeFloatRef.current.focus();
+      if (imeFloatRef.current) {
+        try { imeFloatRef.current.focus({ preventScroll: true }); } catch (_) { imeFloatRef.current.focus(); }
+      }
       if (e.currentTarget && e.currentTarget.setPointerCapture) {
         try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
       }
+      const now = performance.now();
+      const prev = clickTrackerRef.current;
+      // 仅当焦点本就停留在画布时，短时间同位置连击才累计为双击/三击；从工具栏或输入条返回画布的首击恒为单击。
+      const isMulti = wasFocusedOnCanvas && prev.button === e.button && (now - prev.at) <= 400 &&
+        Math.abs(pt.x - prev.x) <= 6 && Math.abs(pt.y - prev.y) <= 6;
+      clickCount = isMulti ? Math.min(3, prev.count + 1) : 1;
+      clickTrackerRef.current = { at: now, x: pt.x, y: pt.y, button: e.button, count: clickCount };
+    } else if (action === 'up') {
+      if (e.currentTarget && e.currentTarget.releasePointerCapture) {
+        try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+      }
+      clickCount = Math.max(1, clickTrackerRef.current.count || 1);
     }
-    if (action === 'up' && e.currentTarget && e.currentTarget.releasePointerCapture) {
-      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
-    }
-    pressedButtonsRef.current = e.buttons || 0;
+    pressedButtonsRef.current = safeButtons;
     sendControl({
       type: 'pointer',
       tabId: activeTabId,
       epoch: epochRef.current,
       action,
       button: e.button || 0,
-      buttons: e.buttons || 0,
-      clickCount: e.detail || 1,
+      buttons: safeButtons,
+      clickCount,
       x: pt.x,
       y: pt.y,
       modifiers,
@@ -800,28 +942,35 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     releaseAllInputs();
   };
 
-  const handleCanvasWheel = (e) => {
-    if (phase !== 'active' || idleWarning) return;
-    e.preventDefault();
-    const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvasRef.current, viewportRef.current);
-    if (!pt) return;
-    flushPointerMove();
-    lastPointerRef.current = pt;
-    let scale = 1;
-    if (e.deltaMode === 1) scale = 32;
-    if (e.deltaMode === 2) scale = Math.max(viewportRef.current.width || 800, viewportRef.current.height || 600);
-    const st = wheelStateRef.current;
-    st.dx += (e.deltaX || 0) * scale;
-    st.dy += (e.deltaY || 0) * scale;
-    st.x = pt.x;
-    st.y = pt.y;
-    st.modifiers = remoteModifiersOf(e.nativeEvent || e);
-    st.tabId = activeTabIdRef.current;
-    st.epoch = epochRef.current;
-    if (!st.timer) {
-      st.timer = setTimeout(flushWheel, 40);
-    }
-  };
+  // 以 { passive: false } 绑定原生 wheel 监听，确保 Chrome 92+ 下 preventDefault 真实生效。
+  React.useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || phase !== 'active') return undefined;
+    const onWheel = (e) => {
+      if (phaseRef.current !== 'active' || idleWarningRef.current) return;
+      e.preventDefault();
+      const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvas, viewportRef.current, false);
+      if (!pt) return;
+      flushPointerMove();
+      lastPointerRef.current = pt;
+      let scale = 1;
+      if (e.deltaMode === 1) scale = 32;
+      if (e.deltaMode === 2) scale = Math.max(viewportRef.current.width || 800, viewportRef.current.height || 600);
+      const st = wheelStateRef.current;
+      st.dx += (e.deltaX || 0) * scale;
+      st.dy += (e.deltaY || 0) * scale;
+      st.x = pt.x;
+      st.y = pt.y;
+      st.modifiers = remoteModifiersOf(e);
+      st.tabId = activeTabIdRef.current;
+      st.epoch = epochRef.current;
+      if (!st.timer) {
+        st.timer = setTimeout(flushWheel, 40);
+      }
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [phase, flushPointerMove, flushWheel]);
 
   const handleKeyAction = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
@@ -844,26 +993,39 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     }
   };
 
+  const handleIMECompositionStart = () => {
+    composingRef.current = true;
+    justCommittedCompRef.current = false;
+  };
+
   const handleIMECompositionEnd = (e) => {
     composingRef.current = false;
-    const text = e.data || e.currentTarget.value;
+    // 只信任 compositionend 的 e.data；Esc 取消组合时 e.data 为空，绝不回退提交残留的原始拼音串。
+    const text = typeof e.data === 'string' ? e.data : '';
     e.currentTarget.value = '';
-    commitIMEText(text);
+    if (text) {
+      justCommittedCompRef.current = true;
+      commitIMEText(text);
+    }
   };
 
   const handleIMEInput = (e) => {
     if (composingRef.current) return;
     const text = e.currentTarget.value;
-    if (!text) return;
     e.currentTarget.value = '';
+    if (justCommittedCompRef.current) {
+      justCommittedCompRef.current = false;
+      return;
+    }
+    if (!text) return;
     commitIMEText(text);
   };
 
-  const handleIMEBeforeInput = (e) => {
-    const native = e.nativeEvent || e;
-    if (native.inputType === 'insertCompositionText' && !composingRef.current && native.data) {
-      commitIMEText(native.data);
-    }
+  const handleIMEBlur = (e) => {
+    composingRef.current = false;
+    justCommittedCompRef.current = false;
+    e.currentTarget.value = '';
+    releaseAllInputs();
   };
 
   const handleNavigateSubmit = (e) => {
@@ -903,8 +1065,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     phase === 'ended' ? { tone: 'outline', text: '远程会话 · 已结束' } :
     { tone: 'outline', text: '远程会话 · 未启动' };
 
+  // 基于服务端下发 remainingSec + 本地接收时刻倒计时，避免客户端/服务端时钟偏移导致倒计时失真。
   const idleRemainingSec = idleWarning
-    ? Math.max(0, Math.ceil((idleWarning.deadlineUnixMs - idleNow) / 1000))
+    ? (idleWarning.remainingSec > 0 && idleWarning.receivedAt
+      ? Math.max(0, idleWarning.remainingSec - Math.floor((idleNow - idleWarning.receivedAt) / 1000))
+      : Math.max(0, Math.ceil((idleWarning.deadlineUnixMs - idleNow) / 1000)))
     : 0;
 
   return (
@@ -919,16 +1084,17 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               aria-selected={tab.tabId === activeTabId}
               className="rb-tab"
               data-active={tab.tabId === activeTabId ? 'true' : 'false'}
-              onClick={() => sendControl({ type: 'tab', tabId: tab.tabId, epoch: epochRef.current, action: 'activate' })}
+              onClick={() => { if (!inputLocked) sendControl({ type: 'tab', tabId: tab.tabId, epoch: epochRef.current, action: 'activate' }); }}
             >
               <span className="rb-tab-title" title={tab.displayUrl}>{tab.title || '加载中…'}</span>
               <button
                 type="button"
                 className="rb-tab-close"
                 aria-label="关闭标签"
+                disabled={inputLocked}
                 onClick={(e) => {
                   e.stopPropagation();
-                  sendControl({ type: 'tab', tabId: tab.tabId, epoch: epochRef.current, action: 'close' });
+                  if (!inputLocked) sendControl({ type: 'tab', tabId: tab.tabId, epoch: epochRef.current, action: 'close' });
                 }}
               >
                 <Icon name="x" size={12} />
@@ -944,7 +1110,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             type="button"
             className="rb-tab-add"
             title={`新建标签（上限 ${limits.maxTabs || 3}）`}
-            disabled={phase !== 'active' || tabs.length >= (limits.maxTabs || 3)}
+            disabled={inputLocked || tabs.length >= (limits.maxTabs || 3)}
             onClick={() => sendControl({ type: 'tab', epoch: epochRef.current, action: 'new' })}
           >
             <Icon name="plus" size={14} />
@@ -971,7 +1137,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             variant="ghost"
             icon="chevronL"
             title="后退"
-            disabled={phase !== 'active' || !(activeTab && activeTab.canBack)}
+            disabled={inputLocked || !(activeTab && activeTab.canBack)}
             onClick={() => sendControl({ type: 'navigate', tabId: activeTabId, epoch: epochRef.current, action: 'back' })}
           />
           <Btn
@@ -979,7 +1145,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             variant="ghost"
             icon="chevronR"
             title="前进"
-            disabled={phase !== 'active' || !(activeTab && activeTab.canForward)}
+            disabled={inputLocked || !(activeTab && activeTab.canForward)}
             onClick={() => sendControl({ type: 'navigate', tabId: activeTabId, epoch: epochRef.current, action: 'forward' })}
           />
           <Btn
@@ -987,7 +1153,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             variant="ghost"
             icon={activeTab && activeTab.loading ? 'x' : 'refresh'}
             title={activeTab && activeTab.loading ? '停止' : '刷新'}
-            disabled={phase !== 'active'}
+            disabled={inputLocked}
             onClick={() => sendControl({
               type: 'navigate',
               tabId: activeTabId,
@@ -999,7 +1165,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             size="sm"
             variant="ghost"
             title="首页"
-            disabled={phase !== 'active'}
+            disabled={inputLocked}
             onClick={() => sendControl({ type: 'navigate', tabId: activeTabId, epoch: epochRef.current, action: 'home' })}
           >首页</Btn>
         </div>
@@ -1018,7 +1184,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             type="text"
             aria-label="站点内地址栏"
             value={urlDraft}
-            disabled={phase !== 'active'}
+            disabled={inputLocked}
             placeholder={(siteMeta && siteMeta.homeUrl) || '仅限当前站点允许来源或站内路径'}
             onFocus={() => setEditingUrl(true)}
             onBlur={() => setEditingUrl(false)}
@@ -1031,14 +1197,14 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             size="sm"
             variant={showImeBar ? 'primary' : 'outline'}
             title="固定中文输入条（Tab 切焦点或无法定位光标时使用）"
-            disabled={phase !== 'active'}
+            disabled={inputLocked}
             onClick={() => setShowImeBar((v) => !v)}
           >输入条</Btn>
           <select
             className="rb-zoom-select"
             aria-label="页面缩放"
             value={zoom}
-            disabled={phase !== 'active'}
+            disabled={inputLocked}
             onChange={(e) => {
               const next = Number(e.target.value) || 100;
               setZoom(next);
@@ -1054,7 +1220,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             variant="outline"
             icon="copy"
             title={caps.allowClipboard ? '复制远端选区纯文本（≤16KiB，Ctrl/⌘+C）' : '该站点未启用剪贴板能力'}
-            disabled={phase !== 'active' || !caps.allowClipboard}
+            disabled={inputLocked || !caps.allowClipboard}
             onClick={handleRemoteCopy}
           />
           <Btn
@@ -1062,7 +1228,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             variant="outline"
             icon="paste"
             title={caps.allowClipboard ? '粘贴本地纯文本到远端焦点（≤16KiB，Ctrl/⌘+V）' : '该站点未启用剪贴板能力'}
-            disabled={phase !== 'active' || !caps.allowClipboard}
+            disabled={inputLocked || !caps.allowClipboard}
             onClick={handleRemotePaste}
           />
           <Btn size="sm" variant="ghost" icon="maximize" title="全屏" onClick={toggleFullscreen} />
@@ -1076,15 +1242,10 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             <canvas
               ref={canvasRef}
               className="rb-canvas"
-              tabIndex={0}
               onPointerDown={handleCanvasPointer('down')}
               onPointerUp={handleCanvasPointer('up')}
               onPointerMove={handleCanvasPointer('move')}
-              onPointerLeave={(e) => { if (e.buttons) releaseAllInputs(); }}
               onPointerCancel={handleCanvasPointerCancel}
-              onWheel={handleCanvasWheel}
-              onKeyDown={handleKeyAction('down')}
-              onKeyUp={handleKeyAction('up')}
               onContextMenu={(e) => e.preventDefault()}
             />
             <textarea
@@ -1094,9 +1255,9 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               style={imePos ? { left: imePos.x, top: imePos.y } : { left: 8, top: 8 }}
               onKeyDown={handleKeyAction('down')}
               onKeyUp={handleKeyAction('up')}
-              onBeforeInput={handleIMEBeforeInput}
               onInput={handleIMEInput}
-              onCompositionStart={() => { composingRef.current = true; }}
+              onBlur={handleIMEBlur}
+              onCompositionStart={handleIMECompositionStart}
               onCompositionEnd={handleIMECompositionEnd}
             />
             {showImeBar ? (
@@ -1123,6 +1284,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
                '正在建立加密画面通道…'}
             </div>
             <div className="rb-state-desc">站点：{(siteMeta && siteMeta.name) || siteId}</div>
+            {phase === 'starting' && sessionId ? (
+              <div className="rb-state-actions">
+                <Btn variant="outline" icon="refresh" onClick={probeCurrent}>重新检查</Btn>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -1220,6 +1386,9 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
                 onChange={(e) => setPasteFallbackText(e.target.value)}
                 placeholder="在此粘贴或输入纯文本（≤16KiB）"
               />
+              <div style={{ fontSize: 12, color: clipboardByteLength(pasteFallbackText) > 16 * 1024 ? 'var(--error)' : 'var(--muted-fg)' }}>
+                当前大小：{clipboardByteLength(pasteFallbackText)} / {16 * 1024} B（UTF-8）
+              </div>
               <div className="rb-modal-foot">
                 <Btn variant="outline" onClick={() => { setPasteFallbackOpen(false); setPasteFallbackText(''); }}>取消</Btn>
                 <Btn

@@ -140,21 +140,25 @@ func (s *Service) VisibleForUser(userID int64, isAdmin bool) bool {
 	return err == nil && ok
 }
 
-// Start launches the periodic lifecycle sweep: idle warning/expiry, startup timeout,
-// reconnect-window expiry, login validity, and current grant/policy validation (§5.4).
+// Start launches the periodic lifecycle sweep: 1s in-memory deadline/warning/reconnect checks
+// (zero DB I/O) and 5s login-session & site-grant validation (§5.4).
 func (s *Service) Start() {
 	if !s.Enabled() {
 		return
 	}
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
+		fastTicker := time.NewTicker(time.Second)
+		authTicker := time.NewTicker(5 * time.Second)
+		defer fastTicker.Stop()
+		defer authTicker.Stop()
 		for {
 			select {
 			case <-s.stopCh:
 				return
-			case <-ticker.C:
-				s.sweepSessions()
+			case <-fastTicker.C:
+				s.sweepInMemory()
+			case <-authTicker.C:
+				s.sweepAuthorization()
 			}
 		}
 	}()
@@ -198,11 +202,17 @@ func (s *Service) dispatchIdleWarnings() {
 }
 
 func (s *Service) sweepSessions() {
+	s.sweepInMemory()
+	s.sweepAuthorization()
+}
+
+// sweepInMemory evaluates idle warnings, idle deadlines, startup timeouts, and reconnect
+// windows purely from in-memory state (zero SQLite I/O) so expired sessions close their
+// WebSocket and start Worker reclamation immediately rather than lingering between 5s ticks.
+func (s *Service) sweepInMemory() {
 	if s.sessions == nil {
 		return
 	}
-	// Issue one-shot warnings before evaluating expiry. Marking is atomic inside the
-	// manager, while actual WebSocket delivery happens through non-blocking stream hooks.
 	s.dispatchIdleWarnings()
 
 	now := s.sessions.Now()
@@ -212,9 +222,6 @@ func (s *Service) sweepSessions() {
 		reason := ""
 		auditResult := ""
 		switch {
-		case s.sessionValidator != nil && !s.sessionValidator(snap.LeaseID):
-			reason = "login_invalidated"
-			auditResult = "登录会话失效回收"
 		case !now.Before(snap.IdleDeadline):
 			reason = "idle_expired"
 			auditResult = "空闲到期回收"
@@ -224,6 +231,27 @@ func (s *Service) sweepSessions() {
 		case snap.State == StateDetached && !snap.DetachedAt.IsZero() && now.Sub(snap.DetachedAt) > reconnectTTL:
 			reason = "reconnect_expired"
 			auditResult = "断线保留到期回收"
+		}
+		if reason == "" {
+			continue
+		}
+		if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, reason); transitioned {
+			go s.finalizeSessionClose(closingSnap, auditResult)
+		}
+	}
+}
+
+func (s *Service) sweepAuthorization() {
+	if s.sessions == nil {
+		return
+	}
+	for _, snap := range s.sessions.ListSnapshots() {
+		reason := ""
+		auditResult := ""
+		switch {
+		case s.sessionValidator != nil && !s.sessionValidator(snap.LeaseID):
+			reason = "login_invalidated"
+			auditResult = "登录会话失效回收"
 		default:
 			site, ok := s.catalog.Get(snap.SiteID)
 			if !ok {
@@ -531,6 +559,7 @@ func (s *Service) handleCurrentSession(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeSite(w, p, siteID) {
 		return
 	}
+	s.sweepInMemory()
 	snap, found := s.sessions.CurrentForLogin(p, siteID)
 	if !found {
 		w.WriteHeader(http.StatusNoContent)
@@ -593,6 +622,7 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	site, _ := s.catalog.Get(body.SiteID)
+	s.sweepInMemory()
 
 	snap, reused, err := s.sessions.Reserve(p, site, body.RequestID, body.Viewport)
 	if err != nil {

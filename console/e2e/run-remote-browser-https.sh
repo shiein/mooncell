@@ -21,13 +21,30 @@ DISABLED_PID=""
 PRESERVE=0
 
 cleanup() {
+  # 先停 Console 让其优雅通知 Worker 并关闭管理连接，再停 Worker 与 OA，最后等待退出并清理临时目录。
+  for pid in "$MAIN_PID" "$IDLE_PID" "$DISABLED_PID"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+  for pid in "$MAIN_PID" "$IDLE_PID" "$DISABLED_PID"; do
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+  done
   if [ -f "$ROOT/worker.pid" ]; then
     pid="$(cat "$ROOT/worker.pid" 2>/dev/null || true)"
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   fi
-  for pid in "$WORKER_PID" "$CAP_WORKER_PID" "$OA_PID" "$MAIN_PID" "$IDLE_PID" "$DISABLED_PID"; do
+  for pid in "$WORKER_PID" "$CAP_WORKER_PID" "$OA_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
+  if [ -f "$ROOT/worker.pid" ]; then
+    pid="$(cat "$ROOT/worker.pid" 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+      tries=0
+      while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 40 ]; do
+        tries=$((tries + 1))
+        sleep 0.1
+      done
+    fi
+  fi
   wait 2>/dev/null || true
   if [ "$PRESERVE" -eq 0 ]; then
     rm -rf "$ROOT"

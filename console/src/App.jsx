@@ -85,9 +85,12 @@ function App() {
     const h = (typeof location !== "undefined" && location.hash) || "";
     const sm = h.match(/^#\/server-operations\/([^/?#]+)/);
     const bm = h.match(/^#\/remote-browser\/([^/?#]+)/);
+    const safeDecode = (raw) => {
+      try { return decodeURIComponent(raw); } catch (_) { return null; }
+    };
     return {
-      serverId: sm ? decodeURIComponent(sm[1]) : null,
-      browserSiteId: bm ? decodeURIComponent(bm[1]) : null,
+      serverId: sm ? safeDecode(sm[1]) : null,
+      browserSiteId: bm ? safeDecode(bm[1]) : null,
     };
   };
   const [workspaceResourceId, setWorkspaceResourceId] = React.useState(() => parseWorkspaceHash().serverId);
