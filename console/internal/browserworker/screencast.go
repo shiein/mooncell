@@ -31,6 +31,7 @@ type FrameGate struct {
 	nextSeq      uint64
 	inFlight     bool
 	inFlightSeq  uint64
+	inFlightTab  string
 	candidate    *ScreencastFrame
 	sentFrames   uint64
 	droppedCount uint64
@@ -57,6 +58,7 @@ func (g *FrameGate) AdvanceEpoch() uint64 {
 	g.epoch++
 	g.inFlight = false
 	g.inFlightSeq = 0
+	g.inFlightTab = ""
 	if g.candidate != nil {
 		g.droppedCount++
 		g.candidate = nil
@@ -85,6 +87,7 @@ func (g *FrameGate) Enqueue(tabID string, codec browserproto.ImageCodec, width, 
 	if !g.inFlight {
 		g.inFlight = true
 		g.inFlightSeq = f.Header.Seq
+		g.inFlightTab = f.Header.TabID
 		g.sentFrames++
 		g.sentBytes += uint64(len(payload))
 		return f, true
@@ -98,10 +101,10 @@ func (g *FrameGate) Enqueue(tabID string, codec browserproto.ImageCodec, width, 
 
 // Ack records a client frameAck for (epoch, seq).
 // Ignores stale epochs; when matching the in-flight frame, immediately pops the latest candidate if queued.
-func (g *FrameGate) Ack(epoch, seq uint64) (*ScreencastFrame, bool) {
+func (g *FrameGate) Ack(tabID string, epoch, seq uint64) (*ScreencastFrame, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if epoch != g.epoch || !g.inFlight || seq < g.inFlightSeq {
+	if epoch != g.epoch || !g.inFlight || seq != g.inFlightSeq || tabID != g.inFlightTab {
 		return nil, false
 	}
 	if g.candidate != nil {
@@ -109,12 +112,14 @@ func (g *FrameGate) Ack(epoch, seq uint64) (*ScreencastFrame, bool) {
 		g.candidate = nil
 		g.inFlight = true
 		g.inFlightSeq = next.Header.Seq
+		g.inFlightTab = next.Header.TabID
 		g.sentFrames++
 		g.sentBytes += uint64(len(next.Payload))
 		return next, true
 	}
 	g.inFlight = false
 	g.inFlightSeq = 0
+	g.inFlightTab = ""
 	return nil, false
 }
 

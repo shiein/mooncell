@@ -69,14 +69,14 @@ type SitePolicy struct {
 
 // CompiledSite is a validated, immutable site policy with canonical origins and SHA-256 digest.
 type CompiledSite struct {
-	Policy             SitePolicy
-	PolicyDigest       string
-	HomeURL            *url.URL
-	NavigationOrigins  []string
-	ResourceOrigins    []string
-	navOriginSet       map[string]struct{}
-	resourceOriginSet  map[string]struct{}
-	Capabilities       browserproto.Capabilities
+	Policy            SitePolicy
+	PolicyDigest      string
+	HomeURL           *url.URL
+	NavigationOrigins []string
+	ResourceOrigins   []string
+	navOriginSet      map[string]struct{}
+	resourceOriginSet map[string]struct{}
+	Capabilities      browserproto.Capabilities
 }
 
 // SiteCatalog holds validated sites indexed by ID.
@@ -396,6 +396,12 @@ func SanitizeDisplayURL(u *url.URL) string {
 	if p == "" {
 		p = "/"
 	}
+	// The display address is UI metadata, not a replayable navigation URL. Bound it so
+	// a malicious long path cannot inflate control events beyond the §7.2 message budget.
+	const maxDisplayPathBytes = 1024
+	if len(p) > maxDisplayPathBytes {
+		p = p[:maxDisplayPathBytes] + "…"
+	}
 	return origin + p
 }
 
@@ -436,17 +442,33 @@ func NormalizeOrigin(raw string, allowWS bool, httpsOnly bool) (string, error) {
 	return URLOrigin(u)
 }
 
+// ParseStrictHTTPURL validates one absolute HTTP(S) URL without credentials or ambiguous
+// control/whitespace characters. It is exported only for the trusted local worker's Fetch guard.
+func ParseStrictHTTPURL(raw string) (*url.URL, error) {
+	return parseStrictHTTPURL(raw)
+}
+
+// ParseStrictWebSocketURL validates one absolute WS(S) URL without credentials or ambiguous
+// control/whitespace characters. It is exported only for the trusted local worker's Fetch guard.
+func ParseStrictWebSocketURL(raw string) (*url.URL, error) {
+	return parseStrictURLForSchemes(raw, map[string]bool{"ws": true, "wss": true}, "ws/wss")
+}
+
 func parseStrictHTTPURL(raw string) (*url.URL, error) {
-	if strings.ContainsAny(raw, "\r\n\x00") {
-		return nil, errors.New("URL 含非法控制字符")
+	return parseStrictURLForSchemes(raw, map[string]bool{"http": true, "https": true}, "http/https")
+}
+
+func parseStrictURLForSchemes(raw string, allowed map[string]bool, label string) (*url.URL, error) {
+	if strings.ContainsAny(raw, " \t\r\n\x00") {
+		return nil, errors.New("URL 含非法空白或控制字符")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, err
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return nil, fmt.Errorf("仅允许 http/https 协议，拒绝 %q", u.Scheme)
+	if !allowed[scheme] {
+		return nil, fmt.Errorf("仅允许 %s 协议，拒绝 %q", label, u.Scheme)
 	}
 	if u.User != nil {
 		return nil, errors.New("URL 不允许包含用户名或密码")

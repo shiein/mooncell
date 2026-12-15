@@ -63,7 +63,7 @@
   - 补充 Worker 进程管理与协议替身单测。
   - **Commit 节点**：`feat(browserworker): implement Chromium pipe launcher, lifecycle cleanup, and live --check probe`
 
-- [ ] **M0.2 Worker CDP 会话控制器（画面推流 + 键鼠/中文输入 + 导航/多标签/原生控件处理）**
+- [x] **M0.2 Worker CDP 会话控制器（画面推流 + 键鼠/中文输入 + 导航/多标签/原生控件处理）**
   - 实现单会话多标签管理（`Target.setAutoAttach(waitForDebuggerOnStart=true, flatten=true)`、新建/激活/关闭标签、`target="_blank"`/`window.open` 保留 opener、超 `max_tabs` 明确提示、`Page.frameNavigated` 同步脱敏地址栏与前后退状态）。
   - 实现 `Fetch.enable` 请求阶段导航与子框架起源校验（拒绝非允许来源、用户凭据、内部协议及资源源作顶层页，每个暂停请求必须 continue/fail/超时取消；同时处理 `Fetch.authRequired` 主动取消 HTTP Basic/Digest 挑战并给工作台发提示，限频防死循环）。
   - 实现活动标签 `Page.startScreencast`（JPEG 80 起步，动态 ≤ 12fps，≤ 1920×1080）：解码 Base64 → 立即发 `Page.screencastFrameAck`（不在回调中阻塞网络写）→ 经 `FrameGate` 限流发帧；处理 `frameAck` 与隐藏页暂停/恢复重发首帧。

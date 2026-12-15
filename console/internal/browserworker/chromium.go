@@ -26,12 +26,15 @@ type ChromiumInstance struct {
 	UserDataDir string
 	Version     string
 
-	cmd    *exec.Cmd
-	cdp    *PipeCDPClient
-	waitCh chan error
+	cmd     *exec.Cmd
+	cdp     *PipeCDPClient
+	waitCh  chan struct{}
+	waitMu  sync.RWMutex
+	waitErr error
 
 	closeOnce sync.Once
 	closeErr  error
+	stderr    *limitedBuffer
 }
 
 // limitedBuffer bounds Chromium stderr retained for diagnostics.
@@ -181,10 +184,15 @@ func LaunchChromium(ctx context.Context, browserBin, workDir, sessionID string, 
 		PID:         cmd.Process.Pid,
 		UserDataDir: userDir,
 		cmd:         cmd,
-		waitCh:      make(chan error, 1),
+		waitCh:      make(chan struct{}),
+		stderr:      stderr,
 	}
 	go func() {
-		inst.waitCh <- cmd.Wait()
+		err := cmd.Wait()
+		inst.waitMu.Lock()
+		inst.waitErr = err
+		inst.waitMu.Unlock()
+		close(inst.waitCh)
 	}()
 
 	cdp := NewPipeCDPClient(cmdParentW, evtParentR, browserproto.MaxCDPPipeMessageBytes, eventHandler)
@@ -213,6 +221,15 @@ func LaunchChromium(ctx context.Context, browserBin, workDir, sessionID string, 
 	return inst, nil
 }
 
+// StderrDiagnostic returns bounded Chromium stderr for local operational diagnostics.
+// It must never be surfaced to end users or audit records as page/session content.
+func (b *ChromiumInstance) StderrDiagnostic() string {
+	if b == nil || b.stderr == nil {
+		return ""
+	}
+	return sanitizeChromiumStderr(b.stderr.String())
+}
+
 // CDP returns the private pipe client for this browser instance.
 func (b *ChromiumInstance) CDP() *PipeCDPClient {
 	if b == nil {
@@ -221,9 +238,17 @@ func (b *ChromiumInstance) CDP() *PipeCDPClient {
 	return b.cdp
 }
 
-// Done is closed when the browser process exits.
-func (b *ChromiumInstance) Done() <-chan error {
+// Done is closed when the browser process exits. It is a broadcast channel:
+// multiple watchers may wait simultaneously without consuming each other's result.
+func (b *ChromiumInstance) Done() <-chan struct{} {
 	return b.waitCh
+}
+
+// WaitError returns the process wait result after Done closes.
+func (b *ChromiumInstance) WaitError() error {
+	b.waitMu.RLock()
+	defer b.waitMu.RUnlock()
+	return b.waitErr
 }
 
 // Close first asks Chromium to exit through Browser.close, then escalates only to
@@ -264,22 +289,28 @@ func (b *ChromiumInstance) closeLocked(ctx context.Context) error {
 		waitTimeout = 300 * time.Millisecond
 	}
 
+	needForcedWait := false
 	select {
 	case <-b.waitCh:
 	case <-time.After(waitTimeout):
 		if err := KillProcessGroup(b.PID); err != nil {
 			errs = append(errs, "终止进程组失败: "+err.Error())
 		}
+		needForcedWait = true
+	case <-ctx.Done():
+		_ = KillProcessGroup(b.PID)
+		errs = append(errs, "关闭 Chromium 被取消: "+ctx.Err().Error())
+		needForcedWait = true
+	}
+	if needForcedWait {
+		// Even when the caller's context is cancelled, cmd.Wait must be given a bounded
+		// chance to reap the child; otherwise cleanup can race process teardown and leave
+		// unreaped children or half-written profile directories (§3.3).
 		select {
 		case <-b.waitCh:
 		case <-time.After(2 * time.Second):
 			errs = append(errs, "Chromium 进程 Wait 超时")
-		case <-ctx.Done():
-			errs = append(errs, "等待 Chromium 退出被取消: "+ctx.Err().Error())
 		}
-	case <-ctx.Done():
-		_ = KillProcessGroup(b.PID)
-		errs = append(errs, "关闭 Chromium 被取消: "+ctx.Err().Error())
 	}
 
 	if b.cdp != nil {

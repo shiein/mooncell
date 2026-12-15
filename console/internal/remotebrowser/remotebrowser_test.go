@@ -1,11 +1,14 @@
 package remotebrowser
 
 import (
+	"context"
 	"crypto/tls"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -244,7 +247,17 @@ func TestSessionManagerDrainIdempotencyAndSingleController(t *testing.T) {
 		t.Fatalf("expected ErrSessionConflict during active session, got %v", err)
 	}
 
+	cancelled := false
+	if !mgr.SetStartCancel(snap.ID, func() { cancelled = true }) {
+		t.Fatal("SetStartCancel must accept a starting session")
+	}
 	mgr.MarkReady(snap.ID)
+	if cancelled {
+		t.Fatal("startup cancel must not run merely because startup completed")
+	}
+	if mgr.SetStartCancel(snap.ID, func() { cancelled = true }) {
+		t.Fatal("SetStartCancel must reject a non-starting session")
+	}
 	if _, err := mgr.AttachController(p, snap.ID, "ctrl-1", nil); err != nil {
 		t.Fatalf("AttachController 1: %v", err)
 	}
@@ -264,5 +277,78 @@ func TestSessionManagerDrainIdempotencyAndSingleController(t *testing.T) {
 	// Reusing closed requestId MUST return ErrSessionConflict (§6).
 	if _, _, err := mgr.Reserve(p, site, "req-1", vp); !errors.Is(err, ErrSessionConflict) {
 		t.Fatalf("expected closed requestId conflict, got %v", err)
+	}
+}
+
+type fakeWorkerClient struct {
+	openErr    error
+	closeCalls chan string
+}
+
+func (f *fakeWorkerClient) ProbeSite(_ context.Context, site *CompiledSite) SiteStatus {
+	return SiteStatus{SiteID: site.Policy.ID, Connected: true, Capabilities: site.Capabilities}
+}
+func (f *fakeWorkerClient) OpenSession(context.Context, *CompiledSite, browserproto.OpenSessionPayload) (browserproto.OpenSessionResultPayload, error) {
+	return browserproto.OpenSessionResultPayload{}, f.openErr
+}
+func (f *fakeWorkerClient) SyncSession(context.Context, *CompiledSite, string) (browserproto.OpenSessionResultPayload, error) {
+	return browserproto.OpenSessionResultPayload{}, errors.New("not implemented")
+}
+func (f *fakeWorkerClient) CallSession(context.Context, *CompiledSite, string, browserproto.IPCKind, any) (json.RawMessage, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeWorkerClient) CloseSession(_ context.Context, _ *CompiledSite, workerSessionID string) error {
+	f.closeCalls <- workerSessionID
+	return nil
+}
+func (f *fakeWorkerClient) SubscribeSession(context.Context, *CompiledSite, string) (<-chan WorkerEvent, func(), error) {
+	return nil, nil, errors.New("not implemented")
+}
+func (f *fakeWorkerClient) Close() error { return nil }
+
+func TestCreateSessionOpenFailureClosesPossibleLateWorker(t *testing.T) {
+	db := openTestDB(t)
+	cat, err := CompileSites([]SitePolicy{sampleSite()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := NewOriginGuard("https://mooncell.example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	fake := &fakeWorkerClient{
+		openErr:    errors.New("simulated client-side open timeout"),
+		closeCalls: make(chan string, 1),
+	}
+	svc := &Service{
+		db:          db,
+		cfg:         cfg,
+		catalog:     cat,
+		originGuard: guard,
+		sessions:    NewSessionManager(cfg),
+		worker:      fake,
+	}
+	body := `{"siteId":"oa","requestId":"req-open-failure","viewport":{"width":800,"height":600}}`
+	req := httptest.NewRequest(http.MethodPost, "https://mooncell.example.invalid/api/remote-browser/sessions", strings.NewReader(body))
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set("Origin", "https://mooncell.example.invalid")
+	req = WithSession(req, 1, "admin", "admin", "lease-open-failure")
+	rec := httptest.NewRecorder()
+	svc.handleCreateSession(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unexpected status %d body=%s", rec.Code, rec.Body.String())
+	}
+	select {
+	case workerID := <-fake.closeCalls:
+		if !strings.HasPrefix(workerID, "ws_") {
+			t.Fatalf("unexpected worker session id %q", workerID)
+		}
+	default:
+		t.Fatal("open failure did not issue best-effort worker close")
+	}
+	if got := len(svc.sessions.CollectMatching("test", func(*Session) bool { return true })); got != 0 {
+		t.Fatalf("quota slot was not released after close ownership completed: %d", got)
 	}
 }

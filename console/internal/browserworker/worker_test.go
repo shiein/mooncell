@@ -3,6 +3,7 @@ package browserworker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"mooncell/console/internal/browserproto"
+	"mooncell/console/internal/remotebrowser"
 )
 
 func TestLaunchArgsGuardrails(t *testing.T) {
@@ -171,8 +173,12 @@ func TestFrameGateBoundedDropAndEpochFence(t *testing.T) {
 		t.Fatalf("unexpected metrics: %+v", m)
 	}
 
+	// Wrong tab or sequence must not release the bounded in-flight slot.
+	if next, ok := g.Ack("wrong-tab", 1, 1); ok || next != nil {
+		t.Fatal("frameAck with wrong tab must be ignored")
+	}
 	// Ack for f1 must dispatch f3 (not f2).
-	next, ok := g.Ack(1, 1)
+	next, ok := g.Ack("t1", 1, 1)
 	if !ok || next.Header.Seq != 3 || next.Payload[0] != 3 {
 		t.Fatalf("expected candidate f3 on ack, got ok=%v next=%+v", ok, next)
 	}
@@ -182,7 +188,7 @@ func TestFrameGateBoundedDropAndEpochFence(t *testing.T) {
 	if ep != 2 {
 		t.Fatalf("expected epoch 2, got %d", ep)
 	}
-	if next, ok := g.Ack(1, 3); ok || next != nil {
+	if next, ok := g.Ack("t1", 1, 3); ok || next != nil {
 		t.Fatal("stale epoch ack must be ignored")
 	}
 }
@@ -220,5 +226,35 @@ func TestResidualSessionDirsIgnoresCheckArtifacts(t *testing.T) {
 		if filepath.Base(p) == "check-artifacts" || filepath.Base(p) == "unrelated" {
 			t.Fatalf("unexpected residual path %s", p)
 		}
+	}
+}
+
+func TestPendingScreencastFrameIsDroppedAfterTabSwitch(t *testing.T) {
+	ctl := &sessionController{
+		activeTabID: "t2",
+		frameGate:   NewFrameGate(),
+	}
+	ctl.pendingFrame = &pendingScreencastFrame{tabID: "t1", codec: browserproto.CodecJPEG, width: 10, height: 10, payload: []byte{1}}
+	ctl.flushPendingFrame()
+	if m := ctl.frameGate.Metrics(); m.SentFrames != 0 {
+		t.Fatalf("stale pending frame reached FrameGate: %+v", m)
+	}
+}
+
+func TestSanitizeWorkerErrorRedactsHostPathsAndCDPMethods(t *testing.T) {
+	loaded := &LoadedConfig{
+		Worker: WorkerConfig{BrowserBin: "/opt/browser/chromium", WorkDir: "/var/lib/mooncell-browser/oa"},
+		Site:   &remotebrowser.CompiledSite{Policy: remotebrowser.SitePolicy{Socket: "/run/mooncell/oa.sock"}},
+	}
+	err := fmt.Errorf("启动失败: open /opt/browser/chromium; next /tmp/private-state; Page.navigate invalid --user-data-dir=/tmp/private-state")
+	out := sanitizeWorkerError(err, loaded)
+	for _, forbidden := range []string{"/opt/browser", "/tmp/private-state", "Page.navigate", "--user-data-dir"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("sanitized error leaks %q: %q", forbidden, out)
+		}
+	}
+	originErr := fmt.Errorf("导航来源 http://oa.example.test/abc 不在允许范围内")
+	if got := sanitizeWorkerError(originErr, loaded); !strings.Contains(got, "http://oa.example.test/abc") {
+		t.Fatalf("sanitizer must not destroy validation origin context: %q", got)
 	}
 }

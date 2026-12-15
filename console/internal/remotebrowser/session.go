@@ -88,14 +88,14 @@ type revokeKey struct {
 // SessionManager enforces quotas, idempotency, single-controller attachment,
 // revoke fences, and atomic self-update draining under one lock (§5.3 / §5.4).
 type SessionManager struct {
-	mu                 sync.Mutex
-	cfg                Config
-	draining           bool
-	sessions           map[string]*Session
-	idempotency        map[string]idempotencyRecord
-	revokingUserSites  map[revokeKey]int
-	revokingUsers      map[int64]int
-	nowFn              func() time.Time
+	mu                sync.Mutex
+	cfg               Config
+	draining          bool
+	sessions          map[string]*Session
+	idempotency       map[string]idempotencyRecord
+	revokingUserSites map[revokeKey]int
+	revokingUsers     map[int64]int
+	nowFn             func() time.Time
 }
 
 // NewSessionManager creates a SessionManager configured with cfg.
@@ -233,6 +233,20 @@ func (m *SessionManager) Reserve(p Principal, site *CompiledSite, requestID stri
 	return snapshotOf(sess), false, nil
 }
 
+// SetStartCancel registers cancellation for an in-flight Worker open operation.
+// MarkClosing invokes it outside the manager lock; the Worker-side close request still
+// remains authoritative because client context cancellation cannot cross Unix IPC by itself.
+func (m *SessionManager) SetStartCancel(sessionID string, cancel func()) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.State != StateStarting || cancel == nil {
+		return false
+	}
+	s.cancelStart = cancel
+	return true
+}
+
 // MarkReady transitions a starting session to detached (ready for controller attachment).
 func (m *SessionManager) MarkReady(sessionID string) (SessionSnapshot, bool) {
 	m.mu.Lock()
@@ -244,6 +258,7 @@ func (m *SessionManager) MarkReady(sessionID string) (SessionSnapshot, bool) {
 	now := m.now()
 	s.State = StateDetached
 	s.DetachedAt = now
+	s.cancelStart = nil
 	return snapshotOf(s), true
 }
 

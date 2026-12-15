@@ -155,6 +155,129 @@ func (c *PipeCDPClient) Call(ctx context.Context, sessionID, method string, para
 	}
 }
 
+// Send writes one CDP command without registering or waiting for its response.
+// It is used only for high-frequency input dispatch whose result is not meaningful:
+// modal JavaScript dialogs may legitimately delay input responses, and the multiplexed
+// IPC control plane must not wait behind them. Writes still occur synchronously under
+// the pipe-wide write mutex, preserving the caller's input ordering.
+func (c *PipeCDPClient) Send(sessionID, method string, params any) error {
+	payload, err := json.Marshal(cdpRequest{
+		ID:        c.nextID.Add(1),
+		SessionID: sessionID,
+		Method:    method,
+		Params:    params,
+	})
+	if err != nil {
+		return err
+	}
+	if len(payload)+1 > c.maxBytes {
+		return fmt.Errorf("cdp request %s size %d exceeds pipe limit %d", method, len(payload), c.maxBytes)
+	}
+	c.mu.Lock()
+	if c.closed {
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return err
+	}
+	c.mu.Unlock()
+	c.writeMu.Lock()
+	_, werr := c.cmdWriter.Write(append(payload, 0))
+	c.writeMu.Unlock()
+	if werr != nil {
+		return fmt.Errorf("cdp pipe write %s: %w", method, werr)
+	}
+	return nil
+}
+
+// CDPCommand is one method invocation in an ordered batch.
+type CDPCommand struct {
+	Method string
+	Params any
+}
+
+// CallBatch writes a sequence of commands in the exact slice order, then waits for
+// every response. This is required for targets paused by waitForDebuggerOnStart:
+// Chromium may not answer setup commands until Runtime.runIfWaitingForDebugger has
+// also been written, so awaiting each command sequentially can deadlock startup.
+func (c *PipeCDPClient) CallBatch(ctx context.Context, sessionID string, commands []CDPCommand) ([]json.RawMessage, error) {
+	if len(commands) == 0 {
+		return nil, nil
+	}
+	type pendingCall struct {
+		id int64
+		ch chan cdpCallResult
+	}
+	pending := make([]pendingCall, 0, len(commands))
+	payloads := make([][]byte, 0, len(commands))
+	for _, cmd := range commands {
+		if cmd.Method == "" {
+			return nil, errors.New("empty cdp method in batch")
+		}
+		id := c.nextID.Add(1)
+		payload, err := json.Marshal(cdpRequest{ID: id, SessionID: sessionID, Method: cmd.Method, Params: cmd.Params})
+		if err != nil {
+			return nil, err
+		}
+		if len(payload)+1 > c.maxBytes {
+			return nil, fmt.Errorf("cdp request %s size %d exceeds pipe limit %d", cmd.Method, len(payload), c.maxBytes)
+		}
+		ch := make(chan cdpCallResult, 1)
+		c.mu.Lock()
+		if c.closed {
+			err := c.closedErrLocked()
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.pending[id] = ch
+		c.mu.Unlock()
+		pending = append(pending, pendingCall{id: id, ch: ch})
+		payloads = append(payloads, payload)
+	}
+	cleanup := func() {
+		c.mu.Lock()
+		for _, p := range pending {
+			delete(c.pending, p.id)
+		}
+		c.mu.Unlock()
+	}
+
+	c.writeMu.Lock()
+	var writeErr error
+	for i, payload := range payloads {
+		if _, err := c.cmdWriter.Write(append(payload, 0)); err != nil {
+			writeErr = fmt.Errorf("cdp pipe write %s: %w", commands[i].Method, err)
+			break
+		}
+	}
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		cleanup()
+		return nil, writeErr
+	}
+
+	results := make([]json.RawMessage, len(commands))
+	var firstErr error
+	for i, p := range pending {
+		select {
+		case res := <-p.ch:
+			results[i] = res.result
+			if res.err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", commands[i].Method, res.err)
+			}
+		case <-ctx.Done():
+			cleanup()
+			return nil, ctx.Err()
+		case <-c.closeCh:
+			cleanup()
+			c.mu.Lock()
+			err := c.closedErrLocked()
+			c.mu.Unlock()
+			return nil, err
+		}
+	}
+	return results, firstErr
+}
+
 // Done returns a channel closed when the CDP pipe reader exits.
 func (c *PipeCDPClient) Done() <-chan struct{} {
 	return c.closeCh

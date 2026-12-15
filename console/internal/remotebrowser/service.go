@@ -268,7 +268,7 @@ func (s *Service) InvalidateUserSite(userID int64, siteID string) {
 
 func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) {
 	if site, ok := s.catalog.Get(snap.SiteID); ok && s.worker != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_ = s.worker.CloseSession(ctx, site, snap.WorkerSessionID)
 		cancel()
 	}
@@ -528,14 +528,24 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	startCtx, cancel := context.WithTimeout(r.Context(), time.Duration(s.cfg.StartupTimeoutSeconds)*time.Second)
 	defer cancel()
-	if err := s.worker.OpenSession(startCtx, site, browserproto.OpenSessionPayload{
+	if !s.sessions.SetStartCancel(snap.ID, cancel) {
+		WriteError(w, http.StatusConflict, browserproto.CodeSessionConflict, "会话已被取消", false)
+		return
+	}
+	if _, err := s.worker.OpenSession(startCtx, site, browserproto.OpenSessionPayload{
 		WorkerSessionID: snap.WorkerSessionID,
 		TraceID:         snap.TraceID,
 		Viewport:        body.Viewport,
 		MaxTabs:         s.cfg.MaxTabs,
 		LeaseTTLSeconds: s.cfg.IdleTimeoutMinutes * 60,
 	}); err != nil {
-		s.sessions.Release(snap.ID)
+		// Client-side timeout/cancellation does not propagate through the Unix IPC call by
+		// itself: the Worker may still be in asynchronous Chromium startup. Take close
+		// ownership through MarkClosing; the winner waits for Worker cleanup before Release,
+		// while concurrent revocation/user-close finalizers remain the sole owner if they won first.
+		if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "startup_failed"); transitioned {
+			s.finalizeSessionClose(closingSnap, "创建失败回收")
+		}
 		_ = WriteAudit(s.db, AuditEntry{
 			User:    p.Username,
 			Action:  "远程浏览器·创建失败",
@@ -599,13 +609,13 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 // handleSessionStream upgrades GET /api/remote-browser/sessions/{id}/stream to WSS.
 // TODO(devin)[M0/M1]:
-//   1. Validate Origin (isWS=true), session ownership, and AttachController (409 on conflict).
-//   2. Accept WebSocket via coder/websocket with Subprotocols: []string{browserproto.WSSubprotocol},
-//      CompressionMode: websocket.CompressionDisabled, InsecureSkipVerify: true (Origin already verified).
-//   3. Bridge JSON control messages (with strict DecodeStrictJSON + 64 KiB cap + rate limits + single writer)
-//      and binary screencast frames (<= 8 MiB) to/from the site's Worker.
-//   4. Throttle touchSession(p.LeaseID) ONLY on accepted real user input/navigation/continue (§5.4).
-//   5. On disconnect, DetachController and retain session up to reconnect_seconds.
+//  1. Validate Origin (isWS=true), session ownership, and AttachController (409 on conflict).
+//  2. Accept WebSocket via coder/websocket with Subprotocols: []string{browserproto.WSSubprotocol},
+//     CompressionMode: websocket.CompressionDisabled, InsecureSkipVerify: true (Origin already verified).
+//  3. Bridge JSON control messages (with strict DecodeStrictJSON + 64 KiB cap + rate limits + single writer)
+//     and binary screencast frames (<= 8 MiB) to/from the site's Worker.
+//  4. Throttle touchSession(p.LeaseID) ONLY on accepted real user input/navigation/continue (§5.4).
+//  5. On disconnect, DetachController and retain session up to reconnect_seconds.
 func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	p, ok := PrincipalFromContext(r)
 	if !ok {

@@ -35,7 +35,7 @@ const (
 
 	// MaxIPCMessageBytes caps a single Unix-socket IPC envelope between Console and Worker.
 	// Must accommodate a full 8 MiB image frame plus metadata.
-	MaxIPCMessageBytes = 10 << 20 // 10 MiB
+	MaxIPCMessageBytes = 12 << 20 // 12 MiB
 
 	// MaxCDPPipeMessageBytes caps a single NUL-delimited CDP message over fd 3/4.
 	// Must accommodate Base64-encoded Page.screencastFrame (~4/3 of 8 MiB) plus metadata (§3.3).
