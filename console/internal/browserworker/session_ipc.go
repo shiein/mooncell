@@ -154,6 +154,11 @@ func (c *sessionController) handleInput(p browserproto.InputPayload) error {
 			"modifiers":             p.Modifiers,
 			"autoRepeat":            p.AutoRepeat,
 		}
+		if typ == "keyDown" || typ == "rawKeyDown" {
+			if commands := macEditingCommands(p.Code, p.Modifiers); len(commands) > 0 {
+				params["commands"] = commands
+			}
+		}
 		if typ == "keyDown" && p.Text != "" {
 			params["text"] = p.Text
 		}
