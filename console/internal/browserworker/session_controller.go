@@ -96,6 +96,7 @@ type sessionController struct {
 	byTargetID       map[string]*sessionTab
 	byCDPSession     map[string]*sessionTab
 	activeTabID      string
+	zoom             float64
 	nextTabSeq       int
 	nextDialogSeq    int
 	dialogs          map[string]*sessionTab
@@ -170,6 +171,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		frameGate:      NewFrameGate(),
 		maxTabs:        req.MaxTabs,
 		viewport:       req.Viewport,
+		zoom:           1,
 		tabs:           make(map[string]*sessionTab),
 		byTargetID:     make(map[string]*sessionTab),
 		byCDPSession:   make(map[string]*sessionTab),
@@ -195,7 +197,13 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 	}
 
 	if _, err := c.cdp.Call(ctx, "", "Fetch.enable", map[string]any{
-		"patterns":           []any{map[string]any{"urlPattern": "*", "requestStage": "Request"}},
+		// Redirect responses are not re-emitted as ordinary request-stage pauses on all
+		// supported Chromium builds. Intercept response stages as well so a redirect target
+		// is validated before Chromium is allowed to follow it.
+		"patterns": []any{
+			map[string]any{"urlPattern": "*", "requestStage": "Request"},
+			map[string]any{"urlPattern": "*", "requestStage": "Response"},
+		},
 		"handleAuthRequests": true,
 	}); err != nil {
 		return cleanup(fmt.Errorf("Fetch.enable 失败: %w", err))
@@ -554,7 +562,7 @@ func (c *sessionController) emitClosed(reason string) {
 
 // activateTab makes one existing page target the sole screencast source, advances
 // the frame epoch, and emits updated tab state. CDP calls happen outside c.mu.
-func (c *sessionController) activateTab(tab *sessionTab) error {
+func (c *sessionController) activateTab(tab *sessionTab, captureStatic bool) error {
 	c.activationMu.Lock()
 	defer c.activationMu.Unlock()
 	if tab == nil {
@@ -576,14 +584,37 @@ func (c *sessionController) activateTab(tab *sessionTab) error {
 		return err
 	}
 	c.mu.Lock()
+	viewport := c.viewport
+	zoom := c.zoom
+	c.mu.Unlock()
+	if !already {
+		applyCtx, applyCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err = c.applyViewportAndZoom(applyCtx, tab, viewport, zoom)
+		applyCancel()
+		if err != nil {
+			return err
+		}
+	}
+	// Pause/resume sets streamPaused before taking screencastMu. Re-check only after
+	// winning the same mutex; that makes the activation-versus-pause ordering deterministic.
+	c.screencastMu.Lock()
+	c.mu.Lock()
 	paused := c.streamPaused
 	c.mu.Unlock()
-	c.screencastMu.Lock()
 	if !already && previous != nil && previous != tab {
 		c.stopScreencastLocked(previous)
 	}
 	c.frameGate.AdvanceEpoch()
 	if !paused {
+		if captureStatic {
+			// A pre-existing static background tab may produce no damage when screencast
+			// restarts. Newly attached tabs deliberately skip this capture: their first
+			// navigation may still be resuming, and captureScreenshot can wait for a
+			// compositor state that does not exist yet.
+			if err := c.captureStaticKeyframe(tab); err != nil {
+				c.emitError(browserproto.CodeRuntimeUnavailable, "切换静态首帧捕获失败")
+			}
+		}
 		if err := c.startScreencastLocked(tab); err != nil {
 			c.screencastMu.Unlock()
 			return err

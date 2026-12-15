@@ -3,13 +3,9 @@
 package browserworker
 
 import (
-	"fmt"
-	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"runtime"
-	"strconv"
 	"syscall"
 )
 
@@ -31,24 +27,6 @@ func KillProcessGroup(pid int) error {
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return nil
-}
-
-// VerifyConsolePeerUID fails closed on non-Linux hosts; Linux implementation uses SO_PEERCRED (§2.1 / §4).
-func VerifyConsolePeerUID(_ *net.UnixConn, _ uint32) error {
-	return fmt.Errorf("SO_PEERCRED peer verification requires Linux (current OS: %s)", runtime.GOOS)
-}
-
-// LookupUID resolves an OS username to its numeric UID.
-func LookupUID(username string) (uint32, error) {
-	u, err := user.Lookup(username)
-	if err != nil {
-		return 0, fmt.Errorf("lookup user %q: %w", username, err)
-	}
-	uid, err := strconv.ParseUint(u.Uid, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("parse uid %q: %w", u.Uid, err)
-	}
-	return uint32(uid), nil
 }
 
 // HostDiagnostics captures basic non-Linux dev-host diagnostics.

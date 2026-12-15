@@ -678,6 +678,34 @@ func TestSessionControllerLiveScreencastBackpressureAndResize(t *testing.T) {
 	if hdr.Width != 640 || hdr.Height != 400 {
 		t.Fatalf("unexpected post-resize frame dimensions: %+v", hdr)
 	}
+
+	// A tab that already existed before the resize must not keep the stale launch-time
+	// viewport when it becomes active again (§7.2 / §7.3).
+	firstTabID := initial.ActiveTabID
+	if err := ctl.handleTab(browserproto.TabControlPayload{Action: "new", Epoch: ctl.frameGate.Epoch()}); err != nil {
+		t.Fatalf("create pre-existing inactive tab: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "second tab active", func() bool {
+		out := ctl.syncResult()
+		return len(out.Tabs) == 2 && out.ActiveTabID != firstTabID
+	})
+	secondTabID := ctl.syncResult().ActiveTabID
+	if err := ctl.handleTab(browserproto.TabControlPayload{Action: "activate", TabID: firstTabID, Epoch: ctl.frameGate.Epoch()}); err != nil {
+		t.Fatalf("reactivate first tab before resize: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "first tab active before resize", func() bool {
+		return ctl.syncResult().ActiveTabID == firstTabID
+	})
+	if err := ctl.handleResize(browserproto.ResizePayload{Epoch: ctl.frameGate.Epoch(), Viewport: browserproto.Viewport{Width: 640, Height: 400}}); err != nil {
+		t.Fatalf("resize first tab before tab switch: %v", err)
+	}
+	if err := ctl.handleTab(browserproto.TabControlPayload{Action: "activate", TabID: secondTabID, Epoch: ctl.frameGate.Epoch()}); err != nil {
+		t.Fatalf("activate pre-existing second tab after resize: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "resized frame on reactivated pre-existing tab", func() bool {
+		hdr, err := sink.frameAt(sink.frameCount() - 1)
+		return err == nil && hdr.TabID == secondTabID && hdr.Width == 640 && hdr.Height == 400
+	})
 }
 
 func TestSessionControllerLiveManualNewTabAndLimit(t *testing.T) {

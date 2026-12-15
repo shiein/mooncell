@@ -61,6 +61,7 @@ type SessionSnapshot struct {
 	Recoverable     bool
 	HasController   bool
 	IdleDeadline    time.Time
+	Viewport        browserproto.Viewport
 }
 
 var (
@@ -247,6 +248,35 @@ func (m *SessionManager) SetStartCancel(sessionID string, cancel func()) bool {
 	return true
 }
 
+// TouchActivity records accepted real user activity and slides the browser-session
+// idle deadline. Passive frames, frame acknowledgements, and application-level pings
+// must never call this method; only validated input/navigation/continue commands may.
+func (m *SessionManager) TouchActivity(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.State == StateClosing || s.State == StateClosed {
+		return false
+	}
+	now := m.now()
+	s.LastActivityAt = now
+	s.IdleDeadline = now.Add(time.Duration(m.cfg.IdleTimeoutMinutes) * time.Minute)
+	return true
+}
+
+// UpdateViewport records the last accepted remote viewport so a reconnecting controller
+// receives the actual worker geometry rather than the original launch-time size.
+func (m *SessionManager) UpdateViewport(sessionID string, viewport browserproto.Viewport) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.State == StateClosing || s.State == StateClosed {
+		return false
+	}
+	s.Viewport = viewport
+	return true
+}
+
 // MarkReady transitions a starting session to detached (ready for controller attachment).
 func (m *SessionManager) MarkReady(sessionID string) (SessionSnapshot, bool) {
 	m.mu.Lock()
@@ -306,12 +336,14 @@ func (m *SessionManager) AttachController(p Principal, sessionID, controllerID s
 }
 
 // DetachController releases the active controller and enters StateDetached for reconnect_seconds (§5.4).
-func (m *SessionManager) DetachController(sessionID, controllerID string) {
+// It reports whether the caller still owned the controller; session close paths that already
+// cleared ownership return false so transport cleanup does not issue redundant worker commands.
+func (m *SessionManager) DetachController(sessionID, controllerID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[sessionID]
 	if !ok || s.ControllerID != controllerID {
-		return
+		return false
 	}
 	s.HasController = false
 	s.ControllerID = ""
@@ -320,6 +352,7 @@ func (m *SessionManager) DetachController(sessionID, controllerID string) {
 		s.State = StateDetached
 		s.DetachedAt = m.now()
 	}
+	return true
 }
 
 // MarkClosing transitions sessionID to StateClosing and triggers any active stream/start cancellation.
@@ -413,5 +446,6 @@ func snapshotOf(s *Session) SessionSnapshot {
 		Recoverable:     s.State == StateDetached && !s.HasController,
 		HasController:   s.HasController,
 		IdleDeadline:    s.IdleDeadline,
+		Viewport:        s.Viewport,
 	}
 }

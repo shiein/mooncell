@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>隔离 OA 验收页</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f5ef;color:#25211a;font-size:14px}
+  #banner{position:absolute;left:0;top:0;width:800px;height:30px;background:#204f8f;color:white;line-height:30px;padding-left:20px;box-sizing:border-box;font-weight:600}
+  .label{position:absolute;font-size:12px;color:#5a5244}
+  input,select,textarea,button{font:inherit}
+  #nameInput{position:absolute;left:20px;top:48px;width:240px;height:28px}
+  #memoInput{position:absolute;left:280px;top:48px;width:240px;height:52px;resize:none}
+  #nativeSelect{position:absolute;left:20px;top:126px;width:150px;height:28px}
+  #dateInput{position:absolute;left:190px;top:126px;width:150px;height:28px}
+  #contextZone{position:absolute;left:360px;top:112px;width:180px;height:52px;border:1px solid #9b875f;background:#fff8df;line-height:52px;text-align:center;user-select:none}
+  #contextMenu{position:absolute;left:372px;top:164px;width:120px;background:white;border:1px solid #666;box-shadow:0 3px 12px rgba(0,0,0,.22);display:none;z-index:5}
+  #contextMenu div{padding:6px 10px}
+  #tableFilter{position:absolute;left:20px;top:184px;width:220px;height:26px}
+  #approvalTable{position:absolute;left:20px;top:220px;border-collapse:collapse;width:520px;background:white}
+  #approvalTable th,#approvalTable td{border:1px solid #b9b2a4;padding:5px 8px;font-size:13px;text-align:left}
+  #alertBtn{position:absolute;left:20px;top:365px;width:100px;height:30px}
+  #printBtn{position:absolute;left:136px;top:365px;width:110px;height:30px}
+  #popupLink{position:absolute;left:264px;top:370px;width:110px;height:24px;display:block;color:#0b56b3}
+  #authLink{position:absolute;left:390px;top:370px;width:110px;height:24px;display:block;color:#0b56b3}
+  #redirectLink{position:absolute;left:514px;top:370px;width:110px;height:24px;display:block;color:#a33b20}
+  #submitBtn{position:absolute;left:640px;top:365px;width:100px;height:30px}
+  #wsStatus{position:absolute;left:20px;top:420px;width:520px;height:24px;color:#315f35}
+  #resultLog{position:absolute;left:20px;top:452px;width:740px;height:126px;overflow:auto;background:#fff;border:1px solid #cfc7b7;padding:6px;box-sizing:border-box;font-family:Menlo,monospace;font-size:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="banner">隔离 OA 验收页 · 审批中心</div>
+<div class="label" style="left:20px;top:34px">申请人</div>
+<input id="nameInput" autocomplete="off" placeholder="输入中文姓名">
+<div class="label" style="left:280px;top:34px">审批意见</div>
+<textarea id="memoInput" placeholder="输入中文审批意见"></textarea>
+<div class="label" style="left:20px;top:110px">原生下拉</div>
+<select id="nativeSelect">
+  <option value="draft">草稿</option>
+  <option value="dept">部门审批</option>
+  <option value="finance">财务复核</option>
+</select>
+<div class="label" style="left:190px;top:110px">原生日期</div>
+<input id="dateInput" type="date" value="2026-02-09">
+<div id="contextZone">右键区域</div>
+<div id="contextMenu"><div>审批操作</div><div>复制摘要</div></div>
+<input id="tableFilter" placeholder="筛选表格：输入 上海 或 北京">
+<table id="approvalTable">
+  <thead><tr><th>单号</th><th>城市</th><th>金额</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>OA-1001</td><td>上海</td><td>¥1,234.50</td><td>待审批</td></tr>
+    <tr><td>OA-1002</td><td>北京</td><td>¥8,000.00</td><td>财务复核</td></tr>
+    <tr><td>OA-1003</td><td>上海</td><td>¥320.00</td><td>已归档</td></tr>
+  </tbody>
+</table>
+<button id="alertBtn">审批提醒</button>
+<button id="printBtn">打印审批单</button>
+<a id="popupLink" href="/detail?ticket=OA-1001&secret=hidden" target="_blank" rel="noopener">详情新标签</a>
+<a id="authLink" href="/basic">401 认证页</a>
+<a id="redirectLink" href="/redirect-cross">跨站重定向</a>
+<button id="submitBtn">提交表单</button>
+<div id="wsStatus">WebSocket：连接中</div>
+<div id="resultLog"></div>
+<script>
+(function(){
+  function log(text){
+    var el=document.getElementById('resultLog');
+    el.textContent += text + '\n';
+    el.scrollTop = el.scrollHeight;
+  }
+  function send(kind, data){
+    var payload=JSON.stringify({kind:kind,data:data||{},at:Date.now()});
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/telemetry', new Blob([payload],{type:'application/json'}));
+    } else {
+      fetch('/telemetry',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,credentials:'omit'}).catch(function(){});
+    }
+  }
+  window.oaLog=log;
+  window.oaSend=send;
+  (function(){
+    var el=document.getElementById('resultLog');
+    var filler=[];
+    for(var i=1;i<=40;i++) filler.push('审计滚动填充行 '+i);
+    el.textContent += filler.join('\n') + '\n';
+    var lastWheelAt=0;
+    el.addEventListener('wheel',function(){lastWheelAt=Date.now();});
+    el.addEventListener('scroll',function(){
+      if(Date.now()-lastWheelAt<300 && el.scrollTop>0) send('result-wheel-scroll',{top:el.scrollTop});
+    });
+  })();
+  send('page-loaded',{title:document.title});
+  document.getElementById('nameInput').addEventListener('input',function(e){send('name-input',{value:e.target.value});log('申请人='+e.target.value);});
+  document.getElementById('memoInput').addEventListener('input',function(e){send('memo-input',{value:e.target.value});log('审批意见='+e.target.value);});
+  document.getElementById('nativeSelect').addEventListener('change',function(e){send('select-change',{value:e.target.value,open:!!(e.target.matches && e.target.matches(':open'))});log('下拉='+e.target.value);});
+  document.getElementById('nativeSelect').addEventListener('click',function(e){send('select-click',{open:!!(e.target.matches && e.target.matches(':open'))});});
+  document.getElementById('dateInput').addEventListener('change',function(e){send('date-change',{value:e.target.value,open:!!(e.target.matches && e.target.matches(':open'))});log('日期='+e.target.value);});
+  document.getElementById('dateInput').addEventListener('click',function(e){send('date-click',{open:!!(e.target.matches && e.target.matches(':open'))});});
+  document.getElementById('contextZone').addEventListener('contextmenu',function(e){
+    e.preventDefault();
+    document.getElementById('contextMenu').style.display='block';
+    send('context-menu',{x:e.clientX,y:e.clientY});
+    log('右键菜单已打开');
+  });
+  document.getElementById('tableFilter').addEventListener('input',function(e){
+    var q=e.target.value;
+    var rows=document.querySelectorAll('#approvalTable tbody tr'), visible=0;
+    rows.forEach(function(row){
+      var show=!q || row.textContent.indexOf(q)>=0;
+      row.style.display=show?'':'none';
+      if(show)visible++;
+    });
+    send('table-filter',{query:q,visible:visible});
+    log('筛选='+q+' 行数='+visible);
+  });
+  document.getElementById('alertBtn').addEventListener('click',function(){
+    send('alert-click',{});
+    alert('审批金额 ¥1,234.50，请确认。');
+    send('alert-returned',{});
+  });
+  document.getElementById('printBtn').addEventListener('click',function(){
+    send('print-click',{});
+    window.print();
+  });
+  document.getElementById('submitBtn').addEventListener('click',function(){
+    send('form-submit',{name:document.getElementById('nameInput').value,memo:document.getElementById('memoInput').value});
+    log('表单已提交');
+  });
+  document.getElementById('popupLink').addEventListener('click',function(){send('popup-click',{});});
+  document.getElementById('authLink').addEventListener('click',function(){send('auth-click',{});});
+  document.getElementById('redirectLink').addEventListener('click',function(){send('redirect-click',{});});
+  try {
+    var wsURL=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws';
+    var ws=new WebSocket(wsURL);
+    ws.onopen=function(){
+      document.getElementById('wsStatus').textContent='WebSocket：已连接，等待回声';
+      ws.send('oa-ping');
+    };
+    ws.onmessage=function(ev){
+      document.getElementById('wsStatus').textContent='WebSocket：'+ev.data;
+      send('ws-echo',{text:ev.data});
+      log('WS回声='+ev.data);
+    };
+    ws.onerror=function(){document.getElementById('wsStatus').textContent='WebSocket：错误';send('ws-error',{});};
+    ws.onclose=function(){document.getElementById('wsStatus').textContent='WebSocket：已关闭';};
+  } catch (err) {
+    document.getElementById('wsStatus').textContent='WebSocket：创建失败';
+    send('ws-error',{message:String(err)});
+  }
+})();
+</script>
+</body>
+</html>

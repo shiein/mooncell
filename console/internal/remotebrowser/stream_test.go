@@ -1,0 +1,588 @@
+package remotebrowser
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"mooncell/console/internal/browserproto"
+)
+
+type streamWorkerCall struct {
+	Kind    browserproto.IPCKind
+	Payload json.RawMessage
+}
+
+type streamFakeWorker struct {
+	mu         sync.Mutex
+	events     chan WorkerEvent
+	calls      []streamWorkerCall
+	syncResult browserproto.OpenSessionResultPayload
+	closeCalls chan string
+	subscribeN int
+}
+
+func newStreamFakeWorker() *streamFakeWorker {
+	return &streamFakeWorker{
+		events:     make(chan WorkerEvent, 32),
+		closeCalls: make(chan string, 4),
+		syncResult: browserproto.OpenSessionResultPayload{
+			Epoch:       2,
+			ActiveTabID: "t1",
+			Tabs: []browserproto.TabState{{
+				TabID: "t1", Title: "办公系统", DisplayURL: "https://oa.example.invalid/", Active: true,
+			}},
+		},
+	}
+}
+
+func (f *streamFakeWorker) ProbeSite(_ context.Context, site *CompiledSite) SiteStatus {
+	return SiteStatus{SiteID: site.Policy.ID, Connected: true, Capabilities: site.Capabilities}
+}
+func (f *streamFakeWorker) OpenSession(context.Context, *CompiledSite, browserproto.OpenSessionPayload) (browserproto.OpenSessionResultPayload, error) {
+	return f.syncResult, nil
+}
+func (f *streamFakeWorker) SyncSession(context.Context, *CompiledSite, string) (browserproto.OpenSessionResultPayload, error) {
+	return f.syncResult, nil
+}
+func (f *streamFakeWorker) CallSession(_ context.Context, _ *CompiledSite, _ string, kind browserproto.IPCKind, payload any) (json.RawMessage, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.calls = append(f.calls, streamWorkerCall{Kind: kind, Payload: raw})
+	f.mu.Unlock()
+	return nil, nil
+}
+func (f *streamFakeWorker) CloseSession(_ context.Context, _ *CompiledSite, workerSessionID string) error {
+	f.closeCalls <- workerSessionID
+	return nil
+}
+func (f *streamFakeWorker) SubscribeSession(context.Context, *CompiledSite, string) (<-chan WorkerEvent, func(), error) {
+	f.mu.Lock()
+	f.subscribeN++
+	f.mu.Unlock()
+	return f.events, func() {}, nil
+}
+func (f *streamFakeWorker) Close() error { return nil }
+
+func (f *streamFakeWorker) callKinds() []browserproto.IPCKind {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]browserproto.IPCKind, len(f.calls))
+	for i, c := range f.calls {
+		out[i] = c.Kind
+	}
+	return out
+}
+
+func (f *streamFakeWorker) streamControlCount(paused bool) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, c := range f.calls {
+		if c.Kind != browserproto.IPCStreamControl {
+			continue
+		}
+		var payload browserproto.StreamControlPayload
+		if err := browserproto.DecodeStrictJSON(c.Payload, &payload); err == nil && payload.Paused == paused {
+			count++
+		}
+	}
+	return count
+}
+
+func (f *streamFakeWorker) waitForKind(t *testing.T, kind browserproto.IPCKind) streamWorkerCall {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		for _, c := range f.calls {
+			if c.Kind == kind {
+				f.mu.Unlock()
+				return c
+			}
+		}
+		f.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for worker call %s; calls=%v", kind, f.callKinds())
+	return streamWorkerCall{}
+}
+
+type streamTestHarness struct {
+	server    *httptest.Server
+	service   *Service
+	worker    *streamFakeWorker
+	site      *CompiledSite
+	snapshot  SessionSnapshot
+	wsURL     string
+	principal Principal
+	touchMu   sync.Mutex
+	touches   []string
+}
+
+func newStreamTestHarness(t *testing.T) *streamTestHarness {
+	t.Helper()
+	db := openTestDB(t)
+	cat, err := CompileSites([]SitePolicy{sampleSite()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, _ := cat.Get("oa")
+	worker := newStreamFakeWorker()
+	h := &streamTestHarness{
+		worker: worker,
+		site:   site,
+		principal: Principal{
+			UserID: 1, Username: "admin", Role: "admin", LeaseID: "lease-stream-test",
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/remote-browser/sessions/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		r = WithSession(r, h.principal.UserID, h.principal.Username, h.principal.Role, h.principal.LeaseID)
+		h.service.handleSessionStream(w, r)
+	})
+	server := httptest.NewUnstartedServer(mux)
+	hostport := server.Listener.Addr().String()
+	publicOrigin := "https://" + hostport
+	guard, err := NewOriginGuard(publicOrigin, []string{"127.0.0.1/32", "::1/128"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.IdleTimeoutMinutes = 15
+	h.service = &Service{
+		db:          db,
+		cfg:         cfg,
+		catalog:     cat,
+		originGuard: guard,
+		sessions:    NewSessionManager(cfg),
+		worker:      worker,
+		sessionValidator: func(leaseID string) bool {
+			return leaseID == h.principal.LeaseID
+		},
+	}
+	h.service.SetTouchSession(func(leaseID string) {
+		h.touchMu.Lock()
+		h.touches = append(h.touches, leaseID)
+		h.touchMu.Unlock()
+	})
+	server.Start()
+	t.Cleanup(server.Close)
+	h.server = server
+
+	vp := browserproto.Viewport{Width: 800, Height: 600, DeviceScaleFactor: 1}
+	snap, reused, err := h.service.sessions.Reserve(h.principal, site, "req-stream-test", vp)
+	if err != nil || reused {
+		t.Fatalf("Reserve: reused=%v err=%v", reused, err)
+	}
+	ready, ok := h.service.sessions.MarkReady(snap.ID)
+	if !ok {
+		t.Fatal("MarkReady failed")
+	}
+	h.snapshot = ready
+	h.wsURL = "ws://" + hostport + "/api/remote-browser/sessions/" + ready.ID + "/stream"
+	return h
+}
+
+func (h *streamTestHarness) dial(t *testing.T) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	hdr := http.Header{}
+	hdr.Set("Origin", "https://"+h.server.Listener.Addr().String())
+	hdr.Set("X-Forwarded-Proto", "https")
+	conn, resp, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{
+		HTTPHeader:   hdr,
+		Subprotocols: []string{browserproto.WSSubprotocol},
+	})
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("websocket dial failed status=%d err=%v", status, err)
+	}
+	if conn.Subprotocol() != browserproto.WSSubprotocol {
+		t.Fatalf("unexpected subprotocol %q", conn.Subprotocol())
+	}
+	return conn
+}
+
+func writeWSJSON(t *testing.T, conn *websocket.Conn, v any) {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		t.Fatalf("write ws json: %v", err)
+	}
+}
+
+func readWSMessage(t *testing.T, conn *websocket.Conn) (websocket.MessageType, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read ws message: %v", err)
+	}
+	return typ, data
+}
+
+func readWSEvent(t *testing.T, conn *websocket.Conn) browserproto.ServerEvent {
+	t.Helper()
+	typ, data := readWSMessage(t, conn)
+	if typ != websocket.MessageText {
+		t.Fatalf("expected text event, got type=%v len=%d", typ, len(data))
+	}
+	var evt browserproto.ServerEvent
+	if err := browserproto.DecodeStrictJSON(data, &evt); err != nil {
+		t.Fatalf("invalid server event json: %v raw=%s", err, data)
+	}
+	return evt
+}
+
+func (h *streamTestHarness) touchCount() int {
+	h.touchMu.Lock()
+	defer h.touchMu.Unlock()
+	return len(h.touches)
+}
+
+func waitForCondition(t *testing.T, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestSessionStreamRejectsMissingRequiredSubprotocol(t *testing.T) {
+	h := newStreamTestHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	hdr := http.Header{}
+	hdr.Set("Origin", "https://"+h.server.Listener.Addr().String())
+	hdr.Set("X-Forwarded-Proto", "https")
+	conn, resp, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dial without subprotocol failed before application close status=%d err=%v", status, err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	if got := conn.Subprotocol(); got != "" {
+		t.Fatalf("server unexpectedly selected subprotocol %q", got)
+	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+	defer readCancel()
+	_, _, err = conn.Read(readCtx)
+	if err == nil {
+		t.Fatal("connection without mooncell.browser.v1 remained open")
+	}
+}
+
+func TestSessionStreamBridgesControlAndFrames(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	ready := readWSEvent(t, conn)
+	if ready.Type != browserproto.EvtReady || ready.Epoch != 2 || ready.ActiveTabID != "t1" {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+	if ready.Viewport == nil || ready.Viewport.Width != 800 || ready.Viewport.Height != 600 {
+		t.Fatalf("ready did not carry reserved viewport: %+v", ready.Viewport)
+	}
+	if len(ready.Tabs) != 1 || ready.Tabs[0].TabID != "t1" {
+		t.Fatalf("ready did not carry synchronized tabs: %+v", ready.Tabs)
+	}
+	h.worker.waitForKind(t, browserproto.IPCStreamControl)
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{
+		Type: browserproto.MsgPointer, TabID: "t1", Epoch: 2, Action: "down",
+		Button: 0, Buttons: 1, ClickCnt: 1, X: 120, Y: 80,
+	})
+	call := h.worker.waitForKind(t, browserproto.IPCInput)
+	var input browserproto.InputPayload
+	if err := browserproto.DecodeStrictJSON(call.Payload, &input); err != nil {
+		t.Fatalf("decode forwarded input: %v", err)
+	}
+	if input.InputType != "pointer" || input.Action != "down" || input.X != 120 || input.Y != 80 {
+		t.Fatalf("unexpected forwarded input: %+v", input)
+	}
+	waitForCondition(t, "throttled login touch", func() bool { return h.touchCount() == 1 })
+
+	// frameAck and ping are passive: they may be forwarded/answered, but must not renew login activity.
+	for i := 0; i < 4; i++ {
+		writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgFrameAck, TabID: "t1", Epoch: 2, Seq: uint64(i + 1)})
+	}
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgPing, Epoch: 2})
+	h.worker.waitForKind(t, browserproto.IPCFrameAck)
+	pong := readWSEvent(t, conn)
+	if pong.Type != browserproto.EvtPong {
+		t.Fatalf("expected pong, got %+v", pong)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := h.touchCount(); got != 1 {
+		t.Fatalf("passive frameAck/ping renewed login lease: touches=%d", got)
+	}
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{
+		Type: browserproto.MsgResize, Epoch: 2, Zoom: 1,
+		Viewport: &browserproto.Viewport{Width: 780, Height: 560, DeviceScaleFactor: 1},
+	})
+	h.worker.waitForKind(t, browserproto.IPCResize)
+	waitForCondition(t, "session viewport updated after resize", func() bool {
+		snap, ok := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID)
+		return ok && snap.Viewport.Width == 780 && snap.Viewport.Height == 560
+	})
+
+	// Worker binary frames pass through unchanged on the low-priority binary lane.
+	payload := []byte{0xff, 0xd8, 0xff, 0xd9}
+	frame, err := browserproto.EncodeBinaryFrame(browserproto.FrameHeader{
+		TabID: "t1", Epoch: 2, Seq: 1, Codec: browserproto.CodecJPEG, Width: 800, Height: 600,
+	}, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.worker.events <- WorkerEvent{Frame: frame}
+	typ, raw := readWSMessage(t, conn)
+	if typ != websocket.MessageBinary {
+		t.Fatalf("expected binary frame, got type=%v", typ)
+	}
+	hdr, gotPayload, err := browserproto.DecodeBinaryFrame(raw)
+	if err != nil || hdr.TabID != "t1" || string(gotPayload) != string(payload) {
+		t.Fatalf("bad passthrough frame hdr=%+v err=%v payload=%x", hdr, err, gotPayload)
+	}
+
+	// Unknown control fields are rejected strictly and surfaced as protocol errors.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ping","script":"alert(1)"}`))
+	cancel()
+	evt := readWSEvent(t, conn)
+	if evt.Type != browserproto.EvtError || evt.Error == nil || evt.Error.Code != browserproto.CodeInvalidRequest {
+		t.Fatalf("expected invalid-request error event, got %+v", evt)
+	}
+}
+
+func TestSessionStreamRateLimitsControlMessages(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	_ = readWSEvent(t, conn)
+
+	// Navigate has a small burst. A burst of six immediate commands must not all reach
+	// the worker; excess messages are rejected with an explicit rate-limit error.
+	for i := 0; i < 6; i++ {
+		writeWSJSON(t, conn, browserproto.ClientMessage{
+			Type: browserproto.MsgNavigate, TabID: "t1", Epoch: 2, Action: "home",
+		})
+	}
+	seenRateError := false
+	for i := 0; i < 4 && !seenRateError; i++ {
+		evt := readWSEvent(t, conn)
+		if evt.Type == browserproto.EvtError && evt.Error != nil &&
+			evt.Error.Code == browserproto.CodeInvalidRequest && strings.Contains(evt.Error.Message, "速率超限") {
+			seenRateError = true
+		}
+	}
+	if !seenRateError {
+		t.Fatal("burst control traffic did not produce a rate-limit error")
+	}
+	time.Sleep(30 * time.Millisecond)
+	navigateCalls := 0
+	for _, kind := range h.worker.callKinds() {
+		if kind == browserproto.IPCNavigate {
+			navigateCalls++
+		}
+	}
+	if navigateCalls > 4 {
+		t.Fatalf("rate-limited navigate burst reached worker %d times", navigateCalls)
+	}
+}
+
+func TestStreamWriterPrioritizesControlOverFrames(t *testing.T) {
+	highCh := make(chan wsOutboundFrame, 2)
+	lowCh := make(chan wsOutboundFrame, 2)
+	closeReasonCh := make(chan string, 1)
+	done := make(chan struct{})
+	snap := SessionSnapshot{ID: "rbs_priority", SiteID: "oa"}
+	cancelWriterCh := make(chan context.CancelFunc, 1)
+	startWriter := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelWriterCh <- cancel
+		go func() {
+			<-startWriter
+			streamWriter(ctx, cancel, conn, highCh, lowCh, closeReasonCh, snap, done)
+		}()
+		<-done
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial priority test websocket: %v", err)
+	}
+	defer client.CloseNow()
+	cancelWriter := <-cancelWriterCh
+	defer cancelWriter()
+
+	// Preload a frame before control. Even when both lanes are ready, the writer must
+	// drain control first rather than queuing dialog/navigation state behind an image.
+	lowCh <- wsOutboundFrame{typ: websocket.MessageBinary, data: []byte("jpeg-like-frame")}
+	highCh <- wsOutboundFrame{typ: websocket.MessageText, data: []byte(`{"type":"dialog","sessionId":"rbs_priority","siteId":"oa"}`)}
+	close(startWriter)
+	typ, data := readWSMessage(t, client)
+	if typ != websocket.MessageText || !strings.Contains(string(data), `"type":"dialog"`) {
+		t.Fatalf("control message did not overtake preloaded frame: type=%v data=%q", typ, data)
+	}
+	typ, data = readWSMessage(t, client)
+	if typ != websocket.MessageBinary || string(data) != "jpeg-like-frame" {
+		t.Fatalf("binary frame missing after control: type=%v data=%q", typ, data)
+	}
+}
+
+func TestSessionStreamSingleControllerAndReconnect(t *testing.T) {
+	h := newStreamTestHarness(t)
+	first := h.dial(t)
+	_ = readWSEvent(t, first)
+
+	// A second simultaneous controller must receive the HTTP 409 conflict before Upgrade.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hdr := http.Header{}
+	hdr.Set("Origin", "https://"+h.server.Listener.Addr().String())
+	hdr.Set("X-Forwarded-Proto", "https")
+	conn2, resp, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{
+		HTTPHeader: hdr, Subprotocols: []string{browserproto.WSSubprotocol},
+	})
+	if err == nil {
+		_ = conn2.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("second controller unexpectedly attached")
+	}
+	if resp == nil || resp.StatusCode != http.StatusConflict {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("expected 409 conflict, got status=%d err=%v", status, err)
+	}
+
+	_ = first.Close(websocket.StatusNormalClosure, "")
+	waitForCondition(t, "controller detach", func() bool {
+		snap, ok := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID)
+		return ok && !snap.HasController && snap.State == StateDetached
+	})
+	waitForCondition(t, "worker stream paused after detach", func() bool {
+		return h.worker.streamControlCount(true) == 1
+	})
+
+	reconnected := h.dial(t)
+	defer reconnected.Close(websocket.StatusNormalClosure, "")
+	ready := readWSEvent(t, reconnected)
+	if ready.Type != browserproto.EvtReady {
+		t.Fatalf("reconnect missing ready: %+v", ready)
+	}
+	waitForCondition(t, "worker stream resumed after reconnect", func() bool {
+		return h.worker.streamControlCount(false) == 2
+	})
+}
+
+func TestSessionStreamWorkerClosedEventFinalizesSession(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	_ = readWSEvent(t, conn)
+
+	h.worker.events <- WorkerEvent{Event: &browserproto.ServerEvent{Type: browserproto.EvtClosed, Reason: "Chromium 进程异常退出"}}
+	seenClosed := false
+	for i := 0; i < 4 && !seenClosed; i++ {
+		evt := readWSEvent(t, conn)
+		if evt.Type == browserproto.EvtClosed {
+			seenClosed = true
+			if !strings.Contains(evt.Reason, "Chromium") && !strings.Contains(evt.Reason, "worker") && evt.Reason == "" {
+				t.Fatalf("closed event lost reason: %+v", evt)
+			}
+		}
+	}
+	if !seenClosed {
+		t.Fatal("did not receive closed event")
+	}
+	waitForCondition(t, "worker close finalization", func() bool {
+		select {
+		case <-h.worker.closeCalls:
+			return true
+		default:
+			return false
+		}
+	})
+	if _, found := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID); found {
+		t.Fatal("closed worker session must no longer be attachable")
+	}
+}
+
+func TestSessionStreamRejectsControllerWhenLoginInvalid(t *testing.T) {
+	h := newStreamTestHarness(t)
+	h.service.sessionValidator = func(string) bool { return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	hdr := http.Header{}
+	hdr.Set("Origin", "https://"+h.server.Listener.Addr().String())
+	hdr.Set("X-Forwarded-Proto", "https")
+	conn, resp, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{
+		HTTPHeader: hdr, Subprotocols: []string{browserproto.WSSubprotocol},
+	})
+	if err == nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("invalid login unexpectedly upgraded")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("expected 403, got status=%d err=%v", status, err)
+	}
+}
+
+func TestStreamErrorPayloadDoesNotMisclassifyValidation(t *testing.T) {
+	payload := streamErrorPayload(errors.New("输入代次已过期"))
+	if payload.Code != browserproto.CodeStaleEpoch {
+		t.Fatalf("unexpected stale classification: %+v", payload)
+	}
+	payload = streamErrorPayload(errors.New("指针坐标不是有限数值"))
+	if payload.Code != browserproto.CodeInvalidRequest {
+		t.Fatalf("unexpected validation classification: %+v", payload)
+	}
+}

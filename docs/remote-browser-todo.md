@@ -71,7 +71,7 @@
   - 升级 Console ↔ Worker Unix Socket 为每站点持久多路复用连接（含管理连接断开与租约超时回收）。
   - **Commit 节点**：`feat(browserworker): implement CDP tab manager, Fetch origin guard, screencast, and input bridge`
 
-- [ ] **M0.3 Console WSS 桥接 + BrowserWorkspace 完整交互闭环（完成 M0 实测）**
+- [x] **M0.3 Console WSS 桥接 + BrowserWorkspace 完整交互闭环（完成 M0 实测）**
   - 实现 `remotebrowser/service.go` 的 `handleSessionStream`（`coder/websocket` 协商 `mooncell.browser.v1`、严格 Origin/HTTPS 校验、单控制端 `AttachController`/`DetachController`、单写协程控制消息优先、读写超时与限流、仅接受有效输入/导航/continue 时节流调用 `touchSession`）。
   - 完善 `BrowserWorkspace.jsx`：`ResizeObserver` 防抖发 `resize`、`visibilitychange` 隐藏页停流与切回补帧、完整鼠标移动（节流）/拖拽/滚轮归一化/键盘快捷键/失焦释放按键、中文 IME `compositionend`/`beforeinput`/`input` 去重与固定输入条联动。
   - 编写本地隔离测试 OA 页（含中文表单、原生 `<select>`、`<input type="date">`、右键菜单、HTTP 401 Basic Auth、审批打印按钮、表格筛选、`target="_blank"` 详情页、WebSocket、跨站重定向），用真实 Chromium 跑通 M0 端到端验证并记录 M0 控件行为与性能数据。

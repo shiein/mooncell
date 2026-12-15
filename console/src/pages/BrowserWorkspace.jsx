@@ -39,6 +39,24 @@ export function canvasPointToRemoteCSS(clientX, clientY, canvasEl, remoteViewpor
   };
 }
 
+function remoteModifiersOf(e) {
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+function shouldUseLocalBrowserShortcut(e) {
+  const key = String(e.key || '').toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && ['r', 't', 'w', 'l', 'n', 'q', 'p'].includes(key)) return true;
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && ['i', 'j', 'c'].includes(key)) return true;
+  return key === 'f5' || key === 'f11' || key === 'f12';
+}
+
+function keyboardTextFor(e) {
+  const key = String(e.key || '');
+  if (key === 'Enter') return '\r';
+  if (key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) return key;
+  return '';
+}
+
 export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [siteMeta, setSiteMeta] = React.useState(null);
   // phase: checking | idle-ready | starting | connecting | active | conflict | detached | ended | error
@@ -73,10 +91,24 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const lastSeqRef = React.useRef(0);
   const viewportRef = React.useRef({ width: 1366, height: 768 });
   const composingRef = React.useRef(false);
+  const phaseRef = React.useRef(phase);
+  const activeTabIdRef = React.useRef(activeTabId);
+  const zoomRef = React.useRef(zoom);
+  const sendControlRef = React.useRef(null);
+  const pressedKeysRef = React.useRef(new Map());
+  const pressedButtonsRef = React.useRef(0);
+  const lastPointerRef = React.useRef(null);
+  const moveStateRef = React.useRef({ timer: null, lastSentAt: 0, pending: null });
+  const wheelStateRef = React.useRef({ timer: null, dx: 0, dy: 0, x: 0, y: 0, modifiers: 0, tabId: '', epoch: 0 });
+  const imeDedupRef = React.useRef({ text: '', at: 0 });
 
   const supportsBitmap = typeof window !== 'undefined' && typeof window.createImageBitmap === 'function';
   const activeTab = tabs.find((t) => t.tabId === activeTabId) || tabs[0] || null;
   const caps = (limits && limits.capabilities) || (siteMeta && siteMeta.capabilities) || {};
+
+  React.useEffect(() => { phaseRef.current = phase; }, [phase]);
+  React.useEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
+  React.useEffect(() => { zoomRef.current = zoom; }, [zoom]);
 
   // 同步未编辑态地址栏（始终由服务端已提交导航事件更新，§7.1）
   React.useEffect(() => {
@@ -90,8 +122,9 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     if (!el) return { width: 1366, height: 768 };
     const w = Math.max(320, Math.min(1920, Math.floor(el.clientWidth || 1366)));
     const h = Math.max(240, Math.min(1080, Math.floor(el.clientHeight || 768)));
-    viewportRef.current = { width: w, height: h };
-    return { width: w, height: h };
+    const dsf = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    viewportRef.current = { width: w, height: h, deviceScaleFactor: dsf };
+    return { width: w, height: h, deviceScaleFactor: dsf };
   }, []);
 
   const clearCanvas = React.useCallback(() => {
@@ -111,6 +144,168 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     ws.send(JSON.stringify(payload));
     return true;
   }, [idleWarning]);
+
+  React.useEffect(() => {
+    sendControlRef.current = sendControl;
+  }, [sendControl]);
+
+  const sendControlDirect = React.useCallback((payload) => {
+    const fn = sendControlRef.current;
+    return fn ? fn(payload) : false;
+  }, []);
+
+  const flushPointerMove = React.useCallback(() => {
+    const st = moveStateRef.current;
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    const pending = st.pending;
+    st.pending = null;
+    if (!pending) return;
+    if (pending.epoch !== epochRef.current || pending.tabId !== activeTabIdRef.current) return;
+    st.lastSentAt = performance.now();
+    sendControlDirect({
+      type: 'pointer',
+      tabId: pending.tabId,
+      epoch: pending.epoch,
+      action: 'move',
+      button: 0,
+      buttons: pending.buttons,
+      x: pending.x,
+      y: pending.y,
+      modifiers: pending.modifiers,
+    });
+  }, [sendControlDirect]);
+
+  const sendPointerMoveThrottled = React.useCallback((sample) => {
+    const st = moveStateRef.current;
+    const now = performance.now();
+    st.pending = sample;
+    if (!st.timer && now - st.lastSentAt >= 33) {
+      flushPointerMove();
+      return;
+    }
+    if (!st.timer) {
+      st.timer = setTimeout(flushPointerMove, Math.max(4, 33 - (now - st.lastSentAt)));
+    }
+  }, [flushPointerMove]);
+
+  const flushWheel = React.useCallback(() => {
+    const st = wheelStateRef.current;
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    if (!st.dx && !st.dy) return;
+    const dx = Math.max(-2400, Math.min(2400, st.dx));
+    const dy = Math.max(-2400, Math.min(2400, st.dy));
+    st.dx = 0;
+    st.dy = 0;
+    if (st.epoch !== epochRef.current || st.tabId !== activeTabIdRef.current) return;
+    sendControlDirect({
+      type: 'wheel',
+      tabId: st.tabId,
+      epoch: st.epoch,
+      x: st.x,
+      y: st.y,
+      deltaX: dx,
+      deltaY: dy,
+      modifiers: st.modifiers,
+    });
+  }, [sendControlDirect]);
+
+  const releaseAllInputs = React.useCallback(() => {
+    if (phaseRef.current !== 'active') return;
+    const tabId = activeTabIdRef.current;
+    const epoch = epochRef.current;
+    pressedKeysRef.current.forEach((item) => {
+      sendControlDirect({
+        type: 'key',
+        tabId,
+        epoch,
+        action: 'up',
+        key: item.key,
+        code: item.code,
+        windowsVirtualKeyCode: item.keyCode,
+        modifiers: item.modifiers,
+      });
+    });
+    pressedKeysRef.current.clear();
+
+    let buttons = pressedButtonsRef.current;
+    const pt = lastPointerRef.current || {
+      x: Math.round((viewportRef.current.width || 1) / 2),
+      y: Math.round((viewportRef.current.height || 1) / 2),
+    };
+    [
+      [1, 0],
+      [2, 2],
+      [4, 1],
+    ].forEach(([bit, button]) => {
+      if ((buttons & bit) === 0) return;
+      buttons &= ~bit;
+      sendControlDirect({
+        type: 'pointer',
+        tabId,
+        epoch,
+        action: 'up',
+        button,
+        buttons,
+        clickCount: 1,
+        x: pt.x,
+        y: pt.y,
+      });
+    });
+    pressedButtonsRef.current = 0;
+  }, [sendControlDirect]);
+
+  const sendKeyEvent = React.useCallback((action, e) => {
+    const native = e.nativeEvent || e;
+    if (composingRef.current || native.isComposing) return false;
+    if (shouldUseLocalBrowserShortcut(native)) return false;
+    const key = String(native.key || '');
+    if (!key) return false;
+    const code = String(native.code || '');
+    const keyCode = native.keyCode || 0;
+    const modifiers = remoteModifiersOf(native);
+    const pressedId = code || key;
+    if (action === 'down') {
+      pressedKeysRef.current.set(pressedId, { key, code, keyCode, modifiers });
+      // Tab 后远端焦点位置不再能由最近一次点击可靠推断；展示固定输入条，
+      // 让中文组合输入有一个始终可见且位置确定的本地桥接入口（§7.3）。
+      if (key === 'Tab') setShowImeBar(true);
+    } else {
+      pressedKeysRef.current.delete(pressedId);
+    }
+    return sendControlDirect({
+      type: 'key',
+      tabId: activeTabIdRef.current,
+      epoch: epochRef.current,
+      action,
+      key,
+      code,
+      text: action === 'down' ? keyboardTextFor(native) : '',
+      windowsVirtualKeyCode: keyCode,
+      autoRepeat: !!native.repeat,
+      modifiers,
+    });
+  }, [sendControlDirect]);
+
+  const commitIMEText = React.useCallback((text) => {
+    const value = String(text || '');
+    if (!value) return false;
+    const now = performance.now();
+    const last = imeDedupRef.current;
+    if (last.text === value && now - last.at < 120) return false;
+    imeDedupRef.current = { text: value, at: now };
+    return sendControlDirect({
+      type: 'ime',
+      tabId: activeTabIdRef.current,
+      epoch: epochRef.current,
+      text: value,
+    });
+  }, [sendControlDirect]);
 
   const attachStream = React.useCallback((sid) => {
     if (wsRef.current) {
@@ -172,18 +367,33 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         switch (msg.type) {
-          case 'ready':
+          case 'ready': {
             epochRef.current = msg.epoch || 1;
             lastSeqRef.current = 0;
             if (msg.viewport) viewportRef.current = msg.viewport;
             if (msg.capabilities) setLimits((prev) => ({ ...prev, capabilities: msg.capabilities }));
             if (Array.isArray(msg.tabs)) setTabs(msg.tabs);
             if (msg.activeTabId) setActiveTabId(msg.activeTabId);
+            const measured = measureViewport();
+            const remote = msg.viewport || {};
+            if (measured.width !== remote.width || measured.height !== remote.height ||
+                Math.abs((measured.deviceScaleFactor || 1) - (remote.deviceScaleFactor || 1)) > 0.01) {
+              setTimeout(() => {
+                sendControlDirect({
+                  type: 'resize',
+                  epoch: epochRef.current,
+                  zoom: zoomRef.current / 100,
+                  viewport: measured,
+                });
+              }, 0);
+            }
             break;
+          }
           case 'tabs':
-            if (msg.epoch) {
-              epochRef.current = Math.max(epochRef.current, msg.epoch);
+            if (msg.epoch && msg.epoch > epochRef.current) {
+              epochRef.current = msg.epoch;
               lastSeqRef.current = 0;
+              clearCanvas();
             }
             if (Array.isArray(msg.tabs)) setTabs(msg.tabs);
             if (msg.activeTabId) setActiveTabId(msg.activeTabId);
@@ -195,6 +405,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
           case 'idleWarning':
             setIdleWarning(msg.idleWarning || null);
             break;
+          case 'notice':
+            if (msg.text) {
+              toast(msg.text, { tone: 'info', icon: 'alert' });
+            }
+            break;
           case 'transfer':
             if (msg.transfer) {
               setTransfers((prev) => {
@@ -205,13 +420,17 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             }
             break;
           case 'error':
-            if (msg.error) toast(friendlyRemoteBrowserError(msg.error), { tone: 'error', icon: 'alert' });
+            if (msg.error && msg.error.code !== 'STALE_EPOCH') {
+              toast(friendlyRemoteBrowserError(msg.error), { tone: 'error', icon: 'alert' });
+            }
             break;
           case 'closed':
             clearCanvas();
             setIdleWarning(null);
             setDialog(null);
             setSessionId(null);
+            pressedKeysRef.current.clear();
+            pressedButtonsRef.current = 0;
             setPhase('ended');
             setPhaseError(msg.reason || '远程浏览器会话已结束');
             break;
@@ -223,9 +442,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
 
     ws.onclose = () => {
       if (wsRef.current === ws) wsRef.current = null;
+      pressedKeysRef.current.clear();
+      pressedButtonsRef.current = 0;
       setPhase((cur) => (cur === 'ended' || cur === 'error' ? cur : 'detached'));
     };
-  }, [clearCanvas, supportsBitmap]);
+  }, [clearCanvas, measureViewport, sendControlDirect, supportsBitmap]);
 
   // 挂载、刷新或切换站点时仅只读探测可恢复会话，绝不隐式创建（§7.1 / A08）
   const probeCurrent = React.useCallback(async () => {
@@ -262,12 +483,103 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   React.useEffect(() => {
     probeCurrent();
     return () => {
+      const moveState = moveStateRef.current;
+      if (moveState.timer) clearTimeout(moveState.timer);
+      const wheelState = wheelStateRef.current;
+      if (wheelState.timer) clearTimeout(wheelState.timer);
       if (wsRef.current) {
         try { wsRef.current.close(); } catch (_) {}
         wsRef.current = null;
       }
     };
   }, [probeCurrent]);
+
+  React.useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    let timer = null;
+    const notify = () => {
+      timer = null;
+      if (phaseRef.current !== 'active' || document.hidden) return;
+      const prev = viewportRef.current || {};
+      const vp = measureViewport();
+      if (vp.width === prev.width && vp.height === prev.height &&
+          Math.abs((vp.deviceScaleFactor || 1) - (prev.deviceScaleFactor || 1)) < 0.01) {
+        return;
+      }
+      sendControlDirect({
+        type: 'resize',
+        epoch: epochRef.current,
+        zoom: zoomRef.current / 100,
+        viewport: vp,
+      });
+    };
+    const observer = new ResizeObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(notify, 160);
+    });
+    observer.observe(el);
+    return () => {
+      if (timer) clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [measureViewport, sendControlDirect]);
+
+  React.useEffect(() => {
+    let resumeTimer = null;
+    const sendStreamControl = (action) => {
+      sendControlDirect({
+        type: 'tab',
+        tabId: activeTabIdRef.current,
+        epoch: epochRef.current,
+        action,
+      });
+    };
+    const onVisibility = () => {
+      if (phaseRef.current !== 'active') return;
+      if (document.hidden) {
+        releaseAllInputs();
+        sendStreamControl('pauseStream');
+        return;
+      }
+      sendStreamControl('resumeStream');
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => {
+        if (phaseRef.current !== 'active') return;
+        const prev = { ...(viewportRef.current || {}) };
+        const measured = measureViewport();
+        if (measured.width === prev.width && measured.height === prev.height &&
+            Math.abs((measured.deviceScaleFactor || 1) - (prev.deviceScaleFactor || 1)) < 0.01) {
+          return;
+        }
+        sendControlDirect({
+          type: 'resize',
+          epoch: epochRef.current,
+          zoom: zoomRef.current / 100,
+          viewport: measured,
+        });
+      }, 120);
+    };
+    const onWindowBlur = () => {
+      releaseAllInputs();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      if (resumeTimer) clearTimeout(resumeTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [measureViewport, releaseAllInputs, sendControlDirect]);
+
+  React.useEffect(() => {
+    const timer = setInterval(() => {
+      if (phaseRef.current === 'active' && !document.hidden) {
+        sendControlDirect({ type: 'ping', epoch: epochRef.current });
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [sendControlDirect]);
 
   // 用户显式点击「启动会话」才生成 requestId 并调用 POST /sessions（§7.1）
   const handleStartSession = async () => {
@@ -311,6 +623,9 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       await deleteRemoteBrowserSession(sessionId);
     } catch (e) {
       toast(friendlyRemoteBrowserError(e), { tone: 'error' });
+      // DELETE 失败时保留本地连接状态，让用户可以重试或重新检查；
+      // 不能把仍存在的服务端会话伪装成已经结束。
+      return;
     }
     if (wsRef.current) {
       try { wsRef.current.close(); } catch (_) {}
@@ -325,22 +640,43 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     setPhaseError('会话已由用户主动结束');
   };
 
-  // TODO(devin)[M0/M1]:
-  //   - Add ResizeObserver on stageRef (debounced) sending {type:'resize', viewport} and pausing stream when document.hidden (§7.2).
-  //   - Wire full pointer/wheel/keyboard/IME compositionend/beforeinput deduplication & focus-release listeners (§7.3).
-  //   - Wire M2 upload file chooser dialog, download progress/cancel, and user-triggered plain-text clipboard copy/paste (§8).
+  // TODO(devin)[M2]: wire upload file chooser, download progress/cancel, and
+  // user-triggered plain-text clipboard copy/paste behind per-site capabilities (§8).
 
   const handleCanvasPointer = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
     const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvasRef.current, viewportRef.current);
     if (!pt) return;
+    lastPointerRef.current = pt;
+    const modifiers = remoteModifiersOf(e.nativeEvent || e);
+
+    if (action === 'move') {
+      sendPointerMoveThrottled({
+        tabId: activeTabId,
+        epoch: epochRef.current,
+        x: pt.x,
+        y: pt.y,
+        buttons: e.buttons || 0,
+        modifiers,
+      });
+      return;
+    }
+
+    flushPointerMove();
     if (action === 'down') {
       const stageRect = stageRef.current && stageRef.current.getBoundingClientRect();
       if (stageRect) {
         setImePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
       }
       if (imeFloatRef.current) imeFloatRef.current.focus();
+      if (e.currentTarget && e.currentTarget.setPointerCapture) {
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
+      }
     }
+    if (action === 'up' && e.currentTarget && e.currentTarget.releasePointerCapture) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+    pressedButtonsRef.current = e.buttons || 0;
     sendControl({
       type: 'pointer',
       tabId: activeTabId,
@@ -348,9 +684,67 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
       action,
       button: e.button || 0,
       buttons: e.buttons || 0,
+      clickCount: e.detail || 1,
       x: pt.x,
       y: pt.y,
+      modifiers,
     });
+  };
+
+  const handleCanvasPointerCancel = () => {
+    releaseAllInputs();
+  };
+
+  const handleCanvasWheel = (e) => {
+    if (phase !== 'active' || idleWarning) return;
+    e.preventDefault();
+    const pt = canvasPointToRemoteCSS(e.clientX, e.clientY, canvasRef.current, viewportRef.current);
+    if (!pt) return;
+    flushPointerMove();
+    lastPointerRef.current = pt;
+    let scale = 1;
+    if (e.deltaMode === 1) scale = 32;
+    if (e.deltaMode === 2) scale = Math.max(viewportRef.current.width || 800, viewportRef.current.height || 600);
+    const st = wheelStateRef.current;
+    st.dx += (e.deltaX || 0) * scale;
+    st.dy += (e.deltaY || 0) * scale;
+    st.x = pt.x;
+    st.y = pt.y;
+    st.modifiers = remoteModifiersOf(e.nativeEvent || e);
+    st.tabId = activeTabIdRef.current;
+    st.epoch = epochRef.current;
+    if (!st.timer) {
+      st.timer = setTimeout(flushWheel, 40);
+    }
+  };
+
+  const handleKeyAction = (action) => (e) => {
+    if (phase !== 'active' || idleWarning) return;
+    if (sendKeyEvent(action, e)) {
+      e.preventDefault();
+    }
+  };
+
+  const handleIMECompositionEnd = (e) => {
+    composingRef.current = false;
+    const text = e.data || e.currentTarget.value;
+    e.currentTarget.value = '';
+    commitIMEText(text);
+  };
+
+  const handleIMEInput = (e) => {
+    if (composingRef.current) return;
+    const text = e.currentTarget.value;
+    if (!text) return;
+    e.currentTarget.value = '';
+    commitIMEText(text);
+  };
+
+  const handleIMEBeforeInput = (e) => {
+    const native = e.nativeEvent || e;
+    if (native.inputType === 'insertCompositionText' && !composingRef.current && native.data) {
+      commitIMEText(native.data);
+    }
   };
 
   const handleNavigateSubmit = (e) => {
@@ -490,11 +884,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
         <form className="rb-url-form" onSubmit={handleNavigateSubmit}>
           <span
             className="rb-url-scheme"
-            data-plain={activeTab && activeTab.isPlainHTTP ? 'true' : 'false'}
-            title={activeTab && activeTab.isPlainHTTP ? '该业务站点为运维显式放行的 HTTP 明文站' : 'HTTPS 加密连接'}
+            data-plain={activeTab && activeTab.isPlainHttp ? 'true' : 'false'}
+            title={activeTab && activeTab.isPlainHttp ? '该业务站点为运维显式放行的 HTTP 明文站' : 'HTTPS 加密连接'}
           >
-            <Icon name={activeTab && activeTab.isPlainHTTP ? 'alert' : 'lock'} size={13} />
-            {activeTab && activeTab.isPlainHTTP ? 'HTTP' : ''}
+            <Icon name={activeTab && activeTab.isPlainHttp ? 'alert' : 'lock'} size={13} />
+            {activeTab && activeTab.isPlainHttp ? 'HTTP' : ''}
           </span>
           <input
             className="rb-url-input"
@@ -554,6 +948,12 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               tabIndex={0}
               onPointerDown={handleCanvasPointer('down')}
               onPointerUp={handleCanvasPointer('up')}
+              onPointerMove={handleCanvasPointer('move')}
+              onPointerLeave={(e) => { if (e.buttons) releaseAllInputs(); }}
+              onPointerCancel={handleCanvasPointerCancel}
+              onWheel={handleCanvasWheel}
+              onKeyDown={handleKeyAction('down')}
+              onKeyUp={handleKeyAction('up')}
               onContextMenu={(e) => e.preventDefault()}
             />
             <textarea
@@ -561,15 +961,12 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
               className="rb-ime-float"
               aria-label="中文输入法桥接"
               style={imePos ? { left: imePos.x, top: imePos.y } : { left: 8, top: 8 }}
+              onKeyDown={handleKeyAction('down')}
+              onKeyUp={handleKeyAction('up')}
+              onBeforeInput={handleIMEBeforeInput}
+              onInput={handleIMEInput}
               onCompositionStart={() => { composingRef.current = true; }}
-              onCompositionEnd={(e) => {
-                composingRef.current = false;
-                const text = e.data || e.currentTarget.value;
-                e.currentTarget.value = '';
-                if (text) {
-                  sendControl({ type: 'ime', tabId: activeTabId, epoch: epochRef.current, text });
-                }
-              }}
+              onCompositionEnd={handleIMECompositionEnd}
             />
             {showImeBar ? (
               <form className="rb-ime-bar" onSubmit={handleImeBarSend}>

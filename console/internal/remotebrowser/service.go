@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -464,16 +465,10 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Viewport  browserproto.Viewport `json:"viewport"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, browserproto.MaxControlMessageBytes)
-	rawBody := make([]byte, 0, 1024)
-	buf := make([]byte, 1024)
-	for {
-		n, err := r.Body.Read(buf)
-		if n > 0 {
-			rawBody = append(rawBody, buf[:n]...)
-		}
-		if err != nil {
-			break
-		}
+	rawBody, readErr := io.ReadAll(r.Body)
+	if readErr != nil {
+		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "请求体读取失败或超过上限", false)
+		return
 	}
 	if err := browserproto.DecodeStrictJSON(rawBody, &body); err != nil {
 		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "请求格式错误", false)
@@ -605,33 +600,6 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		s.finalizeSessionClose(closingSnap, "用户主动结束")
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// handleSessionStream upgrades GET /api/remote-browser/sessions/{id}/stream to WSS.
-// TODO(devin)[M0/M1]:
-//  1. Validate Origin (isWS=true), session ownership, and AttachController (409 on conflict).
-//  2. Accept WebSocket via coder/websocket with Subprotocols: []string{browserproto.WSSubprotocol},
-//     CompressionMode: websocket.CompressionDisabled, InsecureSkipVerify: true (Origin already verified).
-//  3. Bridge JSON control messages (with strict DecodeStrictJSON + 64 KiB cap + rate limits + single writer)
-//     and binary screencast frames (<= 8 MiB) to/from the site's Worker.
-//  4. Throttle touchSession(p.LeaseID) ONLY on accepted real user input/navigation/continue (§5.4).
-//  5. On disconnect, DetachController and retain session up to reconnect_seconds.
-func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
-	p, ok := PrincipalFromContext(r)
-	if !ok {
-		WriteError(w, http.StatusUnauthorized, browserproto.CodeUnauthorized, "未登录", false)
-		return
-	}
-	if !s.checkGuard(w, r, true) {
-		return
-	}
-	sessionID := strings.TrimSpace(r.PathValue("id"))
-	if _, found := s.sessions.GetForLogin(p, sessionID); !found {
-		WriteError(w, http.StatusNotFound, browserproto.CodeSessionNotFound, "会话不存在或已结束", false)
-		return
-	}
-	WriteError(w, http.StatusNotImplemented, browserproto.CodeRuntimeUnavailable,
-		"WebSocket 流式桥接待在 M0/M1 实现", false)
 }
 
 // handleUpload streams a single file bound to chooserId to the site's Worker (M2, §8).

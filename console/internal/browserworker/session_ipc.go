@@ -296,7 +296,7 @@ func (c *sessionController) handleTab(p browserproto.TabControlPayload) error {
 		c.mu.Lock()
 		tab := c.tabs[p.TabID]
 		c.mu.Unlock()
-		return c.activateTab(tab)
+		return c.activateTab(tab, true)
 	case "close":
 		c.mu.Lock()
 		tab := c.tabs[p.TabID]
@@ -333,20 +333,64 @@ func (c *sessionController) setStreamPaused(paused bool) {
 	active := c.tabs[c.activeTabID]
 	c.mu.Unlock()
 	c.screencastMu.Lock()
-	defer c.screencastMu.Unlock()
 	c.frameGate.AdvanceEpoch()
 	if paused {
 		if active != nil {
 			c.stopScreencastLocked(active)
 		}
+		c.screencastMu.Unlock()
+		c.emitTabs()
 		return
 	}
 	if active != nil {
 		c.stopScreencastLocked(active)
+		if err := c.captureStaticKeyframe(active); err != nil {
+			c.emitError(browserproto.CodeRuntimeUnavailable, "恢复静态首帧失败")
+		}
 		if err := c.startScreencastLocked(active); err != nil {
 			c.emitError(browserproto.CodeRuntimeUnavailable, "恢复画面推流失败")
 		}
 	}
+	c.screencastMu.Unlock()
+	c.emitTabs()
+}
+
+// applyViewportAndZoom applies the fixed viewport emulation commands to one tab. Zoom is
+// optional Chromium functionality; its command failure is intentionally non-fatal, but its
+// numeric range is validated before any viewport mutation occurs.
+func (c *sessionController) applyViewportAndZoom(ctx context.Context, tab *sessionTab, viewport browserproto.Viewport, zoom float64) error {
+	if tab == nil {
+		return errors.New("活动标签不存在")
+	}
+	if err := viewport.Validate(); err != nil {
+		return err
+	}
+	if zoom != 0 && (zoom < 0.5 || zoom > 2) {
+		return errors.New("页面缩放越界")
+	}
+	dsf := viewport.DeviceScaleFactor
+	if dsf == 0 {
+		dsf = 1
+	}
+	metricsCtx, metricsCancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err := c.cdp.Call(metricsCtx, tab.cdpSessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": viewport.Width, "height": viewport.Height,
+		"screenWidth": viewport.Width, "screenHeight": viewport.Height,
+		"deviceScaleFactor": dsf, "mobile": false,
+		"screenOrientation": map[string]any{"angle": 0, "type": "landscapePrimary"},
+	})
+	metricsCancel()
+	if err != nil {
+		return err
+	}
+	if zoom > 0 {
+		zoomCtx, zoomCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		// Older Chromium builds may not implement this command; viewport/screencast correctness
+		// must not depend on optional page-scale support.
+		_, _ = c.cdp.Call(zoomCtx, tab.cdpSessionID, "Emulation.setPageScaleFactor", map[string]any{"pageScaleFactor": zoom})
+		zoomCancel()
+	}
+	return nil
 }
 
 func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
@@ -356,50 +400,45 @@ func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
 	if err := p.Viewport.Validate(); err != nil {
 		return err
 	}
+	if p.Zoom != 0 && (p.Zoom < 0.5 || p.Zoom > 2) {
+		return errors.New("页面缩放越界")
+	}
 	c.mu.Lock()
 	tab := c.tabs[c.activeTabID]
-	c.viewport = p.Viewport
-	streamPaused := c.streamPaused
+	nextZoom := c.zoom
+	if p.Zoom > 0 {
+		nextZoom = p.Zoom
+	}
 	c.mu.Unlock()
 	if tab == nil {
 		return errors.New("活动标签不存在")
 	}
-	dsf := p.Viewport.DeviceScaleFactor
-	if dsf == 0 {
-		dsf = 1
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_, err := c.cdp.Call(ctx, tab.cdpSessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
-		"width":             p.Viewport.Width,
-		"height":            p.Viewport.Height,
-		"deviceScaleFactor": dsf,
-		"mobile":            false,
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	err := c.applyViewportAndZoom(ctx, tab, p.Viewport, nextZoom)
 	cancel()
 	if err != nil {
 		return err
 	}
-	if p.Zoom > 0 {
-		if p.Zoom < 0.5 || p.Zoom > 2 {
-			return errors.New("页面缩放越界")
-		}
-		zoomCtx, zoomCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		// Older Chromium builds may not implement this command; viewport/screencast correctness
-		// must not depend on optional page-scale support.
-		_, _ = c.cdp.Call(zoomCtx, tab.cdpSessionID, "Emulation.setPageScaleFactor", map[string]any{"pageScaleFactor": p.Zoom})
-		zoomCancel()
-	}
-	if streamPaused {
-		c.frameGate.AdvanceEpoch()
-		return nil
-	}
+	c.mu.Lock()
+	c.viewport = p.Viewport
+	c.zoom = nextZoom
+	c.mu.Unlock()
 	c.screencastMu.Lock()
-	defer c.screencastMu.Unlock()
+	// Pause/resume sets streamPaused before taking screencastMu. Re-reading after
+	// winning this mutex makes the resize-versus-pause ordering deterministic.
+	c.mu.Lock()
+	streamPaused := c.streamPaused
+	c.mu.Unlock()
 	c.frameGate.AdvanceEpoch()
-	c.stopScreencastLocked(tab)
-	if err := c.startScreencastLocked(tab); err != nil {
+	if !streamPaused {
+		c.stopScreencastLocked(tab)
+		err = c.startScreencastLocked(tab)
+	}
+	c.screencastMu.Unlock()
+	if err != nil {
 		return err
 	}
+	c.emitTabs()
 	return nil
 }
 

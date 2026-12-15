@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package remotebrowser
 
@@ -10,10 +10,10 @@ import (
 	"strconv"
 )
 
-// VerifyPeerUID fails closed on non-Linux hosts unless overridden in unit/dev tests.
-// Production SO_PEERCRED enforcement is implemented in peercred_linux.go (§2.1 / §4).
+// VerifyPeerUID fails closed on unsupported non-Linux/Darwin hosts unless overridden in
+// unit/dev tests. Linux uses SO_PEERCRED and Darwin uses LOCAL_PEERCRED (§2.1 / §4).
 func VerifyPeerUID(_ *net.UnixConn, _ uint32) error {
-	return fmt.Errorf("SO_PEERCRED peer verification requires Linux (current OS: %s)", runtime.GOOS)
+	return fmt.Errorf("Unix-socket peer verification requires Linux or Darwin (current OS: %s)", runtime.GOOS)
 }
 
 // LookupUID resolves a local OS username to its numeric UID.

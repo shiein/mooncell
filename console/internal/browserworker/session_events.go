@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"image/jpeg"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -89,7 +90,7 @@ func (c *sessionController) handleTargetAttached(ev CDPEvent) {
 		return
 	}
 	tab := c.newTabLocked(info.TargetInfo.TargetID, info.SessionID, info.TargetInfo.OpenerID)
-	tab.title = sanitizeTabTitle(info.TargetInfo.Title)
+	tab.title = sanitizeTabTitleForURL(info.TargetInfo.Title, info.TargetInfo.URL)
 	if tab.title == "" {
 		tab.title = "加载中…"
 	}
@@ -138,7 +139,7 @@ func (c *sessionController) configureAttachedPage(tab *sessionTab, info attached
 	}
 	// Popup/target=_blank pages are foreground tabs in normal browser UX. Activating
 	// them here also keeps internal active-tab state aligned with Chromium.
-	if err := c.activateTab(tab); err != nil && c.tabExists(tab) {
+	if err := c.activateTab(tab, false); err != nil && c.tabExists(tab) {
 		c.emitError(browserproto.CodeRuntimeUnavailable, "激活新标签失败")
 	}
 }
@@ -264,7 +265,7 @@ func (c *sessionController) handleTargetInfoChanged(ev CDPEvent) {
 	c.mu.Lock()
 	tab := c.byTargetID[params.TargetInfo.TargetID]
 	if tab != nil && params.TargetInfo.Title != "" {
-		tab.title = sanitizeTabTitle(params.TargetInfo.Title)
+		tab.title = sanitizeTabTitleForURL(params.TargetInfo.Title, params.TargetInfo.URL)
 	}
 	c.mu.Unlock()
 	if tab != nil {
@@ -334,7 +335,12 @@ func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
 		ResourceType        string `json:"resourceType"`
 		IsNavigationRequest bool   `json:"isNavigationRequest"`
 		FrameID             string `json:"frameId"`
-		Request             struct {
+		ResponseStatusCode  int    `json:"responseStatusCode"`
+		ResponseHeaders     []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		} `json:"responseHeaders"`
+		Request struct {
 			URL    string `json:"url"`
 			Method string `json:"method"`
 		} `json:"request"`
@@ -355,7 +361,55 @@ func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
 		}
 		return
 	}
+
+	// Chromium does not consistently emit a fresh request-stage pause for the target of
+	// an HTTP redirect. At response stage, validate the Location target before allowing
+	// the redirect to proceed; otherwise a permitted OA URL could bounce users and data
+	// to an unauthorized origin despite the request-stage guard.
+	if isHTTPRedirectStatus(params.ResponseStatusCode) {
+		location := ""
+		for _, h := range params.ResponseHeaders {
+			if strings.EqualFold(strings.TrimSpace(h.Name), "location") {
+				location = strings.TrimSpace(h.Value)
+				break
+			}
+		}
+		if location == "" {
+			c.failPausedFetch(ev.SessionID, params.RequestID, "AccessDenied")
+			c.emitNotice("已阻止缺少目标的重定向")
+			return
+		}
+		if err := validatePausedFetchRedirect(c.site, params.Request.URL, location, params.ResourceType, topLevel); err != nil {
+			c.failPausedFetch(ev.SessionID, params.RequestID, "AccessDenied")
+			if strings.EqualFold(params.ResourceType, "Document") || params.IsNavigationRequest {
+				c.emitNotice("已阻止站点范围外的导航或子框架来源")
+			}
+			return
+		}
+	}
 	c.continuePausedFetch(ev.SessionID, params.RequestID)
+}
+
+// validatePausedFetchRedirect resolves a redirect Location against the already validated
+// request URL and applies exactly the same document/resource origin rules to the target.
+func validatePausedFetchRedirect(site *remotebrowser.CompiledSite, requestURL, location, resourceType string, topLevel bool) error {
+	base, err := url.Parse(strings.TrimSpace(requestURL))
+	if err != nil {
+		return errors.New("非法重定向源地址")
+	}
+	target, err := url.Parse(strings.TrimSpace(location))
+	if err != nil {
+		return errors.New("非法重定向目标")
+	}
+	target = base.ResolveReference(target)
+	_, err = validateWorkerFetchURL(site, target.String(), resourceType, topLevel)
+	return err
+}
+
+func isHTTPRedirectStatus(status int) bool {
+	// Validate every redirect-like 3xx that carries Location, not only the common 301/302/307/308
+	// set. 304 is not a redirect and never causes Chromium to follow Location.
+	return status >= http.StatusMultipleChoices && status < http.StatusBadRequest && status != http.StatusNotModified
 }
 
 // continuePausedFetch settles paused requests without waiting for meaningless CDP
@@ -479,6 +533,29 @@ func (c *sessionController) handleFrameLoading(ev CDPEvent) {
 }
 
 func sanitizeTabTitle(title string) string {
+	return sanitizeTabTitleForURL(title, "")
+}
+
+func sanitizeTabTitleForURL(title, rawURL string) string {
+	trimmedTitle := strings.TrimSpace(title)
+	// Chromium uses the pending URL as a transient target title before the document title
+	// arrives. Treat URL-shaped titles as navigation metadata and apply the same query,
+	// fragment, and credential redaction as the address bar.
+	if u, err := url.Parse(trimmedTitle); err == nil && u != nil && u.Host != "" &&
+		(u.Scheme == "http" || u.Scheme == "https") {
+		title = remotebrowser.SanitizeDisplayURL(u)
+	} else if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u != nil && u.Host != "" &&
+		(u.Scheme == "http" || u.Scheme == "https") {
+		// Some Chromium builds omit the scheme in the transient title (for example
+		// "127.0.0.1:8080/detail?secret=..."), so absolute-URL parsing alone is insufficient.
+		// Only rewrite when the title is clearly the same URL-shaped target label.
+		if strings.HasPrefix(trimmedTitle, u.Host) {
+			rest := strings.TrimPrefix(trimmedTitle, u.Host)
+			if rest == "" || strings.HasPrefix(rest, "/") {
+				title = remotebrowser.SanitizeDisplayURL(u)
+			}
+		}
+	}
 	title = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
 			return ' '
@@ -531,7 +608,7 @@ func (c *sessionController) refreshHistoryState(tab *sessionTab) {
 		tab.canBack = history.CurrentIndex > 0
 		tab.canForward = history.CurrentIndex >= 0 && history.CurrentIndex < len(history.Entries)-1
 		if history.CurrentIndex >= 0 && history.CurrentIndex < len(history.Entries) {
-			if title := sanitizeTabTitle(history.Entries[history.CurrentIndex].Title); title != "" {
+			if title := sanitizeTabTitleForURL(history.Entries[history.CurrentIndex].Title, history.Entries[history.CurrentIndex].URL); title != "" {
 				tab.title = title
 			}
 		}
@@ -625,6 +702,42 @@ func (c *sessionController) handleScreencastFrame(ev CDPEvent) {
 	c.enqueueFrame(tab.id, browserproto.CodecJPEG, width, height, payload)
 }
 
+// captureStaticKeyframe captures the current already-visible viewport through the fixed
+// Page.captureScreenshot CDP command and feeds it into the normal bounded FrameGate.
+// Restarting screencast alone is not guaranteed to damage a static headless page; without
+// this keyframe a reconnecting controller can wait forever even though the page is healthy.
+// This is internal worker functionality only: neither arbitrary CDP nor page script is exposed.
+func (c *sessionController) captureStaticKeyframe(tab *sessionTab) error {
+	if tab == nil {
+		return errors.New("nil tab")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	res, err := c.cdp.Call(ctx, tab.cdpSessionID, "Page.captureScreenshot", map[string]any{
+		"format":  "jpeg",
+		"quality": 80,
+	})
+	cancel()
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Data string `json:"data"`
+	}
+	if err := decodeCDPResult(res, &out); err != nil || out.Data == "" {
+		return errors.New("Page.captureScreenshot 响应非法")
+	}
+	payload, err := base64.StdEncoding.DecodeString(out.Data)
+	if err != nil || len(payload) == 0 || len(payload) > browserproto.MaxFramePayloadBytes {
+		return errors.New("静态首帧图像非法或超限")
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(payload))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 3840 || cfg.Height > 2160 {
+		return errors.New("静态首帧尺寸非法")
+	}
+	c.enqueueFrame(tab.id, browserproto.CodecJPEG, cfg.Width, cfg.Height, payload)
+	return nil
+}
+
 func (c *sessionController) startScreencast(tab *sessionTab) error {
 	c.screencastMu.Lock()
 	defer c.screencastMu.Unlock()
@@ -684,7 +797,15 @@ func (c *sessionController) switchScreencast(tab *sessionTab) {
 		c.stopScreencastLocked(previous)
 	}
 	c.frameGate.AdvanceEpoch()
-	if tab != nil {
+	c.mu.Lock()
+	paused := c.streamPaused
+	c.mu.Unlock()
+	if tab != nil && !paused {
+		// Fallback activation after a tab closes is also a restart on a pre-existing page;
+		// capture one internal keyframe because static pages are not guaranteed to damage.
+		if err := c.captureStaticKeyframe(tab); err != nil {
+			c.emitError(browserproto.CodeRuntimeUnavailable, "回退静态首帧捕获失败")
+		}
 		if err := c.startScreencastLocked(tab); err != nil {
 			c.emitError(browserproto.CodeRuntimeUnavailable, "切换画面推流失败")
 		}
