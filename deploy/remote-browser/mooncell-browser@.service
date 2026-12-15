@@ -1,0 +1,60 @@
+# Mooncell 轻量远程浏览器可选 Worker 服务模板（§2 / §3.3 / §5.1）
+#
+# 用法示例（以站点 oa 为例）：
+#   1. 创建专用非 root 账号与共享组：
+#        groupadd --system mooncell-browser
+#        useradd --system --no-create-home --shell /usr/sbin/nologin -g mooncell-browser mooncell-browser-oa
+#        usermod -aG mooncell-browser <console_user>
+#   2. 放置配置：
+#        /etc/mooncell-browser/sites.toml        (0640 root:mooncell-browser)
+#        /etc/mooncell-browser/oa.toml           (0640 root:mooncell-browser)
+#   3. 离线自检（必须以目标非 root 服务账号执行）：
+#        sudo -u mooncell-browser-oa /opt/mooncell/browser/mooncell-browser --config /etc/mooncell-browser/oa.toml --check
+#   4. 启用服务：
+#        systemctl daemon-reload
+#        systemctl enable --now mooncell-browser@oa
+#
+# 重要安全提醒：
+#   - 严禁以 root 运行 mooncell-browser；进程启动时若检测到 euid=0 会直接拒绝退出。
+#   - 不要在 Chromium 启动参数中添加 --no-sandbox 或 --remote-debugging-port。
+#   - 若目标发行版 Chromium 依赖 setuid chrome-sandbox，请勿开启 NoNewPrivileges=yes；
+#     仅在内核开启非特权 user namespace 沙箱且自检通过时再酌情开启。
+
+[Unit]
+Description=Mooncell Remote Browser Worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 每个站点实例使用独立非 root 账号（如 mooncell-browser-oa），避免跨站点共享 UID 与出站规则。
+User=mooncell-browser-%i
+Group=mooncell-browser
+
+# 运行时套接字目录 /run/mooncell-browser/%i 权限 0750（属主 worker，属组 mooncell-browser 供 Console 连接）。
+RuntimeDirectory=mooncell-browser/%i
+RuntimeDirectoryMode=0750
+
+# 会话隔离临时目录 /var/lib/mooncell-browser/%i 权限 0700（仅本站点 worker 独占，禁止其他用户读写）。
+StateDirectory=mooncell-browser/%i
+StateDirectoryMode=0700
+
+WorkingDirectory=/var/lib/mooncell-browser/%i
+ExecStart=/opt/mooncell/browser/mooncell-browser --config /etc/mooncell-browser/%i.toml
+
+# 进程树强制回收：停服或崩溃时由 systemd 按 control-group 清理全部 Chromium 子进程（§3.3）。
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# 保守试点资源上限（单会话 1-3 标签建议基线；请按 §10.2 实测峰值留足余量后调整）。
+MemoryMax=1536M
+TasksMax=256
+LimitNOFILE=8192
+
+UMask=0027
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

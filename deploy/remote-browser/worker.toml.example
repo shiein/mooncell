@@ -1,0 +1,13 @@
+# Mooncell 轻量远程浏览器单站点 Worker 配置样例（§5.1）
+#
+# 建议路径：/etc/mooncell-browser/<site_id>.toml（例如 /etc/mooncell-browser/oa.toml）
+# 建议权限：0640 root:mooncell-browser
+#
+# console_user 必须与实际运行 mooncell-console 的 Linux 用户名一致，
+# Worker 在 Linux 上通过 SO_PEERCRED 强校验 Console 进程 UID。
+
+site_id = "oa"
+console_user = "mooncell"
+sites_file = "/etc/mooncell-browser/sites.toml"
+browser_bin = "/usr/bin/chromium"
+work_dir = "/var/lib/mooncell-browser/oa"

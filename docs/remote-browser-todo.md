@@ -116,7 +116,7 @@
 
 ### Milestone M3：离线交付物、安装模板与验收报告（A12）
 
-- [ ] **M3.1 离线构建、部署模板与回滚文档**
+- [x] **M3.1 离线构建、部署模板与回滚文档**
   - 保持 `deploy/build-release.sh` 原基础包不变，新增可选附加打包脚本或参数产出 `mooncell-browser`（Linux `amd64`/`arm64`）、systemd 服务模板（显式非 root `User=`/`Group=`、`MemoryMax`/`TasksMax` 示例、目录 `0750` 权限）、`sites.toml` 与 `worker.toml` 脱敏样例、离线安装/卸载/回滚说明。
   - 完成 A12（离线兼容升级、关闭功能回退）验证与 §10.2 轻量化测量（1 标签 1366×768、3 标签 1080p、PSS/内存/带宽/首屏/输入延迟/20 轮回收）。
   - 输出验收报告 `docs/remote-browser-acceptance-report.md`：按 A01–A12 列明环境、步骤、实测结果、性能数据，**如实单列未验证项**（如 UOS/麒麟真机、内网 CA、真实人工中文输入法、真实反向代理等）。

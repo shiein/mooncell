@@ -1,0 +1,29 @@
+# Mooncell 轻量远程浏览器站点策略只读样例（§5.1）
+#
+# 建议路径：/etc/mooncell-browser/sites.toml
+# 建议权限：0640 root:mooncell-browser（Console 与 Worker 只读；不得由 Web 页面修改）
+#
+# 注意：
+#   - policy_digest 由 id、home_url、navigation_origins、resource_origins 及所有能力开关计算 SHA-256；
+#     仅修改 name 不会令既有用户授权失效，任何来源或能力开关变更均需管理员在「用户管理」重新审阅授权。
+#   - 严禁使用通配符、用户凭据或非允许协议；resource_origins 允许的资源源不可作为顶层页面导航。
+#   - 试点上线时 allow_upload / allow_download / allow_clipboard 默认全部保持 false。
+
+[[sites]]
+id = "oa"
+name = "内网办公系统"
+home_url = "https://oa.intranet.example/"
+navigation_origins = [
+  "https://oa.intranet.example",
+  "https://sso.intranet.example",
+]
+resource_origins = [
+  "https://static.intranet.example",
+  "wss://oa.intranet.example",
+]
+socket = "/run/mooncell-browser/oa/control.sock"
+worker_user = "mooncell-browser-oa"
+allow_upload = false
+allow_download = false
+allow_clipboard = false
+max_file_mib = 20

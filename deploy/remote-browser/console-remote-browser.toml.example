@@ -1,0 +1,20 @@
+# 追加到 Mooncell Console 现有 config.toml 的可选配置片段（§5.1 / §6.1）
+#
+# 发布前先以 enabled = false 部署并回归既有模块；
+# 仅在完成 mooncell-browser --check 与 HTTPS 入口核验后，再改为 enabled = true 重启 Console。
+
+[remote_browser]
+enabled = false
+# 仅允许单个 HTTPS 来源（不含路径、查询串或通配符）；域名与 IP 同时存在时固定选一个正式入口。
+public_origin = "https://mooncell.intranet.example"
+# 若前方存在反向代理终止 TLS，仅填入直接上游代理的精确 IP 或 CIDR（禁止 0.0.0.0/0）；直连 TLS 留空 []。
+trusted_proxies = []
+sites_file = "/etc/mooncell-browser/sites.toml"
+
+# 保守试点配额与生命周期参数（可按实测峰值调整）
+max_sessions_total = 1
+max_sessions_per_user = 1
+max_tabs = 3
+startup_timeout_seconds = 15
+idle_timeout_minutes = 15
+reconnect_seconds = 30
