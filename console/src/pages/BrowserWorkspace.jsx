@@ -78,6 +78,8 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [imeBarText, setImeBarText] = React.useState('');
   const [imePos, setImePos] = React.useState(null); // {x, y} 最近一次页内点击位置
   const [idleWarning, setIdleWarning] = React.useState(null); // {deadlineUnixMs, remainingSec}
+  const [idleContinuePending, setIdleContinuePending] = React.useState(false);
+  const [idleNow, setIdleNow] = React.useState(() => Date.now());
   const [dialog, setDialog] = React.useState(null); // {dialogId, tabId, kind, origin, message, defaultPrompt}
   const [dialogPrompt, setDialogPrompt] = React.useState('');
   const [transfers, setTransfers] = React.useState([]);
@@ -148,6 +150,13 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   React.useEffect(() => {
     sendControlRef.current = sendControl;
   }, [sendControl]);
+
+  React.useEffect(() => {
+    if (!idleWarning) return undefined;
+    setIdleNow(Date.now());
+    const timer = window.setInterval(() => setIdleNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [idleWarning]);
 
   const sendControlDirect = React.useCallback((payload) => {
     const fn = sendControlRef.current;
@@ -404,6 +413,11 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             break;
           case 'idleWarning':
             setIdleWarning(msg.idleWarning || null);
+            setIdleContinuePending(false);
+            break;
+          case 'idleContinue':
+            setIdleContinuePending(false);
+            setIdleWarning(null);
             break;
           case 'notice':
             if (msg.text) {
@@ -420,6 +434,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             }
             break;
           case 'error':
+            setIdleContinuePending(false);
             if (msg.error && msg.error.code !== 'STALE_EPOCH') {
               toast(friendlyRemoteBrowserError(msg.error), { tone: 'error', icon: 'alert' });
             }
@@ -427,6 +442,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
           case 'closed':
             clearCanvas();
             setIdleWarning(null);
+            setIdleContinuePending(false);
             setDialog(null);
             setSessionId(null);
             pressedKeysRef.current.clear();
@@ -633,6 +649,7 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     }
     clearCanvas();
     setIdleWarning(null);
+    setIdleContinuePending(false);
     setDialog(null);
     setSessionId(null);
     setTabs([]);
@@ -783,6 +800,10 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     phase === 'conflict' ? { tone: 'warn', text: '远程会话 · 已占用' } :
     phase === 'ended' ? { tone: 'outline', text: '远程会话 · 已结束' } :
     { tone: 'outline', text: '远程会话 · 未启动' };
+
+  const idleRemainingSec = idleWarning
+    ? Math.max(0, Math.ceil((idleWarning.deadlineUnixMs - idleNow) / 1000))
+    : 0;
 
   return (
     <div className="rb-shell" data-screen-label="远程浏览器工作台">
@@ -1055,14 +1076,20 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             <div className="rb-modal">
               <div style={{ fontWeight: 600, fontSize: 15 }}>远程浏览器会话即将空闲到期</div>
               <div className="rb-modal-body">
-                为释放服务器浏览器资源，若不继续操作，会话将在约 {idleWarning.remainingSec || 60} 秒后自动关闭并清理临时数据。当前已暂停转发页面输入。
+                为释放服务器浏览器资源，若不继续操作，会话将在约 {idleRemainingSec} 秒后自动关闭并清理临时数据。当前已暂停转发页面输入。
               </div>
               <div className="rb-modal-foot">
                 <Btn variant="destructive-outline" onClick={handleEndSession}>结束会话</Btn>
-                <Btn variant="primary" icon="check" onClick={() => {
-                  sendControl({ type: 'continue', epoch: epochRef.current });
-                  setIdleWarning(null);
-                }}>继续会话</Btn>
+                <Btn
+                  variant="primary"
+                  icon="check"
+                  disabled={idleContinuePending}
+                  onClick={() => {
+                    if (sendControl({ type: 'continue', epoch: epochRef.current })) {
+                      setIdleContinuePending(true);
+                    }
+                  }}
+                >{idleContinuePending ? '确认中…' : '继续会话'}</Btn>
               </div>
             </div>
           </div>

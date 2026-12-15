@@ -23,6 +23,7 @@ const (
 	streamFrameQueueSize     = 4
 	streamMaxRateViolations  = 5
 	streamLoginTouchInterval = 5 * time.Second
+	idleWarningLeadTime      = time.Minute
 )
 
 type wsOutboundFrame struct {
@@ -146,15 +147,24 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	streamCtx, cancelStream := context.WithCancel(context.Background())
 	defer cancelStream()
 	closeReasonCh := make(chan string, 1)
+	idleWarningCh := make(chan browserproto.IdleWarningInfo, 1)
 	controllerID := "ctrl_" + randomHex(8)
-	attachedSnap, err := s.sessions.AttachController(p, sessionID, controllerID, func(reason string) {
-		if reason == "" {
-			reason = "会话已结束"
-		}
-		select {
-		case closeReasonCh <- reason:
-		default:
-		}
+	attachedSnap, err := s.sessions.AttachController(p, sessionID, controllerID, ControllerCallbacks{
+		OnClose: func(reason string) {
+			if reason == "" {
+				reason = "会话已结束"
+			}
+			select {
+			case closeReasonCh <- reason:
+			default:
+			}
+		},
+		OnIdleWarning: func(info browserproto.IdleWarningInfo) {
+			select {
+			case idleWarningCh <- info:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		if errors.Is(err, ErrControllerConflict) {
@@ -276,6 +286,22 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
+	// A warning already issued before a disconnect must be visible again on reconnect.
+	// New warnings arrive through the controller callback and are pumped independently
+	// of worker events so they cannot be starved by browser traffic.
+	go pumpIdleWarnings(streamCtx, snap, idleWarningCh, enqueueControl)
+	if info, pending := s.sessions.CurrentIdleWarning(sessionID); pending {
+		enqueueControl(browserproto.ServerEvent{
+			Type:        browserproto.EvtIdleWarning,
+			SessionID:   snap.ID,
+			SiteID:      snap.SiteID,
+			IdleWarning: &info,
+		})
+	}
+	// If the controller reconnects inside the warning lead before the next periodic sweep,
+	// issue the one-shot warning immediately instead of leaving a few unprotected seconds.
+	s.dispatchIdleWarnings()
+
 	// Start asynchronous worker forwarding only after ready is first in the control queue;
 	// subscription buffering ensures no event is lost meanwhile.
 	go s.pumpWorkerEvents(streamCtx, cancelStream, snap, workerEvents, enqueueControl, enqueueBinary)
@@ -351,14 +377,47 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		touch, cmdErr := s.forwardClientCommand(streamCtx, site, snap, msg)
+		touch, cmdErr := s.forwardClientCommand(streamCtx, p, site, snap, controllerID, msg)
 		if cmdErr != nil {
 			enqueueControl(streamErrorEvent(snap, streamErrorPayload(cmdErr)))
 			continue
 		}
 		if touch {
-			s.sessions.TouchActivity(sessionID)
-			toucher.trigger()
+			// ConfirmIdleContinue has already slid the browser idle deadline atomically.
+			// Other commands are counted only if no warning/detach/expiry won the race
+			// while the Worker was executing them; this prevents warning-overlay bypasses.
+			activityAccepted := msg.Type == browserproto.MsgContinue ||
+				s.sessions.AcceptActivity(p, sessionID, controllerID)
+			if activityAccepted {
+				toucher.trigger()
+				if msg.Type == browserproto.MsgContinue {
+					enqueueControl(browserproto.ServerEvent{
+						Type:      browserproto.EvtIdleContinue,
+						SessionID: snap.ID,
+						SiteID:    snap.SiteID,
+						Epoch:     msg.Epoch,
+					})
+				}
+			}
+		}
+	}
+}
+
+func pumpIdleWarnings(ctx context.Context, snap SessionSnapshot, warnings <-chan browserproto.IdleWarningInfo,
+	enqueueControl func(browserproto.ServerEvent) bool) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case info := <-warnings:
+			if !enqueueControl(browserproto.ServerEvent{
+				Type:        browserproto.EvtIdleWarning,
+				SessionID:   snap.ID,
+				SiteID:      snap.SiteID,
+				IdleWarning: &info,
+			}) {
+				return
+			}
 		}
 	}
 }
@@ -540,6 +599,10 @@ func streamErrorPayload(err error) browserproto.ErrorPayload {
 	}
 	lower := strings.ToLower(msg)
 	switch {
+	case errors.Is(err, ErrControllerConflict):
+		return browserproto.ErrorPayload{Code: browserproto.CodeControllerConflict, Message: msg}
+	case errors.Is(err, ErrSessionConflict):
+		return browserproto.ErrorPayload{Code: browserproto.CodeSessionConflict, Message: msg}
 	case errors.Is(err, context.DeadlineExceeded), strings.Contains(lower, "deadline"), strings.Contains(lower, "timeout"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeRuntimeUnavailable, Message: "浏览器服务响应超时", Retryable: true}
 	case strings.Contains(lower, "epoch") || strings.Contains(lower, "stale") || strings.Contains(lower, "代次"):
@@ -585,10 +648,17 @@ func (s *Service) syncWorkerSession(ctx context.Context, site *CompiledSite, wor
 
 // forwardClientCommand validates one browser control envelope and forwards exactly one
 // fixed-shape IPC payload. It returns touch=true only for real user activity.
-func (s *Service) forwardClientCommand(ctx context.Context, site *CompiledSite, snap SessionSnapshot,
-	msg browserproto.ClientMessage) (bool, error) {
+func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *CompiledSite, snap SessionSnapshot,
+	controllerID string, msg browserproto.ClientMessage) (bool, error) {
 	if len(msg.TabID) > 64 || len(msg.DialogID) > 64 || len(msg.TransferID) > 96 {
 		return false, errors.New("标识符长度超出协议上限")
+	}
+	if _, err := s.sessions.ValidateController(p, snap.ID, controllerID); err != nil {
+		return false, err
+	}
+	if s.sessions.IdleWarningPending(snap.ID) &&
+		msg.Type != browserproto.MsgContinue && msg.Type != browserproto.MsgFrameAck {
+		return false, errors.New("空闲提醒待确认：请先明确选择继续会话或结束会话")
 	}
 
 	switch msg.Type {
@@ -674,7 +744,22 @@ func (s *Service) forwardClientCommand(ctx context.Context, site *CompiledSite, 
 		if msg.Epoch == 0 {
 			return false, errors.New("continue 缺少输入代次")
 		}
-		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCContinue, nil, 2*time.Second); err != nil {
+		if !s.sessions.IdleWarningPending(snap.ID) {
+			return false, errors.New("当前没有待确认的空闲提醒")
+		}
+		if s.sessionValidator != nil && !s.sessionValidator(p.LeaseID) {
+			return false, errors.New("登录态已失效，不能继续远程浏览器会话")
+		}
+		if !s.isSiteStillAuthorized(p, site) {
+			return false, errors.New("站点权限已撤销或策略已更新，不能继续远程浏览器会话")
+		}
+		// The Worker re-checks the current frame/input epoch before renewing its own lease;
+		// Console then atomically re-checks warning state, controller ownership, and deadline.
+		payload := browserproto.ContinuePayload{Epoch: msg.Epoch}
+		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCContinue, payload, 2*time.Second); err != nil {
+			return false, err
+		}
+		if _, err := s.sessions.ConfirmIdleContinue(p, snap.ID, controllerID); err != nil {
 			return false, err
 		}
 		return true, nil

@@ -258,3 +258,70 @@ func TestSanitizeWorkerErrorRedactsHostPathsAndCDPMethods(t *testing.T) {
 		t.Fatalf("sanitizer must not destroy validation origin context: %q", got)
 	}
 }
+
+func TestWorkerContinueRequiresCurrentEpoch(t *testing.T) {
+	site, err := remotebrowser.CompileSite(remotebrowser.SitePolicy{
+		ID:                "oa",
+		Name:              "测试站点",
+		HomeURL:           "https://oa.example.invalid/",
+		NavigationOrigins: []string{"https://oa.example.invalid"},
+		Socket:            "/tmp/oa-test.sock",
+		WorkerUser:        "mooncell-browser-oa",
+	})
+	if err != nil {
+		t.Fatalf("CompileSite: %v", err)
+	}
+	srv := &Server{
+		loaded:   &LoadedConfig{Site: site},
+		sessions: make(map[string]*workerSession),
+	}
+	sc := newServerConn(srv, nil)
+	ctl := &sessionController{
+		frameGate: NewFrameGate(),
+		leaseTTL:  time.Minute,
+	}
+	srv.sessions["ws_continue"] = &workerSession{id: "ws_continue", ctl: ctl, owner: sc}
+
+	callContinue := func(requestID string, epoch uint64) browserproto.IPCEnvelope {
+		t.Helper()
+		payload, err := json.Marshal(browserproto.ContinuePayload{Epoch: epoch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+			ProtocolVersion: browserproto.ProtocolVersion,
+			RequestID:       requestID,
+			Kind:            browserproto.IPCContinue,
+			SiteID:          site.Policy.ID,
+			PolicyDigest:    site.PolicyDigest,
+			WorkerSessionID: "ws_continue",
+			Payload:         payload,
+		})
+		select {
+		case pkt := <-sc.highCh:
+			var out browserproto.IPCEnvelope
+			if err := browserproto.DecodeStrictJSON(pkt.body, &out); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			return out
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for continue response")
+		}
+		return browserproto.IPCEnvelope{}
+	}
+
+	stale := callContinue("req-stale", 2)
+	if stale.Error == nil || stale.Error.Code != browserproto.CodeStaleEpoch {
+		t.Fatalf("stale epoch response: %+v", stale)
+	}
+	if !ctl.leaseExpiresAt.IsZero() {
+		t.Fatal("stale continue must not renew worker lease")
+	}
+	ok := callContinue("req-current", 1)
+	if ok.Error != nil {
+		t.Fatalf("current epoch rejected: %+v", ok.Error)
+	}
+	if ctl.leaseExpiresAt.IsZero() {
+		t.Fatal("valid continue did not renew worker lease")
+	}
+}

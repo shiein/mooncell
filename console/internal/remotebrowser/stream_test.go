@@ -58,6 +58,15 @@ func (f *streamFakeWorker) CallSession(_ context.Context, _ *CompiledSite, _ str
 	if err != nil {
 		return nil, err
 	}
+	if kind == browserproto.IPCContinue {
+		var p browserproto.ContinuePayload
+		if err := browserproto.DecodeStrictJSON(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.Epoch != f.syncResult.Epoch {
+			return nil, errors.New("输入代次已过期")
+		}
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, streamWorkerCall{Kind: kind, Payload: raw})
 	f.mu.Unlock()
@@ -585,4 +594,89 @@ func TestStreamErrorPayloadDoesNotMisclassifyValidation(t *testing.T) {
 	if payload.Code != browserproto.CodeInvalidRequest {
 		t.Fatalf("unexpected validation classification: %+v", payload)
 	}
+}
+
+func TestSessionStreamIdleWarningBlocksInputAndAcknowledgesContinue(t *testing.T) {
+	h := newStreamTestHarness(t)
+	// Keep the real 15-minute configuration, but move this test session into its final
+	// warning minute. The one-shot server sweep/attach path must deliver exactly one warning.
+	h.service.sessions.mu.Lock()
+	sess := h.service.sessions.sessions[h.snapshot.ID]
+	if sess == nil {
+		h.service.sessions.mu.Unlock()
+		t.Fatal("test session missing")
+	}
+	sess.IdleDeadline = time.Now().Add(30 * time.Second)
+	h.service.sessions.mu.Unlock()
+
+	conn := h.dial(t)
+	ready := readWSEvent(t, conn)
+	if ready.Type != browserproto.EvtReady {
+		t.Fatalf("expected ready, got %s", ready.Type)
+	}
+	warning := readWSEvent(t, conn)
+	if warning.Type != browserproto.EvtIdleWarning || warning.IdleWarning == nil {
+		t.Fatalf("expected idleWarning after ready, got %s %+v", warning.Type, warning)
+	}
+	if warning.IdleWarning.RemainingSec < 1 || warning.IdleWarning.RemainingSec > 31 {
+		t.Fatalf("unexpected remainingSec: %+v", warning.IdleWarning)
+	}
+
+	// Reconnecting inside the warning window must show the warning again rather than
+	// silently dropping the blocking state with the old WebSocket.
+	_ = conn.Close(websocket.StatusNormalClosure, "")
+	waitForCondition(t, "first controller detaches", func() bool {
+		snap, ok := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID)
+		return ok && snap.State == StateDetached && !snap.HasController
+	})
+	conn = h.dial(t)
+	ready = readWSEvent(t, conn)
+	if ready.Type != browserproto.EvtReady {
+		t.Fatalf("expected reconnect ready, got %s", ready.Type)
+	}
+	warning = readWSEvent(t, conn)
+	if warning.Type != browserproto.EvtIdleWarning || warning.IdleWarning == nil {
+		t.Fatalf("expected resent idleWarning on reconnect, got %s %+v", warning.Type, warning)
+	}
+
+	// Ordinary input is held server-side while the warning is pending; it must not reach Worker.
+	writeWSJSON(t, conn, browserproto.ClientMessage{
+		Type: browserproto.MsgPointer, TabID: "t1", Epoch: 2, Action: "move", X: 10, Y: 10,
+	})
+	blocked := readWSEvent(t, conn)
+	if blocked.Type != browserproto.EvtError || blocked.Error == nil || !strings.Contains(blocked.Error.Message, "空闲提醒") {
+		t.Fatalf("expected idle-warning input rejection, got %s %+v", blocked.Type, blocked)
+	}
+	for _, kind := range h.worker.callKinds() {
+		if kind == browserproto.IPCInput {
+			t.Fatal("input reached worker while idle warning was pending")
+		}
+	}
+
+	// A stale input epoch is rejected by the Worker boundary and must not clear the warning.
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgContinue, Epoch: 1})
+	stale := readWSEvent(t, conn)
+	if stale.Type != browserproto.EvtError || stale.Error == nil {
+		t.Fatalf("expected stale continue error, got %s %+v", stale.Type, stale)
+	}
+	if !h.service.sessions.IdleWarningPending(h.snapshot.ID) {
+		t.Fatal("stale continue must not clear pending idle warning")
+	}
+
+	// Valid continue is acknowledged explicitly; only that acknowledgement may unblock input.
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgContinue, Epoch: 2})
+	continued := readWSEvent(t, conn)
+	if continued.Type != browserproto.EvtIdleContinue {
+		t.Fatalf("expected idleContinue acknowledgement, got %s %+v", continued.Type, continued)
+	}
+	if h.service.sessions.IdleWarningPending(h.snapshot.ID) {
+		t.Fatal("valid continue did not clear server-side warning")
+	}
+	waitForCondition(t, "login lease touch after valid continue", func() bool { return h.touchCount() == 1 })
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{
+		Type: browserproto.MsgPointer, TabID: "t1", Epoch: 2, Action: "move", X: 12, Y: 12,
+	})
+	h.worker.waitForKind(t, browserproto.IPCInput)
+	_ = conn.Close(websocket.StatusNormalClosure, "")
 }

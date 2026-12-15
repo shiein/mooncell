@@ -951,15 +951,29 @@ func TestLiveConsoleWorkerWSSBridgeOA(t *testing.T) {
 		t.Fatalf("unexpected resized frame dimensions: %+v", resizedFrame.Header)
 	}
 
+	// Continue is intentionally strict in M1: outside an active idle-warning window it
+	// must be rejected rather than acting as a hidden keepalive. The full accepted path
+	// is covered by deterministic stream lifecycle tests; here verify the live boundary
+	// emits an explicit protocol error and no idleContinue acknowledgement.
+	continueStart := probe.eventCount()
 	if err := probe.writeJSON(browserproto.ClientMessage{Type: browserproto.MsgContinue, Epoch: probe.latestEpoch()}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	if _, ok := probe.waitEventAfter(continueStart, 2*time.Second, func(ev browserproto.ServerEvent) bool {
+		return ev.Type == browserproto.EvtError && ev.Error != nil && strings.Contains(ev.Error.Message, "空闲提醒")
+	}); !ok {
+		t.Fatal("continue outside idle-warning window was not explicitly rejected")
+	}
 
 	probe.mu.Lock()
 	var streamErrors []browserproto.ErrorPayload
 	for _, ev := range probe.events {
-		if ev.Type == browserproto.EvtError && ev.Error != nil {
+		if ev.Type == browserproto.EvtIdleContinue {
+			probe.mu.Unlock()
+			t.Fatal("idleContinue acknowledgement emitted without an active warning")
+		}
+		if ev.Type == browserproto.EvtError && ev.Error != nil &&
+			!strings.Contains(ev.Error.Message, "空闲提醒") {
 			streamErrors = append(streamErrors, *ev.Error)
 		}
 	}

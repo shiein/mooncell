@@ -27,6 +27,7 @@ type Session struct {
 	TraceID         string
 	UserID          int64
 	Username        string
+	Role            string
 	LeaseID         string
 	SiteID          string
 	PolicyDigest    string
@@ -43,8 +44,9 @@ type Session struct {
 	HasController bool
 	ControllerID  string
 
-	cancelStart func()
-	closeStream func(reason string)
+	cancelStart   func()
+	closeStream   func(reason string)
+	warningStream func(info browserproto.IdleWarningInfo)
 }
 
 // SessionSnapshot is a read-only view returned to API handlers without holding the manager lock.
@@ -54,6 +56,7 @@ type SessionSnapshot struct {
 	TraceID         string
 	UserID          int64
 	Username        string
+	Role            string
 	LeaseID         string
 	SiteID          string
 	PolicyDigest    string
@@ -61,6 +64,9 @@ type SessionSnapshot struct {
 	Recoverable     bool
 	HasController   bool
 	IdleDeadline    time.Time
+	WarningSentAt   time.Time
+	CreatedAt       time.Time
+	DetachedAt      time.Time
 	Viewport        browserproto.Viewport
 }
 
@@ -71,6 +77,21 @@ var (
 	ErrRevokeInProgress   = errors.New("站点权限正在变更，请稍后重试")
 	ErrControllerConflict = errors.New("该会话已在其他窗口打开")
 )
+
+// ControllerCallbacks are owned by the single active stream controller. They are
+// invoked outside the manager lock and must never block session lifecycle cleanup.
+type ControllerCallbacks struct {
+	OnClose       func(reason string)
+	OnIdleWarning func(info browserproto.IdleWarningInfo)
+}
+
+// IdleWarningDispatch is a one-shot warning delivery captured after WarningSentAt
+// has already been marked, so concurrent sweeps cannot duplicate it.
+type IdleWarningDispatch struct {
+	SessionID string
+	Info      browserproto.IdleWarningInfo
+	Send      func()
+}
 
 type idempotencyRecord struct {
 	UserID    int64
@@ -116,6 +137,12 @@ func (m *SessionManager) now() time.Time {
 		return m.nowFn()
 	}
 	return time.Now()
+}
+
+// Now exposes the manager clock for lifecycle decisions that must agree with
+// MarkIdleWarnings/ConfirmIdleContinue, including deterministic tests.
+func (m *SessionManager) Now() time.Time {
+	return m.now()
 }
 
 // BeginDrain blocks new session creations and rejects self-update with ErrDraining
@@ -210,6 +237,7 @@ func (m *SessionManager) Reserve(p Principal, site *CompiledSite, requestID stri
 		TraceID:         NewTraceID(),
 		UserID:          p.UserID,
 		Username:        p.Username,
+		Role:            p.Role,
 		LeaseID:         p.LeaseID,
 		SiteID:          site.Policy.ID,
 		PolicyDigest:    site.PolicyDigest,
@@ -248,17 +276,22 @@ func (m *SessionManager) SetStartCancel(sessionID string, cancel func()) bool {
 	return true
 }
 
-// TouchActivity records accepted real user activity and slides the browser-session
-// idle deadline. Passive frames, frame acknowledgements, and application-level pings
-// must never call this method; only validated input/navigation/continue commands may.
-func (m *SessionManager) TouchActivity(sessionID string) bool {
+// AcceptActivity atomically records real user activity only if the exact controller
+// is still active, the session has not expired, and no idle warning won the race while
+// the Worker was executing the command. Passive frames, frame acknowledgements, and
+// application-level pings must never call this method.
+func (m *SessionManager) AcceptActivity(p Principal, sessionID, controllerID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[sessionID]
-	if !ok || s.State == StateClosing || s.State == StateClosed {
+	if !ok || s.State != StateActive || !s.HasController || s.ControllerID != controllerID ||
+		s.UserID != p.UserID || s.LeaseID != p.LeaseID {
 		return false
 	}
 	now := m.now()
+	if !now.Before(s.IdleDeadline) || !s.WarningSentAt.IsZero() {
+		return false
+	}
 	s.LastActivityAt = now
 	s.IdleDeadline = now.Add(time.Duration(m.cfg.IdleTimeoutMinutes) * time.Minute)
 	return true
@@ -317,7 +350,7 @@ func (m *SessionManager) GetForLogin(p Principal, sessionID string) (SessionSnap
 }
 
 // AttachController binds a single WebSocket controller to sessionID (never preempts an active controller).
-func (m *SessionManager) AttachController(p Principal, sessionID, controllerID string, closeFn func(reason string)) (SessionSnapshot, error) {
+func (m *SessionManager) AttachController(p Principal, sessionID, controllerID string, callbacks ControllerCallbacks) (SessionSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[sessionID]
@@ -327,12 +360,140 @@ func (m *SessionManager) AttachController(p Principal, sessionID, controllerID s
 	if s.HasController {
 		return SessionSnapshot{}, ErrControllerConflict
 	}
+	if !m.now().Before(s.IdleDeadline) {
+		return SessionSnapshot{}, errors.New("会话空闲时间已到期")
+	}
 	s.HasController = true
 	s.ControllerID = controllerID
-	s.closeStream = closeFn
+	s.closeStream = callbacks.OnClose
+	s.warningStream = callbacks.OnIdleWarning
 	s.State = StateActive
 	s.DetachedAt = time.Time{}
 	return snapshotOf(s), nil
+}
+
+// ValidateController re-checks exact login and live controller ownership before a
+// security-sensitive control-plane operation. It does not refresh activity by itself.
+func (m *SessionManager) ValidateController(p Principal, sessionID, controllerID string) (SessionSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.UserID != p.UserID || s.LeaseID != p.LeaseID || s.State == StateClosing || s.State == StateClosed {
+		return SessionSnapshot{}, errors.New("会话不存在或已结束")
+	}
+	if !s.HasController || s.ControllerID != controllerID {
+		return SessionSnapshot{}, ErrControllerConflict
+	}
+	if !m.now().Before(s.IdleDeadline) {
+		return SessionSnapshot{}, errors.New("会话空闲时间已到期")
+	}
+	return snapshotOf(s), nil
+}
+
+// IdleWarningPending reports whether ordinary input must be held until explicit continue.
+func (m *SessionManager) IdleWarningPending(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	return ok && s.State == StateActive && !s.WarningSentAt.IsZero()
+}
+
+// CurrentIdleWarning returns the already-issued warning as observed by the manager clock.
+// It is used when a replacement control connection attaches after the original warning.
+func (m *SessionManager) CurrentIdleWarning(sessionID string) (browserproto.IdleWarningInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.WarningSentAt.IsZero() {
+		return browserproto.IdleWarningInfo{}, false
+	}
+	now := m.now()
+	if !now.Before(s.IdleDeadline) {
+		return browserproto.IdleWarningInfo{}, false
+	}
+	remaining := s.IdleDeadline.Sub(now)
+	remainingSec := int((remaining + time.Second - 1) / time.Second)
+	if remainingSec < 1 {
+		remainingSec = 1
+	}
+	return browserproto.IdleWarningInfo{DeadlineUnixMs: s.IdleDeadline.UnixMilli(), RemainingSec: remainingSec}, true
+}
+
+// ConfirmIdleContinue atomically validates the warning window, exact controller, and
+// deadline, then slides the idle deadline. Expired sessions cannot be resurrected.
+func (m *SessionManager) ConfirmIdleContinue(p Principal, sessionID, controllerID string) (SessionSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.UserID != p.UserID || s.LeaseID != p.LeaseID || s.State != StateActive {
+		return SessionSnapshot{}, errors.New("会话不存在或已结束")
+	}
+	if !s.HasController || s.ControllerID != controllerID {
+		return SessionSnapshot{}, ErrControllerConflict
+	}
+	now := m.now()
+	if s.WarningSentAt.IsZero() {
+		return SessionSnapshot{}, errors.New("当前没有待确认的空闲提醒")
+	}
+	if !now.Before(s.IdleDeadline) {
+		return SessionSnapshot{}, errors.New("空闲续期截止时间已过")
+	}
+	s.LastActivityAt = now
+	s.IdleDeadline = now.Add(time.Duration(m.cfg.IdleTimeoutMinutes) * time.Minute)
+	s.WarningSentAt = time.Time{}
+	return snapshotOf(s), nil
+}
+
+// MarkIdleWarnings marks due active sessions once and returns non-blocking senders.
+// The mark happens under the manager lock; actual WebSocket enqueue happens outside it.
+func (m *SessionManager) MarkIdleWarnings(lead time.Duration) []IdleWarningDispatch {
+	m.mu.Lock()
+	type captured struct {
+		sessionID string
+		info      browserproto.IdleWarningInfo
+		send      func(browserproto.IdleWarningInfo)
+	}
+	var due []captured
+	now := m.now()
+	for id, s := range m.sessions {
+		if s.State != StateActive || !s.HasController || s.warningStream == nil || !s.WarningSentAt.IsZero() {
+			continue
+		}
+		if !now.Before(s.IdleDeadline) || s.IdleDeadline.After(now.Add(lead)) {
+			continue
+		}
+		remaining := s.IdleDeadline.Sub(now)
+		remainingSec := int((remaining + time.Second - 1) / time.Second)
+		if remainingSec < 1 {
+			remainingSec = 1
+		}
+		s.WarningSentAt = now
+		send := s.warningStream
+		info := browserproto.IdleWarningInfo{
+			DeadlineUnixMs: s.IdleDeadline.UnixMilli(),
+			RemainingSec:   remainingSec,
+		}
+		due = append(due, captured{
+			sessionID: id,
+			info:      info,
+			send:      send,
+		})
+	}
+	m.mu.Unlock()
+
+	out := make([]IdleWarningDispatch, 0, len(due))
+	for _, item := range due {
+		send := item.send
+		info := item.info
+		out = append(out, IdleWarningDispatch{
+			SessionID: item.sessionID,
+			Info:      info,
+			Send: func() {
+				send(info)
+			},
+		})
+	}
+	return out
 }
 
 // DetachController releases the active controller and enters StateDetached for reconnect_seconds (§5.4).
@@ -348,6 +509,7 @@ func (m *SessionManager) DetachController(sessionID, controllerID string) bool {
 	s.HasController = false
 	s.ControllerID = ""
 	s.closeStream = nil
+	s.warningStream = nil
 	if s.State == StateActive {
 		s.State = StateDetached
 		s.DetachedAt = m.now()
@@ -368,6 +530,7 @@ func (m *SessionManager) MarkClosing(sessionID, reason string) (SessionSnapshot,
 	cancelStart := s.cancelStart
 	closeStream := s.closeStream
 	s.closeStream = nil
+	s.warningStream = nil
 	s.HasController = false
 	s.ControllerID = ""
 	snap := snapshotOf(s)
@@ -399,6 +562,18 @@ func (m *SessionManager) Release(sessionID string) {
 		}
 	}
 	delete(m.sessions, sessionID)
+}
+
+// ListSnapshots returns stable snapshots without changing session state. Lifecycle
+// decisions that close a session must still win MarkClosing afterwards.
+func (m *SessionManager) ListSnapshots() []SessionSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SessionSnapshot, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		out = append(out, snapshotOf(s))
+	}
+	return out
 }
 
 // CollectMatching returns snapshots of all sessions matching predicate and marks them closing.
@@ -439,6 +614,7 @@ func snapshotOf(s *Session) SessionSnapshot {
 		TraceID:         s.TraceID,
 		UserID:          s.UserID,
 		Username:        s.Username,
+		Role:            s.Role,
 		LeaseID:         s.LeaseID,
 		SiteID:          s.SiteID,
 		PolicyDigest:    s.PolicyDigest,
@@ -446,6 +622,9 @@ func snapshotOf(s *Session) SessionSnapshot {
 		Recoverable:     s.State == StateDetached && !s.HasController,
 		HasController:   s.HasController,
 		IdleDeadline:    s.IdleDeadline,
+		WarningSentAt:   s.WarningSentAt,
+		CreatedAt:       s.CreatedAt,
+		DetachedAt:      s.DetachedAt,
 		Viewport:        s.Viewport,
 	}
 }

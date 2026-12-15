@@ -81,7 +81,7 @@
 
 ### Milestone M1：核心功能完善、安全与全量验收（A01–A09、A11–A12）
 
-- [ ] **M1.1 完整生命周期、空闲提醒、撤权竞态与自更新排空测试**
+- [x] **M1.1 完整生命周期、空闲提醒、撤权竞态与自更新排空测试**
   - 实现服务端空闲倒计时预警（到期前下发 `idleWarning` 带 `deadlineUnixMs`，遮蔽普通输入，仅接受合法 `continue` 复核登录+授权+控制端+截止时间后续期；超期不可复活）。
   - 完善周期巡检：校验 `loginSessionActive`、当前 `HasValidSiteGrant`、断线 `reconnect_seconds` 回收与启动超时回收。
   - 补全单测与并发竞态测试（`-race`）：

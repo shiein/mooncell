@@ -395,7 +395,22 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respond(nil)
 		}
 
-	case browserproto.IPCContinue, browserproto.IPCLeaseRenew:
+	case browserproto.IPCContinue:
+		var p browserproto.ContinuePayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "continue 参数非法")
+			return
+		}
+		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+		} else if err := ctl.requireCurrentEpoch(p.Epoch); err != nil {
+			respondErr(browserproto.CodeStaleEpoch, sanitizeWorkerError(err, s.loaded))
+		} else {
+			ctl.renewLeaseDefault()
+			respond(nil)
+		}
+
+	case browserproto.IPCLeaseRenew:
 		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
 		} else {

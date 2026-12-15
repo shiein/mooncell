@@ -63,17 +63,18 @@ type ClientMessage struct {
 type ServerEventType string
 
 const (
-	EvtReady       ServerEventType = "ready"
-	EvtTabs        ServerEventType = "tabs"
-	EvtDialog      ServerEventType = "dialog"
-	EvtIdleWarning ServerEventType = "idleWarning"
-	EvtTransfer    ServerEventType = "transfer"
-	EvtClipboard   ServerEventType = "clipboard"
-	EvtFileChooser ServerEventType = "fileChooser"
-	EvtNotice      ServerEventType = "notice"
-	EvtError       ServerEventType = "error"
-	EvtClosed      ServerEventType = "closed"
-	EvtPong        ServerEventType = "pong"
+	EvtReady        ServerEventType = "ready"
+	EvtTabs         ServerEventType = "tabs"
+	EvtDialog       ServerEventType = "dialog"
+	EvtIdleWarning  ServerEventType = "idleWarning"
+	EvtIdleContinue ServerEventType = "idleContinue"
+	EvtTransfer     ServerEventType = "transfer"
+	EvtClipboard    ServerEventType = "clipboard"
+	EvtFileChooser  ServerEventType = "fileChooser"
+	EvtNotice       ServerEventType = "notice"
+	EvtError        ServerEventType = "error"
+	EvtClosed       ServerEventType = "closed"
+	EvtPong         ServerEventType = "pong"
 )
 
 // TabState is the sanitized representation of a single remote tab (§7.1).
@@ -256,6 +257,11 @@ type ResizePayload struct {
 	Epoch    uint64   `json:"epoch,omitempty"`
 	Viewport Viewport `json:"viewport"`
 	Zoom     float64  `json:"zoom,omitempty"`
+}
+
+// ContinuePayload confirms an active idle warning for the current input epoch.
+type ContinuePayload struct {
+	Epoch uint64 `json:"epoch"`
 }
 
 // DialogResponsePayload resolves a pending remote JavaScript dialog.

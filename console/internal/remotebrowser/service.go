@@ -135,9 +135,8 @@ func (s *Service) VisibleForUser(userID int64, isAdmin bool) bool {
 	return err == nil && ok
 }
 
-// Start launches background idle/reconnect/login-expiry sweep loops.
-// TODO(devin)[M1]: Implement exact idle-warning countdown, reconnect_seconds reap,
-// and periodic loginSessionActive + grant validity check in this loop (§5.4).
+// Start launches the periodic lifecycle sweep: idle warning/expiry, startup timeout,
+// reconnect-window expiry, login validity, and current grant/policy validation (§5.4).
 func (s *Service) Start() {
 	if !s.Enabled() {
 		return
@@ -156,27 +155,60 @@ func (s *Service) Start() {
 	}()
 }
 
+func (s *Service) dispatchIdleWarnings() {
+	if s.sessions == nil {
+		return
+	}
+	for _, dispatch := range s.sessions.MarkIdleWarnings(idleWarningLeadTime) {
+		if dispatch.Send != nil {
+			dispatch.Send()
+		}
+	}
+}
+
 func (s *Service) sweepSessions() {
 	if s.sessions == nil {
 		return
 	}
-	now := time.Now()
+	// Issue one-shot warnings before evaluating expiry. Marking is atomic inside the
+	// manager, while actual WebSocket delivery happens through non-blocking stream hooks.
+	s.dispatchIdleWarnings()
+
+	now := s.sessions.Now()
 	reconnectTTL := time.Duration(s.cfg.ReconnectSeconds) * time.Second
-	expired := s.sessions.CollectMatching("expired", func(sess *Session) bool {
-		if s.sessionValidator != nil && !s.sessionValidator(sess.LeaseID) {
-			return true
+	startupTTL := time.Duration(s.cfg.StartupTimeoutSeconds) * time.Second
+	for _, snap := range s.sessions.ListSnapshots() {
+		reason := ""
+		auditResult := ""
+		switch {
+		case s.sessionValidator != nil && !s.sessionValidator(snap.LeaseID):
+			reason = "login_invalidated"
+			auditResult = "登录会话失效回收"
+		case !now.Before(snap.IdleDeadline):
+			reason = "idle_expired"
+			auditResult = "空闲到期回收"
+		case snap.State == StateStarting && now.Sub(snap.CreatedAt) > startupTTL:
+			reason = "startup_timeout"
+			auditResult = "启动超时回收"
+		case snap.State == StateDetached && !snap.DetachedAt.IsZero() && now.Sub(snap.DetachedAt) > reconnectTTL:
+			reason = "reconnect_expired"
+			auditResult = "断线保留到期回收"
+		default:
+			site, ok := s.catalog.Get(snap.SiteID)
+			if !ok {
+				reason = "site_removed"
+				auditResult = "站点配置失效回收"
+			} else if !s.isSiteStillAuthorized(Principal{UserID: snap.UserID, Username: snap.Username, Role: snap.Role, LeaseID: snap.LeaseID}, site) {
+				reason = "grant_invalid"
+				auditResult = "站点授权或策略失效回收"
+			}
 		}
-		if !sess.IdleDeadline.IsZero() && now.After(sess.IdleDeadline) {
-			return true
+		if reason == "" {
+			continue
 		}
-		if (sess.State == StateDetached || sess.State == StateStarting) &&
-			!sess.DetachedAt.IsZero() && now.Sub(sess.DetachedAt) > reconnectTTL {
-			return true
+		if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, reason); transitioned {
+			go s.finalizeSessionClose(closingSnap, auditResult)
 		}
-		return false
-	})
-	for _, snap := range expired {
-		s.finalizeSessionClose(snap, "会话到期回收")
 	}
 }
 
@@ -554,13 +586,20 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	// Re-verify login & grant validity before publishing session (§5.3).
 	if (s.sessionValidator != nil && !s.sessionValidator(p.LeaseID)) || !s.isSiteStillAuthorized(p, site) {
-		s.finalizeSessionClose(snap, "启动完成前权限失效")
+		// Revocation/password-reset invalidation may already have won close ownership while
+		// Chromium startup was in flight. Only the MarkClosing winner performs Worker cleanup;
+		// otherwise a slow open path can double-close and double-audit the same session.
+		if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "authorization_invalidated_before_ready"); transitioned {
+			s.finalizeSessionClose(closingSnap, "启动完成前权限失效")
+		}
 		WriteError(w, http.StatusForbidden, browserproto.CodeForbidden, "站点权限或登录态已失效", false)
 		return
 	}
 	readySnap, ok := s.sessions.MarkReady(snap.ID)
 	if !ok {
-		s.finalizeSessionClose(snap, "启动期间会话已取消")
+		if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "startup_cancelled_before_ready"); transitioned {
+			s.finalizeSessionClose(closingSnap, "启动期间会话已取消")
+		}
 		WriteError(w, http.StatusConflict, browserproto.CodeSessionConflict, "会话已被取消", false)
 		return
 	}
