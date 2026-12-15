@@ -1,0 +1,186 @@
+package browserworker
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"mooncell/console/internal/browserproto"
+)
+
+func TestLaunchArgsGuardrails(t *testing.T) {
+	args, err := BuildChromiumArgs("/var/lib/mooncell-browser/oa/s1", browserproto.Viewport{Width: 1366, Height: 768})
+	if err != nil {
+		t.Fatalf("BuildChromiumArgs: %v", err)
+	}
+	if err := ValidateLaunchArgs(args); err != nil {
+		t.Fatalf("ValidateLaunchArgs(default): %v", err)
+	}
+
+	// Ensure forbidden flags are always rejected (§3.3).
+	for _, forbidden := range []string{
+		"--no-sandbox",
+		"--disable-setuid-sandbox",
+		"--remote-debugging-port=9222",
+		"--ignore-certificate-errors",
+		"--password-store=basic",
+	} {
+		bad := append(append([]string{}, args...), forbidden)
+		if err := ValidateLaunchArgs(bad); err == nil {
+			t.Fatalf("expected forbidden arg %q to be rejected", forbidden)
+		}
+	}
+}
+
+func TestPipeCDPClientSplitCoalescedEventsAndEOFWakeup(t *testing.T) {
+	cmdR, cmdW := io.Pipe()
+	evtR, evtW := io.Pipe()
+	defer cmdR.Close()
+
+	events := make(chan CDPEvent, 8)
+	client := NewPipeCDPClient(cmdW, evtR, 4096, func(ev CDPEvent) {
+		events <- ev
+	})
+	defer client.Close()
+
+	// Fake Chromium server reading fd 3 and responding on fd 4 with split + coalesced packets.
+	go func() {
+		buf := make([]byte, 4096)
+		var acc []byte
+		for {
+			n, err := cmdR.Read(buf)
+			if err != nil {
+				return
+			}
+			acc = append(acc, buf[:n]...)
+			for {
+				idx := -1
+				for i, b := range acc {
+					if b == 0 {
+						idx = i
+						break
+					}
+				}
+				if idx < 0 {
+					break
+				}
+				msg := acc[:idx]
+				acc = acc[idx+1:]
+				var req struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(msg, &req)
+				switch req.Method {
+				case "Browser.getVersion":
+					// Send an event + split response coalesced across writes.
+					part1 := []byte(`{"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"t1"}}}` + "\x00" + `{"id":1,"res`)
+					part2 := []byte(`ult":{"product":"Chrome/148.0"}}` + "\x00")
+					_, _ = evtW.Write(part1)
+					_, _ = evtW.Write(part2)
+				case "HangForever":
+					// Simulate Chromium process exit closing both pipe endpoints -> wakes all blocked callers.
+					_ = evtW.Close()
+					_ = cmdR.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	res, err := client.Call(ctx, "", "Browser.getVersion", nil)
+	if err != nil {
+		t.Fatalf("Call(Browser.getVersion): %v", err)
+	}
+	if !strings.Contains(string(res), "Chrome/148.0") {
+		t.Fatalf("unexpected version result: %s", string(res))
+	}
+
+	select {
+	case ev := <-events:
+		if ev.Method != "Target.targetCreated" {
+			t.Fatalf("unexpected event method: %s", ev.Method)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected CDP event")
+	}
+
+	// Verify EOF wakes all concurrent blocked callers immediately (§3.3).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			_, err := client.Call(ctx, "", "HangForever", nil)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err == nil {
+			t.Fatal("expected error after EOF")
+		}
+	}
+}
+
+func TestPipeCDPClientRejectsOversizedMessage(t *testing.T) {
+	_, cmdW := io.Pipe()
+	evtR, evtW := io.Pipe()
+	client := NewPipeCDPClient(cmdW, evtR, 64, nil)
+	defer client.Close()
+
+	go func() {
+		_, _ = evtW.Write([]byte(`{"method":"Big","params":"` + strings.Repeat("x", 128) + `"}` + "\x00"))
+	}()
+
+	select {
+	case <-client.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected oversized CDP message to fail closed")
+	}
+}
+
+func TestFrameGateBoundedDropAndEpochFence(t *testing.T) {
+	g := NewFrameGate()
+
+	// First frame goes in-flight immediately.
+	f1, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{1})
+	if !ok || f1.Header.Seq != 1 || f1.Header.Epoch != 1 {
+		t.Fatalf("unexpected f1: ok=%v hdr=%+v", ok, f1)
+	}
+	// Second frame becomes latest candidate.
+	if f2, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{2}); ok || f2 != nil {
+		t.Fatal("expected second frame to wait as candidate")
+	}
+	// Third frame overwrites candidate -> 1 dropped frame.
+	if f3, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{3}); ok || f3 != nil {
+		t.Fatal("expected third frame to replace candidate")
+	}
+	if m := g.Metrics(); m.DroppedFrames != 1 || m.UnackedFrames != 1 {
+		t.Fatalf("unexpected metrics: %+v", m)
+	}
+
+	// Ack for f1 must dispatch f3 (not f2).
+	next, ok := g.Ack(1, 1)
+	if !ok || next.Header.Seq != 3 || next.Payload[0] != 3 {
+		t.Fatalf("expected candidate f3 on ack, got ok=%v next=%+v", ok, next)
+	}
+
+	// AdvanceEpoch flushes state; stale ack for epoch 1 is ignored.
+	ep := g.AdvanceEpoch()
+	if ep != 2 {
+		t.Fatalf("expected epoch 2, got %d", ep)
+	}
+	if next, ok := g.Ack(1, 3); ok || next != nil {
+		t.Fatal("stale epoch ack must be ignored")
+	}
+}

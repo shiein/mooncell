@@ -1,0 +1,281 @@
+package browserworker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+
+	"mooncell/console/internal/browserproto"
+)
+
+// CDPEvent represents an asynchronous protocol event emitted by Chromium over fd 4.
+type CDPEvent struct {
+	SessionID string          `json:"sessionId,omitempty"`
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params,omitempty"`
+}
+
+// CDPError mirrors a Chromium CDP JSON-RPC error object.
+type CDPError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    string `json:"data,omitempty"`
+}
+
+func (e *CDPError) Error() string {
+	if e.Data != "" {
+		return fmt.Sprintf("cdp error %d: %s (%s)", e.Code, e.Message, e.Data)
+	}
+	return fmt.Sprintf("cdp error %d: %s", e.Code, e.Message)
+}
+
+type cdpRequest struct {
+	ID        int64  `json:"id"`
+	SessionID string `json:"sessionId,omitempty"`
+	Method    string `json:"method"`
+	Params    any    `json:"params,omitempty"`
+}
+
+type cdpEnvelope struct {
+	ID        int64           `json:"id,omitempty"`
+	SessionID string          `json:"sessionId,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     *CDPError       `json:"error,omitempty"`
+}
+
+type cdpCallResult struct {
+	result json.RawMessage
+	err    error
+}
+
+// PipeCDPClient implements Chromium's --remote-debugging-pipe JSON protocol (§3.3):
+//   - Commands are written as NUL-terminated JSON to Chromium's fd 3 (cmdWriter).
+//   - Responses and events are read as NUL-terminated JSON from Chromium's fd 4 (evtReader).
+//   - Handles split packets, coalesced packets, bounded message sizes up to MaxCDPPipeMessageBytes,
+//     concurrent callers, request cancellation, and immediate EOF wakeup of all waiters.
+type PipeCDPClient struct {
+	cmdWriter io.WriteCloser
+	evtReader io.ReadCloser
+	maxBytes  int
+
+	nextID atomic.Int64
+
+	writeMu sync.Mutex
+
+	mu      sync.Mutex
+	pending map[int64]chan cdpCallResult
+	closed  bool
+	closeCh chan struct{}
+	readErr error
+
+	eventHandler func(CDPEvent)
+}
+
+// NewPipeCDPClient starts the background read loop over Chromium's private CDP pipe.
+// eventHandler is invoked asynchronously or non-blockingly; callers MUST NOT block
+// waiting for network writes inside eventHandler (§7.2).
+func NewPipeCDPClient(cmdWriter io.WriteCloser, evtReader io.ReadCloser, maxBytes int, eventHandler func(CDPEvent)) *PipeCDPClient {
+	if maxBytes <= 0 {
+		maxBytes = browserproto.MaxCDPPipeMessageBytes
+	}
+	c := &PipeCDPClient{
+		cmdWriter:    cmdWriter,
+		evtReader:    evtReader,
+		maxBytes:     maxBytes,
+		pending:      make(map[int64]chan cdpCallResult),
+		closeCh:      make(chan struct{}),
+		eventHandler: eventHandler,
+	}
+	go c.readLoop()
+	return c
+}
+
+// Call sends a CDP method invocation and waits for its response, ctx cancellation, or pipe EOF.
+func (c *PipeCDPClient) Call(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
+	id := c.nextID.Add(1)
+	req := cdpRequest{
+		ID:        id,
+		SessionID: sessionID,
+		Method:    method,
+		Params:    params,
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	if len(payload)+1 > c.maxBytes {
+		return nil, fmt.Errorf("cdp request %s size %d exceeds pipe limit %d", method, len(payload), c.maxBytes)
+	}
+
+	ch := make(chan cdpCallResult, 1)
+	c.mu.Lock()
+	if c.closed {
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	cleanup := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
+
+	// Write JSON + NUL delimiter atomically under writeMu.
+	c.writeMu.Lock()
+	_, werr := c.cmdWriter.Write(append(payload, 0))
+	c.writeMu.Unlock()
+	if werr != nil {
+		cleanup()
+		return nil, fmt.Errorf("cdp pipe write %s: %w", method, werr)
+	}
+
+	select {
+	case res := <-ch:
+		return res.result, res.err
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	case <-c.closeCh:
+		cleanup()
+		c.mu.Lock()
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return nil, err
+	}
+}
+
+// Done returns a channel closed when the CDP pipe reader exits.
+func (c *PipeCDPClient) Done() <-chan struct{} {
+	return c.closeCh
+}
+
+// Close closes both pipe ends and wakes all pending callers.
+func (c *PipeCDPClient) Close() error {
+	c.failAll(errors.New("cdp pipe closed"))
+	var firstErr error
+	if c.cmdWriter != nil {
+		if err := c.cmdWriter.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if c.evtReader != nil {
+		if err := c.evtReader.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (c *PipeCDPClient) readLoop() {
+	reader := bufio.NewReaderSize(c.evtReader, 64<<10)
+	var acc bytes.Buffer
+	for {
+		chunk, err := reader.ReadSlice(0)
+		if err == bufio.ErrBufferFull {
+			if acc.Len()+len(chunk) > c.maxBytes {
+				c.failAll(fmt.Errorf("cdp pipe message exceeds limit %d bytes", c.maxBytes))
+				return
+			}
+			acc.Write(chunk)
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && acc.Len() == 0 && len(chunk) == 0 {
+				c.failAll(io.EOF)
+				return
+			}
+			c.failAll(fmt.Errorf("cdp pipe read: %w", err))
+			return
+		}
+		// Strip trailing NUL terminator.
+		msg := chunk[:len(chunk)-1]
+		if acc.Len() > 0 {
+			if acc.Len()+len(msg) > c.maxBytes {
+				c.failAll(fmt.Errorf("cdp pipe message exceeds limit %d bytes", c.maxBytes))
+				return
+			}
+			acc.Write(msg)
+			msg = acc.Bytes()
+		} else if len(msg) > c.maxBytes {
+			c.failAll(fmt.Errorf("cdp pipe message exceeds limit %d bytes", c.maxBytes))
+			return
+		}
+		if len(msg) > 0 {
+			c.dispatchRaw(msg)
+		}
+		acc.Reset()
+	}
+}
+
+func (c *PipeCDPClient) dispatchRaw(raw []byte) {
+	var env cdpEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		// Malformed CDP JSON terminates the transport fail-closed.
+		c.failAll(fmt.Errorf("invalid cdp JSON: %w", err))
+		return
+	}
+	if env.ID != 0 {
+		c.mu.Lock()
+		ch, ok := c.pending[env.ID]
+		if ok {
+			delete(c.pending, env.ID)
+		}
+		c.mu.Unlock()
+		if ok {
+			var callErr error
+			if env.Error != nil {
+				callErr = env.Error
+			}
+			ch <- cdpCallResult{result: env.Result, err: callErr}
+		}
+		return
+	}
+	if env.Method != "" && c.eventHandler != nil {
+		c.eventHandler(CDPEvent{
+			SessionID: env.SessionID,
+			Method:    env.Method,
+			Params:    env.Params,
+		})
+	}
+}
+
+func (c *PipeCDPClient) failAll(err error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.readErr = err
+	pending := c.pending
+	c.pending = nil
+	close(c.closeCh)
+	c.mu.Unlock()
+
+	// Unblock any caller currently stuck in cmdWriter.Write after Chromium exits.
+	if c.cmdWriter != nil {
+		_ = c.cmdWriter.Close()
+	}
+
+	for _, ch := range pending {
+		ch <- cdpCallResult{err: err}
+	}
+}
+
+func (c *PipeCDPClient) closedErrLocked() error {
+	if c.readErr != nil {
+		return c.readErr
+	}
+	return errors.New("cdp pipe closed")
+}
