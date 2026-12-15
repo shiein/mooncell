@@ -78,6 +78,7 @@ type sessionController struct {
 	traceID   string
 	site      *remotebrowser.CompiledSite
 	browser   *ChromiumInstance
+	egress    *egressProxy
 	cdp       *PipeCDPClient
 	sink      SessionEventSink
 	events    chan CDPEvent
@@ -129,8 +130,11 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		return nil, browserproto.OpenSessionResultPayload{}, errors.New("maxTabs 越界")
 	}
 	events := make(chan CDPEvent, 512)
+	egress, err := startEgressProxy(loaded.Site)
+	if err != nil {
+		return nil, browserproto.OpenSessionResultPayload{}, err
+	}
 	var inst *ChromiumInstance
-	var err error
 	var closeTransportOnce sync.Once
 	closeTransport := func() {
 		closeTransportOnce.Do(func() {
@@ -143,7 +147,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 			}
 		})
 	}
-	inst, err = LaunchChromium(ctx, loaded.Worker.BrowserBin, loaded.Worker.WorkDir, req.WorkerSessionID, req.Viewport, func(ev CDPEvent) {
+	inst, err = LaunchChromiumWithProxy(ctx, loaded.Worker.BrowserBin, loaded.Worker.WorkDir, req.WorkerSessionID, req.Viewport, egress.addr(), func(ev CDPEvent) {
 		select {
 		case events <- ev:
 		default:
@@ -152,6 +156,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		}
 	})
 	if err != nil {
+		egress.close()
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
 
@@ -164,6 +169,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		traceID:        req.TraceID,
 		site:           loaded.Site,
 		browser:        inst,
+		egress:         egress,
 		cdp:            inst.CDP(),
 		sink:           sink,
 		events:         events,
@@ -193,6 +199,7 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = inst.Close(closeCtx)
 		cancel()
+		egress.close()
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
 
@@ -437,6 +444,9 @@ func (c *sessionController) eventLoop() {
 
 func (c *sessionController) watchBrowserExit() {
 	<-c.browser.Done()
+	if c.egress != nil {
+		c.egress.close()
+	}
 	err := c.browser.WaitError()
 	if c.isIntentionalClose() {
 		return
@@ -480,6 +490,9 @@ func (c *sessionController) Close(reason string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		err = c.browser.Close(ctx)
 		cancel()
+		if c.egress != nil {
+			c.egress.close()
+		}
 	})
 	return err
 }

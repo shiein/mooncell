@@ -1,0 +1,493 @@
+package browserworker
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mooncell/console/internal/remotebrowser"
+)
+
+const (
+	maxProxyHeaderBytes   = 32 << 10
+	maxProxyConnections   = 96
+	proxyHandshakeTimeout = 10 * time.Second
+)
+
+// egressProxy is a purpose-built, per-session controlled local egress point.
+// It is not a general-purpose proxy: every connection requires per-session
+// random proxy credentials and requests are allowlisted by exact scheme/host/
+// effective-port before any byte is forwarded. Plain HTTP is proxied as HTTP
+// rather than blind TCP so hop-by-hop proxy credentials are stripped on every
+// request, including persistent connections. CONNECT is reserved for WebSocket
+// and TLS-style tunnels and is allowlisted by exact host/port.
+type egressProxy struct {
+	listener  net.Listener
+	server    *http.Server
+	transport *http.Transport
+	reverse   *httputil.ReverseProxy
+	username  string
+	password  string
+	origin    string
+
+	plainHTTP  map[egressHostPort]struct{}
+	plainWS    map[egressHostPort]struct{}
+	connectTLS map[egressHostPort]struct{}
+
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	closing   bool
+	conns     map[net.Conn]*egressConnState
+}
+
+type egressHostPort struct {
+	host string
+	port string
+}
+
+type egressConnState struct {
+	client net.Conn
+	target net.Conn
+}
+
+func startEgressProxy(site *remotebrowser.CompiledSite) (*egressProxy, error) {
+	if site == nil {
+		return nil, errors.New("站点策略不存在")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("创建会话受控出口监听失败: %w", err)
+	}
+	user, err := randomProxySecret(12)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	pass, err := randomProxySecret(24)
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	p := &egressProxy{
+		listener:   ln,
+		username:   user,
+		password:   pass,
+		plainHTTP:  make(map[egressHostPort]struct{}),
+		plainWS:    make(map[egressHostPort]struct{}),
+		connectTLS: make(map[egressHostPort]struct{}),
+		conns:      make(map[net.Conn]*egressConnState),
+	}
+	for _, origin := range append(append([]string{}, site.NavigationOrigins...), site.ResourceOrigins...) {
+		key, scheme, err := egressOriginKey(origin)
+		if err != nil {
+			_ = ln.Close()
+			return nil, fmt.Errorf("站点出口策略 %q 无效: %w", origin, err)
+		}
+		switch scheme {
+		case "http":
+			p.plainHTTP[key] = struct{}{}
+		case "ws":
+			p.plainWS[key] = struct{}{}
+		case "https", "wss":
+			// CONNECT carries only host/port, not the eventual application scheme,
+			// and HTTPS/WSS are both TLS once inside the tunnel. They therefore share
+			// a TLS endpoint allowance. Cleartext WebSocket-over-CONNECT is separated
+			// below by inspecting only the first byte class before forwarding.
+			p.connectTLS[key] = struct{}{}
+		}
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("解析受控出口地址失败: %w", err)
+	}
+	p.origin = "http://127.0.0.1:" + port
+
+	p.transport = &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DisableCompression:    true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	p.reverse = &httputil.ReverseProxy{
+		Rewrite:       p.rewritePlainRequest,
+		Transport:     p.transport,
+		FlushInterval: -1,
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			// Do not log the target URL here: URLs may contain sensitive query strings.
+			http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		},
+	}
+	p.server = &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: proxyHandshakeTimeout,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    maxProxyHeaderBytes,
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				p.untrackConn(conn)
+			}
+		},
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		// The listener is already bound; Serve errors after this point are terminal
+		// for the proxy and fail closed. They carry no business URL and are not
+		// actionable enough to justify noisy per-session logs.
+		_ = p.server.Serve(&egressLimitedListener{listener: ln, proxy: p})
+	}()
+	return p, nil
+}
+
+func randomProxySecret(bytesLen int) (string, error) {
+	buf := make([]byte, bytesLen)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("生成受控出口凭据失败: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func egressOriginKey(origin string) (egressHostPort, string, error) {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return egressHostPort{}, "", err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+		return egressHostPort{}, "", fmt.Errorf("不支持协议 %q", u.Scheme)
+	}
+	host := normalizeEgressHost(u.Hostname())
+	if host == "" {
+		return egressHostPort{}, "", errors.New("缺少主机名")
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" || scheme == "wss" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if !validTCPPort(port) {
+		return egressHostPort{}, "", fmt.Errorf("非法端口 %q", port)
+	}
+	return egressHostPort{host: host, port: port}, scheme, nil
+}
+
+func normalizeEgressHost(host string) string {
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+func validTCPPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
+}
+
+func (p *egressProxy) addr() string {
+	if p == nil || p.listener == nil {
+		return ""
+	}
+	return p.listener.Addr().String()
+}
+
+func (p *egressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !p.validAuth(r.Header) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="mooncell-egress"`)
+		w.WriteHeader(http.StatusProxyAuthRequired)
+		return
+	}
+	if strings.EqualFold(r.Method, http.MethodConnect) {
+		p.handleConnect(w, r)
+		return
+	}
+	if _, err := p.validatePlainURL(r.URL); err != nil {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
+	p.reverse.ServeHTTP(w, r)
+}
+
+func (p *egressProxy) validAuth(header http.Header) bool {
+	values := header.Values("Proxy-Authorization")
+	if len(values) != 1 {
+		return false
+	}
+	fields := strings.Fields(values[0])
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "basic") {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(fields[1])
+	if err != nil {
+		return false
+	}
+	want := p.username + ":" + p.password
+	return subtle.ConstantTimeCompare(decoded, []byte(want)) == 1
+}
+
+func (p *egressProxy) validatePlainURL(u *url.URL) (egressHostPort, error) {
+	if u == nil || !u.IsAbs() || u.User != nil {
+		return egressHostPort{}, errors.New("非法明文代理目标")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "ws" {
+		return egressHostPort{}, errors.New("明文代理仅允许绝对 http/ws 目标")
+	}
+	host := normalizeEgressHost(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	key := egressHostPort{host: host, port: port}
+	if !validTCPPort(key.port) || key.host == "" {
+		return egressHostPort{}, errors.New("非法明文目标 host/port")
+	}
+	allowed := false
+	if scheme == "http" {
+		_, allowed = p.plainHTTP[key]
+	} else {
+		_, allowed = p.plainWS[key]
+	}
+	if !allowed {
+		return egressHostPort{}, errors.New("明文目标不在允许范围")
+	}
+	return key, nil
+}
+
+func (p *egressProxy) rewritePlainRequest(pr *httputil.ProxyRequest) {
+	in := pr.In
+	out := pr.Out
+	out.URL.Scheme = strings.ToLower(in.URL.Scheme)
+	if out.URL.Scheme == "ws" {
+		// ws handshakes are HTTP/1.1 on the wire. Chromium normally tunnels them
+		// through CONNECT; this keeps a standards-compliant direct form working.
+		out.URL.Scheme = "http"
+	}
+	out.URL.User = nil
+	out.URL.Host = in.URL.Host
+	out.URL.Path = in.URL.Path
+	out.URL.RawPath = in.URL.RawPath
+	out.URL.RawQuery = in.URL.RawQuery
+	out.URL.Fragment = ""
+	out.Host = in.URL.Host
+	// Proxy authentication is strictly hop-by-hop. Delete it on every request,
+	// not only the first request on a persistent connection.
+	out.Header.Del("Proxy-Authorization")
+	out.Header.Del("Proxy-Connection")
+}
+
+func (p *egressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	key, err := parseConnectAuthority(r.RequestURI)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
+	_, tlsAllowed := p.connectTLS[key]
+	_, wsAllowed := p.plainWS[key]
+	if !tlsAllowed && !wsAllowed {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	target, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(key.host, key.port))
+	cancel()
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = target.Close()
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	client, rw, err := hijacker.Hijack()
+	if err != nil {
+		_ = target.Close()
+		return
+	}
+	if !p.setTargetConn(client, target) {
+		_ = client.Close()
+		_ = target.Close()
+		return
+	}
+	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
+		err = rw.Flush()
+	}
+	if err != nil {
+		_ = client.Close()
+		_ = target.Close()
+		p.untrackConn(client)
+		return
+	}
+	// Chromium tunnels even plain ws through CONNECT. TLS ClientHello starts with
+	// record type 0x16, while a cleartext WebSocket HTTP Upgrade starts with an
+	// ASCII method. Inspect that first byte without consuming it so a CONNECT to a
+	// plaintext-only endpoint cannot silently become TLS, and vice versa. HTTPS and
+	// WSS remain indistinguishable at this layer by design; both require a secure
+	// origin for the same exact host/port before this point is reached.
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	first, peekErr := rw.Reader.Peek(1)
+	_ = client.SetReadDeadline(time.Time{})
+	if peekErr != nil || !connectByteClassAllowed(first[0], tlsAllowed, wsAllowed) {
+		_ = client.Close()
+		_ = target.Close()
+		p.untrackConn(client)
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		defer p.untrackConn(client)
+		proxyTunnel(client, target, rw.Reader)
+	}()
+}
+
+func connectByteClassAllowed(first byte, tlsAllowed, wsAllowed bool) bool {
+	if first == 0x16 {
+		return tlsAllowed
+	}
+	return wsAllowed
+}
+
+func parseConnectAuthority(authority string) (egressHostPort, error) {
+	if strings.ContainsAny(authority, " \t\r\n\x00@/") {
+		return egressHostPort{}, errors.New("非法 CONNECT authority")
+	}
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil {
+		return egressHostPort{}, err
+	}
+	host = normalizeEgressHost(host)
+	if host == "" || !validTCPPort(port) {
+		return egressHostPort{}, errors.New("非法 CONNECT host/port")
+	}
+	return egressHostPort{host: host, port: port}, nil
+}
+
+type egressLimitedListener struct {
+	listener net.Listener
+	proxy    *egressProxy
+}
+
+func (l *egressLimitedListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if l.proxy.trackConn(conn) {
+			return conn, nil
+		}
+		_ = conn.Close()
+	}
+}
+
+func (l *egressLimitedListener) Close() error {
+	return l.listener.Close()
+}
+
+func (l *egressLimitedListener) Addr() net.Addr {
+	return l.listener.Addr()
+}
+
+func (p *egressProxy) trackConn(conn net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing || len(p.conns) >= maxProxyConnections {
+		return false
+	}
+	p.conns[conn] = &egressConnState{client: conn}
+	return true
+}
+
+func (p *egressProxy) untrackConn(conn net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, conn)
+	p.mu.Unlock()
+}
+
+func (p *egressProxy) setTargetConn(client, target net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closing {
+		return false
+	}
+	state := p.conns[client]
+	if state == nil {
+		state = &egressConnState{client: client}
+		p.conns[client] = state
+	}
+	state.target = target
+	return true
+}
+
+func proxyTunnel(client, target net.Conn, clientReader *bufio.Reader) {
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(target, io.MultiReader(clientReader, client))
+		closeWrite(target)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, target)
+		closeWrite(client)
+		done <- struct{}{}
+	}()
+	<-done
+	_ = client.Close()
+	_ = target.Close()
+	<-done
+}
+
+func closeWrite(conn net.Conn) {
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.CloseWrite()
+		return
+	}
+	_ = conn.Close()
+}
+
+func (p *egressProxy) close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closing = true
+		states := make([]*egressConnState, 0, len(p.conns))
+		for _, state := range p.conns {
+			states = append(states, state)
+		}
+		p.mu.Unlock()
+		_ = p.server.Close()
+		for _, state := range states {
+			if state.client != nil {
+				_ = state.client.Close()
+			}
+			if state.target != nil {
+				_ = state.target.Close()
+			}
+		}
+		p.transport.CloseIdleConnections()
+		p.wg.Wait()
+	})
+}

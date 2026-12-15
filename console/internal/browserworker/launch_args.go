@@ -3,6 +3,7 @@ package browserworker
 import (
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 
@@ -17,6 +18,13 @@ import (
 //   - NEVER ignores TLS certificate errors (--ignore-certificate-errors is forbidden).
 //   - Preserves default graphics backend and password store choices (§3.3).
 func BuildChromiumArgs(userDataDir string, vp browserproto.Viewport) ([]string, error) {
+	return BuildChromiumArgsWithProxy(userDataDir, vp, "")
+}
+
+// BuildChromiumArgsWithProxy adds the session-scoped controlled egress proxy.
+// proxyAddr is not operator/user controlled input; it must be the loopback
+// listener freshly created by Worker for this Chromium session.
+func BuildChromiumArgsWithProxy(userDataDir string, vp browserproto.Viewport, proxyAddr string) ([]string, error) {
 	if !filepath.IsAbs(strings.TrimSpace(userDataDir)) {
 		return nil, errors.New("userDataDir must be an absolute path")
 	}
@@ -40,10 +48,43 @@ func BuildChromiumArgs(userDataDir string, vp browserproto.Viewport) ([]string, 
 		"--mute-audio",
 		"about:blank",
 	}
+	if strings.TrimSpace(proxyAddr) != "" {
+		if err := validateLoopbackProxyAddr(proxyAddr); err != nil {
+			return nil, err
+		}
+		// <-loopback subtracts Chromium's implicit localhost bypass so even loopback
+		// test/enterprise endpoints traverse the same authenticated controlled egress.
+		// Non-proxied UDP is disabled because this HTTP CONNECT egress cannot audit or
+		// allowlist opaque UDP flows; normal HTTP/HTTPS/WS office traffic uses TCP.
+		args = append(args,
+			"--proxy-server=http://"+proxyAddr,
+			"--proxy-bypass-list=<-loopback>",
+			"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+			// Proxied hostnames are resolved by the controlled egress, never by the
+			// browser process. This fixed resolver rule makes DNS prefetch and renderer-
+			// initiated fallback resolution fail closed instead of leaking beside the proxy.
+			"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+			"--disable-quic",
+		)
+	}
 	if err := ValidateLaunchArgs(args); err != nil {
 		return nil, err
 	}
 	return args, nil
+}
+
+func validateLoopbackProxyAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("受控出口地址无效: %w", err)
+	}
+	if host != "127.0.0.1" {
+		return fmt.Errorf("受控出口仅允许 127.0.0.1，拒绝 %q", host)
+	}
+	if !validTCPPort(port) {
+		return fmt.Errorf("受控出口端口无效 %q", port)
+	}
+	return nil
 }
 
 var forbiddenArgPrefixes = []string{

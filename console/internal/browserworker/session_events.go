@@ -434,9 +434,31 @@ func (c *sessionController) handleFetchAuthRequired(ev CDPEvent) {
 		Request   struct {
 			URL string `json:"url"`
 		} `json:"request"`
+		AuthChallenge struct {
+			Source string `json:"source"`
+			Origin string `json:"origin"`
+			Scheme string `json:"scheme"`
+			Realm  string `json:"realm"`
+		} `json:"authChallenge"`
 	}
 	if err := json.Unmarshal(ev.Params, &params); err != nil || params.RequestID == "" {
 		return
+	}
+	// The only authentication challenge Worker may answer is the per-session,
+	// random-credential challenge of its own loopback controlled egress proxy.
+	// Business-site Basic/Digest challenges continue down the cancellation path below.
+	if c.egress != nil && strings.EqualFold(params.AuthChallenge.Source, "Proxy") &&
+		params.AuthChallenge.Origin == c.egress.origin && strings.EqualFold(params.AuthChallenge.Scheme, "basic") {
+		if err := c.cdp.Send(ev.SessionID, "Fetch.continueWithAuth", map[string]any{
+			"requestId": params.RequestID,
+			"authChallengeResponse": map[string]any{
+				"response": "ProvideCredentials",
+				"username": c.egress.username,
+				"password": c.egress.password,
+			},
+		}); err == nil {
+			return
+		}
 	}
 	cancelAuth := func() error {
 		return c.cdp.Send(ev.SessionID, "Fetch.continueWithAuth", map[string]any{
