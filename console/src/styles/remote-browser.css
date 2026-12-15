@@ -422,6 +422,26 @@
   overflow-y: auto;
 }
 
+.rb-paste-textarea {
+  width: 100%;
+  min-height: 112px;
+  resize: vertical;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--input-bg, var(--card));
+  color: var(--fg);
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.rb-paste-textarea:focus {
+  outline: 2px solid var(--focus-ring, rgba(70, 110, 190, 0.28));
+  outline-offset: 1px;
+}
+
 .rb-modal-foot {
   display: flex;
   justify-content: flex-end;

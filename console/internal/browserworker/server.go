@@ -426,8 +426,36 @@ func (s *Server) handleIPCMessage(sc *serverConn, env browserproto.IPCEnvelope) 
 			respond(nil)
 		}()
 
-	case browserproto.IPCCopy, browserproto.IPCPaste, browserproto.IPCUploadBind, browserproto.IPCTransferChunk, browserproto.IPCDownloadRead, browserproto.IPCCancelTransfer:
-		respondErr(browserproto.CodeCapabilityDisabled, "受控剪贴板与文件传输将在 M2 启用")
+	case browserproto.IPCCopy:
+		var p browserproto.ClipboardCopyPayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "copy 参数非法")
+			return
+		}
+		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+		} else if err := ctl.handleClipboardCopy(p); err != nil {
+			respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+		} else {
+			respond(nil)
+		}
+
+	case browserproto.IPCPaste:
+		var p browserproto.ClipboardPastePayload
+		if err := browserproto.DecodeStrictJSON(env.Payload, &p); err != nil {
+			respondErr(browserproto.CodeInvalidRequest, "paste 参数非法")
+			return
+		}
+		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+		} else if err := ctl.handleClipboardPaste(p); err != nil {
+			respondErr(clipboardIPCErrorCode(err), sanitizeWorkerError(err, s.loaded))
+		} else {
+			respond(nil)
+		}
+
+	case browserproto.IPCUploadBind, browserproto.IPCTransferChunk, browserproto.IPCDownloadRead, browserproto.IPCCancelTransfer:
+		respondErr(browserproto.CodeCapabilityDisabled, "受控文件传输将在 M2.2 启用")
 
 	default:
 		respondErr(browserproto.CodeInvalidRequest, "未实现或不支持的 IPC 操作类型")

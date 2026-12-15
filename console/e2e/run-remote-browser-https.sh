@@ -14,6 +14,7 @@ CONSOLE_BIN="$ROOT/mooncell-console"
 WORKER_BIN="$ROOT/mooncell-browser"
 OA_PID=""
 WORKER_PID=""
+CAP_WORKER_PID=""
 MAIN_PID=""
 IDLE_PID=""
 DISABLED_PID=""
@@ -24,7 +25,7 @@ cleanup() {
     pid="$(cat "$ROOT/worker.pid" 2>/dev/null || true)"
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   fi
-  for pid in "$WORKER_PID" "$OA_PID" "$MAIN_PID" "$IDLE_PID" "$DISABLED_PID"; do
+  for pid in "$WORKER_PID" "$CAP_WORKER_PID" "$OA_PID" "$MAIN_PID" "$IDLE_PID" "$DISABLED_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
@@ -52,11 +53,12 @@ if [ ! -x "$BROWSER_BIN" ]; then
   exit 1
 fi
 
-mkdir -p "$ROOT/socket" "$ROOT/browser-work" "$ROOT/console-main" "$ROOT/console-idle" "$ROOT/console-disabled"
+mkdir -p "$ROOT/socket" "$ROOT/browser-work" "$ROOT/browser-work-cap" "$ROOT/console-main" "$ROOT/console-idle" "$ROOT/console-disabled"
 go run ./e2e/gen-cert.go -cert "$ROOT/cert.pem" -key "$ROOT/key.pem"
 
 CURRENT_USER="$(id -un)"
 SOCK_PATH="$ROOT/socket/oa.sock"
+CAP_SOCK_PATH="$ROOT/socket/oacap.sock"
 SITES_FILE="$ROOT/sites.toml"
 cat > "$SITES_FILE" <<EOF_SITES
 [[sites]]
@@ -70,6 +72,19 @@ worker_user = "${CURRENT_USER}"
 allow_upload = false
 allow_download = false
 allow_clipboard = false
+max_file_mib = 20
+
+[[sites]]
+id = "oacap"
+name = "隔离 OA（办公增强）"
+home_url = "http://localhost:${OA_PORT}/"
+navigation_origins = ["http://localhost:${OA_PORT}"]
+resource_origins = ["ws://localhost:${OA_PORT}"]
+socket = "${CAP_SOCK_PATH}"
+worker_user = "${CURRENT_USER}"
+allow_upload = false
+allow_download = false
+allow_clipboard = true
 max_file_mib = 20
 
 [[sites]]
@@ -97,6 +112,16 @@ work_dir = "${ROOT}/browser-work"
 EOF_WORKER
 chmod 600 "$WORKER_CONFIG"
 
+CAP_WORKER_CONFIG="$ROOT/worker-cap.toml"
+cat > "$CAP_WORKER_CONFIG" <<EOF_CAP_WORKER
+site_id = "oacap"
+console_user = "${CURRENT_USER}"
+sites_file = "${SITES_FILE}"
+browser_bin = "${BROWSER_BIN}"
+work_dir = "${ROOT}/browser-work-cap"
+EOF_CAP_WORKER
+chmod 600 "$CAP_WORKER_CONFIG"
+
 write_console_config() {
   dir="$1"; port="$2"; idle_minutes="$3"; enabled="$4"
   {
@@ -122,6 +147,8 @@ OA_PID=$!
 "$WORKER_BIN" --config "$WORKER_CONFIG" >"$ROOT/worker.log" 2>&1 &
 WORKER_PID=$!
 echo "$WORKER_PID" > "$ROOT/worker.pid"
+"$WORKER_BIN" --config "$CAP_WORKER_CONFIG" >"$ROOT/worker-cap.log" 2>&1 &
+CAP_WORKER_PID=$!
 (cd "$ROOT/console-main" && exec "$CONSOLE_BIN") >"$ROOT/console-main.log" 2>&1 &
 MAIN_PID=$!
 (cd "$ROOT/console-idle" && exec "$CONSOLE_BIN") >"$ROOT/console-idle.log" 2>&1 &
@@ -153,6 +180,7 @@ wait_file() {
 
 wait_url "http://127.0.0.1:${OA_PORT}/__telemetry" "OA 测试站"
 wait_file "$SOCK_PATH" "Worker Unix socket"
+wait_file "$CAP_SOCK_PATH" "办公增强 Worker Unix socket"
 wait_url "https://127.0.0.1:${MAIN_PORT}/api/session" "主 Console"
 wait_url "https://127.0.0.1:${IDLE_PORT}/api/session" "空闲巡检 Console"
 wait_url "https://127.0.0.1:${DISABLED_PORT}/api/session" "功能关闭 Console"
@@ -179,7 +207,7 @@ set -e
 if [ "$RC" -ne 0 ]; then
   PRESERVE=1
   echo "[rb-e2e] 失败现场保留在 $ROOT" >&2
-  echo "[rb-e2e] OA/Worker/Console 日志: $ROOT/oa.log $ROOT/worker.log $ROOT/console-main.log $ROOT/console-idle.log $ROOT/console-disabled.log" >&2
+  echo "[rb-e2e] OA/Worker/Console 日志: $ROOT/oa.log $ROOT/worker.log $ROOT/console-main.log $ROOT/console-idle.log $ROOT/console-disabled.log $ROOT/worker-cap.log" >&2
 fi
 
 exit "$RC"

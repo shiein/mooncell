@@ -39,15 +39,19 @@ test('A02/A06: 单站点离线按站点诊断，创建失败不伪装 ready 且�
   expect(statusRes.ok()).toBeTruthy();
   const statuses = (await statusRes.json()).sites || [];
   const oa = statuses.find((s) => s.siteId === 'oa');
+  const oacap = statuses.find((s) => s.siteId === 'oacap');
   const broken = statuses.find((s) => s.siteId === 'broken');
   expect(oa, JSON.stringify(statuses)).toMatchObject({ connected: true });
+  expect(oacap, JSON.stringify(statuses)).toMatchObject({ connected: true });
   expect(broken, JSON.stringify(statuses)).toBeTruthy();
   expect(broken.connected).toBe(false);
   expect(broken.errorCode || '').toBeTruthy();
 
   await page.getByRole('navigation').getByRole('button', { name: '远程浏览器', exact: true }).click();
-  await expect(page.getByRole('row').filter({ hasText: '隔离 OA' })).toContainText('可用');
-  await expect(page.getByRole('row').filter({ hasText: '离线诊断站点' })).toContainText('离线');
+  const rowNamed = (name) => page.getByRole('row').filter({ has: page.getByRole('cell', { name, exact: true }) });
+  await expect(rowNamed('隔离 OA')).toContainText('可用');
+  await expect(rowNamed('隔离 OA（办公增强）')).toContainText('可用');
+  await expect(rowNamed('离线诊断站点')).toContainText('离线');
 
   const createBroken = await page.request.post('/api/remote-browser/sessions', {
     headers: originHeaders(page),

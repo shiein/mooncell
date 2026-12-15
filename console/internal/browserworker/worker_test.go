@@ -325,3 +325,84 @@ func TestWorkerContinueRequiresCurrentEpoch(t *testing.T) {
 		t.Fatal("valid continue did not renew worker lease")
 	}
 }
+
+func TestWorkerClipboardIPCRouteAndCapabilityError(t *testing.T) {
+	site, err := remotebrowser.CompileSite(remotebrowser.SitePolicy{
+		ID:                "oa",
+		Name:              "测试站点",
+		HomeURL:           "https://oa.example.invalid/",
+		NavigationOrigins: []string{"https://oa.example.invalid"},
+		Socket:            "/tmp/oa-test.sock",
+		WorkerUser:        "mooncell-browser-oa",
+		AllowClipboard:    false,
+	})
+	if err != nil {
+		t.Fatalf("CompileSite: %v", err)
+	}
+	srv := &Server{
+		loaded:   &LoadedConfig{Site: site},
+		sessions: make(map[string]*workerSession),
+	}
+	sc := newServerConn(srv, nil)
+	ctl := &sessionController{site: site, frameGate: NewFrameGate()}
+	srv.sessions["ws_clipboard"] = &workerSession{id: "ws_clipboard", ctl: ctl, owner: sc}
+
+	call := func(kind browserproto.IPCKind, payload any) browserproto.IPCEnvelope {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+			ProtocolVersion: browserproto.ProtocolVersion,
+			RequestID:       "req-" + string(kind),
+			Kind:            kind,
+			SiteID:          site.Policy.ID,
+			PolicyDigest:    site.PolicyDigest,
+			WorkerSessionID: "ws_clipboard",
+			Payload:         raw,
+		})
+		select {
+		case pkt := <-sc.highCh:
+			var out browserproto.IPCEnvelope
+			if err := browserproto.DecodeStrictJSON(pkt.body, &out); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			return out
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for clipboard IPC response")
+		}
+		return browserproto.IPCEnvelope{}
+	}
+
+	copyRes := call(browserproto.IPCCopy, browserproto.ClipboardCopyPayload{TabID: "t1", Epoch: 1})
+	if copyRes.Error == nil || copyRes.Error.Code != browserproto.CodeCapabilityDisabled {
+		t.Fatalf("copy capability response: %+v", copyRes)
+	}
+	pasteRes := call(browserproto.IPCPaste, browserproto.ClipboardPastePayload{TabID: "t1", Epoch: 1, Text: "x"})
+	if pasteRes.Error == nil || pasteRes.Error.Code != browserproto.CodeCapabilityDisabled {
+		t.Fatalf("paste capability response: %+v", pasteRes)
+	}
+
+	srv.handleIPCMessage(sc, browserproto.IPCEnvelope{
+		ProtocolVersion: browserproto.ProtocolVersion,
+		RequestID:       "req-bad-paste",
+		Kind:            browserproto.IPCPaste,
+		SiteID:          site.Policy.ID,
+		PolicyDigest:    site.PolicyDigest,
+		WorkerSessionID: "ws_clipboard",
+		Payload:         json.RawMessage(`{"tabId":1}`),
+	})
+	select {
+	case pkt := <-sc.highCh:
+		var out browserproto.IPCEnvelope
+		if err := browserproto.DecodeStrictJSON(pkt.body, &out); err != nil {
+			t.Fatalf("decode malformed response: %v", err)
+		}
+		if out.Error == nil || out.Error.Code != browserproto.CodeInvalidRequest {
+			t.Fatalf("malformed paste response: %+v", out)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for malformed paste response")
+	}
+}

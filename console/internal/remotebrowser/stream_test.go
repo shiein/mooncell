@@ -143,8 +143,15 @@ type streamTestHarness struct {
 
 func newStreamTestHarness(t *testing.T) *streamTestHarness {
 	t.Helper()
+	return newStreamTestHarnessWithClipboard(t, false)
+}
+
+func newStreamTestHarnessWithClipboard(t *testing.T, allowClipboard bool) *streamTestHarness {
+	t.Helper()
 	db := openTestDB(t)
-	cat, err := CompileSites([]SitePolicy{sampleSite()})
+	policy := sampleSite()
+	policy.AllowClipboard = allowClipboard
+	cat, err := CompileSites([]SitePolicy{policy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,4 +727,70 @@ func TestSessionStreamIdleWarningBlocksInputAndAcknowledgesContinue(t *testing.T
 	})
 	h.worker.waitForKind(t, browserproto.IPCInput)
 	_ = conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func TestSessionStreamClipboardCommandsForwardWhenEnabled(t *testing.T) {
+	h := newStreamTestHarnessWithClipboard(t, true)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	ready := readWSEvent(t, conn)
+	if ready.Type != browserproto.EvtReady {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgClipboardCopy, TabID: "t1", Epoch: 2})
+	copyCall := h.worker.waitForKind(t, browserproto.IPCCopy)
+	var copyPayload browserproto.ClipboardCopyPayload
+	if err := browserproto.DecodeStrictJSON(copyCall.Payload, &copyPayload); err != nil {
+		t.Fatalf("decode copy payload: %v", err)
+	}
+	if copyPayload.TabID != "t1" || copyPayload.Epoch != 2 {
+		t.Fatalf("unexpected copy payload: %+v", copyPayload)
+	}
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgClipboardPaste, TabID: "t1", Epoch: 2, Text: "粘贴文本"})
+	pasteCall := h.worker.waitForKind(t, browserproto.IPCPaste)
+	var pastePayload browserproto.ClipboardPastePayload
+	if err := browserproto.DecodeStrictJSON(pasteCall.Payload, &pastePayload); err != nil {
+		t.Fatalf("decode paste payload: %v", err)
+	}
+	if pastePayload.TabID != "t1" || pastePayload.Epoch != 2 || pastePayload.Text != "粘贴文本" {
+		t.Fatalf("unexpected paste payload: %+v", pastePayload)
+	}
+	waitForCondition(t, "clipboard activity touch", func() bool { return h.touchCount() >= 1 })
+}
+
+func TestSessionStreamClipboardCommandsRejectedWhenDisabledOrOversized(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	if ready := readWSEvent(t, conn); ready.Type != browserproto.EvtReady {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{Type: browserproto.MsgClipboardCopy, TabID: "t1", Epoch: 2})
+	evt := readWSEvent(t, conn)
+	if evt.Type != browserproto.EvtError || evt.Error == nil || evt.Error.Code != browserproto.CodeCapabilityDisabled {
+		t.Fatalf("disabled copy was not rejected as capability error: %+v", evt)
+	}
+
+	h2 := newStreamTestHarnessWithClipboard(t, true)
+	conn2 := h2.dial(t)
+	defer conn2.Close(websocket.StatusNormalClosure, "")
+	if ready := readWSEvent(t, conn2); ready.Type != browserproto.EvtReady {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+	// 6000 个中文字符只有 6000 个 UTF-16 code units，但约 18 KiB 字节；
+	// Console 必须按 UTF-8 字节数在 Worker 前拒绝。
+	oversized := strings.Repeat("审", 6000)
+	writeWSJSON(t, conn2, browserproto.ClientMessage{Type: browserproto.MsgClipboardPaste, TabID: "t1", Epoch: 2, Text: oversized})
+	evt = readWSEvent(t, conn2)
+	if evt.Type != browserproto.EvtError || evt.Error == nil || evt.Error.Code != browserproto.CodeInvalidRequest {
+		t.Fatalf("oversized paste was not rejected before worker forwarding: %+v", evt)
+	}
+	for _, call := range h2.worker.callKinds() {
+		if call == browserproto.IPCPaste {
+			t.Fatalf("oversized paste reached worker: %v", h2.worker.callKinds())
+		}
+	}
 }

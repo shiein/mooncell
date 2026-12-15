@@ -6,7 +6,7 @@
 //   3. 图像经 createImageBitmap 异步解码并在绘制前复核 (epoch, seq)，绘制后立即 bitmap.close()（§7.2）。
 //   4. 任何受限能力（上传/下载/剪贴板）未开启时必须禁用入口并给出清晰提示（§8）。
 import React from 'react';
-import { Btn, Badge, Icon, Spinner, toast, confirmDialog } from '../components/primitives.jsx';
+import { Btn, Badge, Icon, Spinner, toast, confirmDialog, copyText } from '../components/primitives.jsx';
 import {
   RB_WS_SUBPROTOCOL,
   listRemoteBrowserSites,
@@ -57,6 +57,23 @@ function keyboardTextFor(e) {
   return '';
 }
 
+function clipboardByteLength(text) {
+  return new TextEncoder().encode(String(text || '')).length;
+}
+
+function clipboardCopyReasonText(reason) {
+  switch (reason) {
+    case 'empty_selection': return '远端当前没有已选择的文本';
+    case 'sensitive_input': return '密码框或隐藏输入不允许复制';
+    case 'cross_frame_focus': return '焦点位于嵌入框架，无法确认安全选区';
+    case 'unsupported_input': return '当前控件不支持受控复制';
+    case 'too_large': return '选中内容超过 16 KiB 纯文本上限';
+    case 'unfocused_document': return '远端文档焦点状态不明确，已拒绝复制';
+    case 'document_changed': return '远端文档已切换，复制结果已作废';
+    default: return '无法确认远端选区，已拒绝复制';
+  }
+}
+
 export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [siteMeta, setSiteMeta] = React.useState(null);
   // phase: checking | idle-ready | starting | connecting | active | conflict | detached | ended | error
@@ -84,6 +101,8 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
   const [dialogPrompt, setDialogPrompt] = React.useState('');
   const [transfers, setTransfers] = React.useState([]);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [pasteFallbackOpen, setPasteFallbackOpen] = React.useState(false);
+  const [pasteFallbackText, setPasteFallbackText] = React.useState('');
 
   const stageRef = React.useRef(null);
   const canvasRef = React.useRef(null);
@@ -419,6 +438,24 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             setIdleContinuePending(false);
             setIdleWarning(null);
             break;
+          case 'clipboard': {
+            if (msg.epoch && msg.epoch !== epochRef.current) break;
+            if (msg.activeTabId && msg.activeTabId !== activeTabIdRef.current) break;
+            if (msg.text) {
+              copyText(msg.text).then((ok) => {
+                if (ok) {
+                  toast('已复制远端选区纯文本', { tone: 'success', icon: 'copy' });
+                } else {
+                  toast('浏览器拒绝写入本地剪贴板；远端内容不会被自动保留', { tone: 'error', icon: 'alert' });
+                }
+              }).catch(() => {
+                toast('浏览器拒绝写入本地剪贴板；远端内容不会被自动保留', { tone: 'error', icon: 'alert' });
+              });
+            } else {
+              toast(clipboardCopyReasonText(msg.reason), { tone: 'info', icon: 'copy' });
+            }
+            break;
+          }
           case 'notice':
             if (msg.text) {
               toast(msg.text, { tone: 'info', icon: 'alert' });
@@ -657,8 +694,59 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
     setPhaseError('会话已由用户主动结束');
   };
 
-  // TODO(devin)[M2]: wire upload file chooser, download progress/cancel, and
-  // user-triggered plain-text clipboard copy/paste behind per-site capabilities (§8).
+  const handleRemoteCopy = React.useCallback(() => {
+    if (phaseRef.current !== 'active' || !caps.allowClipboard) return false;
+    const ok = sendControlDirect({
+      type: 'clipboardCopy',
+      tabId: activeTabIdRef.current,
+      epoch: epochRef.current,
+    });
+    if (!ok) toast('远程连接不可用，无法复制远端选区', { tone: 'error', icon: 'alert' });
+    return ok;
+  }, [caps.allowClipboard, sendControlDirect]);
+
+  const sendPlainTextPaste = React.useCallback((text) => {
+    const value = String(text || '');
+    if (!value) {
+      toast('本地剪贴板为空，没有可粘贴文本', { tone: 'info', icon: 'paste' });
+      return false;
+    }
+    if (clipboardByteLength(value) > 16 * 1024) {
+      toast('粘贴内容超过 16 KiB 纯文本上限，未发送到远端', { tone: 'error', icon: 'alert' });
+      return false;
+    }
+    const ok = sendControlDirect({
+      type: 'clipboardPaste',
+      tabId: activeTabIdRef.current,
+      epoch: epochRef.current,
+      text: value,
+    });
+    if (!ok) {
+      toast('远程连接不可用，粘贴未发送', { tone: 'error', icon: 'alert' });
+      return false;
+    }
+    setPasteFallbackOpen(false);
+    setPasteFallbackText('');
+    toast('粘贴文本已发送到远端当前焦点', { tone: 'success', icon: 'paste' });
+    return true;
+  }, [sendControlDirect]);
+
+  const handleRemotePaste = React.useCallback(async () => {
+    if (phaseRef.current !== 'active' || !caps.allowClipboard) return;
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        const text = await navigator.clipboard.readText();
+        sendPlainTextPaste(text);
+        return;
+      } catch (_) {
+        // 浏览器拒绝 direct clipboard-read 时，不后台重试；退到用户显式粘贴/输入确认框。
+      }
+    }
+    setPasteFallbackText('');
+    setPasteFallbackOpen(true);
+  }, [caps.allowClipboard, sendPlainTextPaste]);
+
+  // TODO(devin)[M2.2]: wire upload file chooser, download progress/cancel (§8).
 
   const handleCanvasPointer = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
@@ -737,6 +825,20 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
 
   const handleKeyAction = (action) => (e) => {
     if (phase !== 'active' || idleWarning) return;
+    const native = e.nativeEvent || e;
+    const lowerKey = String(native.key || '').toLowerCase();
+    if (action === 'down' && (native.ctrlKey || native.metaKey) && !native.altKey && !native.shiftKey) {
+      if (lowerKey === 'c' && caps.allowClipboard) {
+        e.preventDefault();
+        handleRemoteCopy();
+        return;
+      }
+      if (lowerKey === 'v' && caps.allowClipboard) {
+        e.preventDefault();
+        handleRemotePaste();
+        return;
+      }
+    }
     if (sendKeyEvent(action, e)) {
       e.preventDefault();
     }
@@ -951,9 +1053,17 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
             size="sm"
             variant="outline"
             icon="copy"
-            title={caps.allowClipboard ? '复制远端选区纯文本（≤16KiB）' : '该站点未启用剪贴板能力'}
+            title={caps.allowClipboard ? '复制远端选区纯文本（≤16KiB，Ctrl/⌘+C）' : '该站点未启用剪贴板能力'}
             disabled={phase !== 'active' || !caps.allowClipboard}
-            onClick={() => sendControl({ type: 'clipboardCopy', tabId: activeTabId, epoch: epochRef.current })}
+            onClick={handleRemoteCopy}
+          />
+          <Btn
+            size="sm"
+            variant="outline"
+            icon="paste"
+            title={caps.allowClipboard ? '粘贴本地纯文本到远端焦点（≤16KiB，Ctrl/⌘+V）' : '该站点未启用剪贴板能力'}
+            disabled={phase !== 'active' || !caps.allowClipboard}
+            onClick={handleRemotePaste}
           />
           <Btn size="sm" variant="ghost" icon="maximize" title="全屏" onClick={toggleFullscreen} />
         </div>
@@ -1090,6 +1200,34 @@ export function BrowserWorkspacePage({ siteId, user, theme, onTheme }) {
                     }
                   }}
                 >{idleContinuePending ? '确认中…' : '继续会话'}</Btn>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 本地剪贴板读取被拒绝时的显式手工粘贴确认框；不做后台同步（§8） */}
+        {pasteFallbackOpen ? (
+          <div className="rb-overlay" role="dialog" aria-modal="true" aria-label="确认粘贴纯文本">
+            <div className="rb-modal">
+              <div style={{ fontWeight: 600, fontSize: 15 }}>粘贴本地纯文本到远端</div>
+              <div className="rb-modal-body">
+                浏览器未授权直接读取本地剪贴板。请把要发送的纯文本显式粘贴到下面输入框；内容仅在你点击“粘贴到远端”后发送一次，不会后台同步。
+              </div>
+              <textarea
+                className="rb-paste-textarea"
+                value={pasteFallbackText}
+                autoFocus
+                onChange={(e) => setPasteFallbackText(e.target.value)}
+                placeholder="在此粘贴或输入纯文本（≤16KiB）"
+              />
+              <div className="rb-modal-foot">
+                <Btn variant="outline" onClick={() => { setPasteFallbackOpen(false); setPasteFallbackText(''); }}>取消</Btn>
+                <Btn
+                  variant="primary"
+                  icon="paste"
+                  disabled={!pasteFallbackText || clipboardByteLength(pasteFallbackText) > 16 * 1024}
+                  onClick={() => sendPlainTextPaste(pasteFallbackText)}
+                >粘贴到远端</Btn>
               </div>
             </div>
           </div>

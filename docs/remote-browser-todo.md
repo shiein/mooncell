@@ -100,7 +100,7 @@
 
 ### Milestone M2：办公增强（受控剪贴板、单文件上传与下载，A10）
 
-- [ ] **M2.1 受控纯文本复制粘贴**
+- [x] **M2.1 受控纯文本复制粘贴**
   - Worker 侧实现 `IPCCopy`（在 CDP 隔离执行环境运行固定常量 `ReadOnlySelectionProbeJS`，校验授权、文档代次、活动标签与焦点，拒绝密码框/隐藏域/无选区/跨域 iframe/超 16 KiB）与 `IPCPaste`（校验授权、焦点与 16 KiB 上限后 `Input.insertText`）。
   - 前端 `BrowserWorkspace.jsx` 接入主动复制（写入本地剪贴板失败给清晰提示）与主动粘贴（弹出确认或用户主动触发，不后台同步）。
   - **Commit 节点**：`feat(remote-browser): add controlled plain-text copy/paste with fixed isolated probe`

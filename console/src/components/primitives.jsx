@@ -35,6 +35,7 @@ const IC = {
   clock: <g><circle cx="12" cy="12" r="8.5" fill="none"/><path d="M12 7v5.5l3.5 2" fill="none"/></g>,
   hdd: <g><path d="M4 13.5l2.5-7a2 2 0 0 1 1.9-1.5h7.2a2 2 0 0 1 1.9 1.5l2.5 7" fill="none"/><rect x="3.5" y="13.5" width="17" height="5.5" rx="1.5" fill="none"/><circle cx="7.5" cy="16.2" r=".9" fill="currentColor" stroke="none"/></g>,
   copy: <g><rect x="9" y="9" width="11" height="11" rx="1.5" fill="none"/><path d="M5.5 14.5H4.5V4.5h10v1" fill="none" transform="translate(0,-.5)"/></g>,
+  paste: <g><rect x="5.5" y="5" width="13" height="16" rx="2" fill="none"/><path d="M9 5V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1M9 4.5h6V7H9z" fill="none"/><path d="M9.5 12h5M9.5 15.5h5" fill="none"/></g>,
   alert: <g><path d="M12 3.5L22 20H2z" fill="none"/><path d="M12 9.5V14M12 16.8v.4" fill="none"/></g>,
   pause: <path d="M8.5 5.5v13M15.5 5.5v13" fill="none"/>,
   user: <g><circle cx="12" cy="8" r="3.8" fill="none"/><path d="M4.5 20.5c1.2-3.8 4-5.5 7.5-5.5s6.3 1.7 7.5 5.5" fill="none"/></g>,

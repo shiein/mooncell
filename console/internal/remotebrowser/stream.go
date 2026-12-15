@@ -618,6 +618,8 @@ func streamErrorPayload(err error) browserproto.ErrorPayload {
 		return browserproto.ErrorPayload{Code: browserproto.CodeNavigationDenied, Message: msg}
 	case strings.Contains(lower, "capability") || strings.Contains(lower, "未开启") || strings.Contains(lower, "disabled"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeCapabilityDisabled, Message: msg}
+	case strings.HasPrefix(lower, strings.ToLower(browserproto.CodeClipboardDenied)+":"):
+		return browserproto.ErrorPayload{Code: browserproto.CodeClipboardDenied, Message: msg}
 	case strings.Contains(lower, "会话") || strings.Contains(lower, "session"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeSessionNotFound, Message: msg, Retryable: true}
 	case strings.Contains(lower, "空") || strings.Contains(lower, "非法") || strings.Contains(lower, "invalid") ||
@@ -794,8 +796,40 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 		}
 		return false, nil
 
-	case browserproto.MsgClipboardCopy, browserproto.MsgClipboardPaste, browserproto.MsgCancelTransfer:
-		return false, errors.New("该能力将在 M2 里程碑开放，当前站点会话未启用")
+	case browserproto.MsgClipboardCopy:
+		if !site.Capabilities.AllowClipboard {
+			return false, errors.New("该站点未开启剪贴板能力")
+		}
+		if msg.TabID == "" {
+			return false, errors.New("clipboardCopy 缺少 tabId")
+		}
+		payload := browserproto.ClipboardCopyPayload{TabID: msg.TabID, Epoch: msg.Epoch}
+		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCCopy, payload, 3*time.Second); err != nil {
+			return false, err
+		}
+		return true, nil
+
+	case browserproto.MsgClipboardPaste:
+		if !site.Capabilities.AllowClipboard {
+			return false, errors.New("该站点未开启剪贴板能力")
+		}
+		if msg.TabID == "" {
+			return false, errors.New("clipboardPaste 缺少 tabId")
+		}
+		if msg.Text == "" {
+			return false, errors.New("粘贴文本为空")
+		}
+		if len(msg.Text) > browserproto.DefaultClipboardMaxBytes {
+			return false, errors.New("粘贴文本超过 16 KiB 上限")
+		}
+		payload := browserproto.ClipboardPastePayload{TabID: msg.TabID, Epoch: msg.Epoch, Text: msg.Text}
+		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCPaste, payload, 3*time.Second); err != nil {
+			return false, err
+		}
+		return true, nil
+
+	case browserproto.MsgCancelTransfer:
+		return false, errors.New("受控文件传输将在 M2.2 里程碑开放，当前站点会话未启用")
 	default:
 		return false, fmt.Errorf("不支持的控制消息类型 %q", msg.Type)
 	}

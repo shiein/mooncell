@@ -10,6 +10,9 @@ package browserworker
 //   - Enforces the 16 KiB plain-text ceiling inside the probe as well as in Go.
 const ReadOnlySelectionProbeJS = `(function() {
   var MAX_CHARS = 16384;
+  if (!document.hasFocus || !document.hasFocus()) {
+    return { ok: false, reason: 'unfocused_document' };
+  }
   var el = document.activeElement;
   if (el) {
     var tag = (el.tagName || '').toUpperCase();
@@ -20,6 +23,9 @@ const ReadOnlySelectionProbeJS = `(function() {
       var tp = (el.type || 'text').toLowerCase();
       if (tp === 'password' || tp === 'hidden') {
         return { ok: false, reason: 'sensitive_input' };
+      }
+      if (tp !== 'text' && tp !== 'search' && tp !== 'url' && tp !== 'tel' && tp !== 'email') {
+        return { ok: false, reason: 'unsupported_input' };
       }
       if (typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
         if (el.selectionEnd <= el.selectionStart) {
@@ -58,4 +64,40 @@ const ReadOnlySelectionProbeJS = `(function() {
     return { ok: false, reason: 'too_large' };
   }
   return { ok: true, text: text };
+})()`
+
+// PasteTargetProbeJS is the compile-time fixed, auditable, zero-parameter
+// JavaScript function run inside the same CDP isolated world before IPCPaste.
+// It only classifies the current focus target; it never reads page content,
+// clipboard text, keystrokes, or client-supplied script.
+const PasteTargetProbeJS = `(function() {
+  if (!document.hasFocus || !document.hasFocus()) {
+    return { ok: false, reason: 'unfocused_document' };
+  }
+  var el = document.activeElement;
+  if (!el) {
+    return { ok: false, reason: 'no_editable_focus' };
+  }
+  var tag = (el.tagName || '').toUpperCase();
+  if (tag === 'IFRAME' || tag === 'FRAME') {
+    return { ok: false, reason: 'cross_frame_focus' };
+  }
+  if (el.disabled || el.readOnly) {
+    return { ok: false, reason: 'readonly_focus' };
+  }
+  if (tag === 'TEXTAREA') {
+    return { ok: true };
+  }
+  if (tag === 'INPUT') {
+    var tp = (el.type || 'text').toLowerCase();
+    if (tp === 'text' || tp === 'search' || tp === 'url' || tp === 'tel' ||
+        tp === 'email' || tp === 'password' || tp === 'number') {
+      return { ok: true };
+    }
+    return { ok: false, reason: 'unsupported_input' };
+  }
+  if (el.isContentEditable) {
+    return { ok: true };
+  }
+  return { ok: false, reason: 'no_editable_focus' };
 })()`

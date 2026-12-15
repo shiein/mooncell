@@ -117,6 +117,10 @@ func newLiveTestController(t *testing.T, home *httptest.Server, sink SessionEven
 }
 
 func newLiveTestControllerWithOrigins(t *testing.T, home *httptest.Server, sink SessionEventSink, navigationOrigins, resourceOrigins []string) (*sessionController, browserproto.OpenSessionResultPayload) {
+	return newLiveTestControllerWithOriginsAndClipboard(t, home, sink, navigationOrigins, resourceOrigins, false)
+}
+
+func newLiveTestControllerWithOriginsAndClipboard(t *testing.T, home *httptest.Server, sink SessionEventSink, navigationOrigins, resourceOrigins []string, allowClipboard bool) (*sessionController, browserproto.OpenSessionResultPayload) {
 	t.Helper()
 	u, err := user.Current()
 	if err != nil {
@@ -130,6 +134,7 @@ func newLiveTestControllerWithOrigins(t *testing.T, home *httptest.Server, sink 
 		ResourceOrigins:   resourceOrigins,
 		Socket:            "/tmp/mooncell-live-test.sock",
 		WorkerUser:        u.Username,
+		AllowClipboard:    allowClipboard,
 	}})
 	if err != nil {
 		t.Fatal(err)

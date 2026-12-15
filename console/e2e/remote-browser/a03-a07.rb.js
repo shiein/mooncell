@@ -150,8 +150,11 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   await clickRemote(page, 45, 86);
   await expect(page.getByText(/Basic\/Digest/)).toBeVisible({ timeout: 8000 });
 
-  // M2 能力默认关闭：复制按钮禁用，文件传输入口明确禁用。
-  await expect(page.locator('button[title*="剪贴板能力"]')).toBeDisabled();
+  // M2 能力默认关闭：复制/粘贴按钮禁用，文件传输入口明确禁用。
+  const disabledClipboardButtons = page.locator('button[title*="剪贴板能力"]');
+  await expect(disabledClipboardButtons).toHaveCount(2);
+  await expect(disabledClipboardButtons.nth(0)).toBeDisabled();
+  await expect(disabledClipboardButtons.nth(1)).toBeDisabled();
   await expect(page.getByText('文件传输已禁用')).toBeVisible();
 
   // 视口变化触发远端 resize 并产生不同尺寸帧。
