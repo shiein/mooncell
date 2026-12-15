@@ -1177,3 +1177,141 @@ func TestCreateSessionOpenFailureClosesPossibleLateWorker(t *testing.T) {
 		t.Fatalf("quota slot was not released after close ownership completed: %d", got)
 	}
 }
+
+func TestOriginAndSiteHardeningEdgeCases(t *testing.T) {
+	for _, badOrigin := range []string{
+		"https://oa.example.invalid?",
+		"https://oa.example.invalid#",
+		"https://oa.example.invalid:0",
+		"https://oa.example.invalid:0443",
+		"https://oa.example.invalid:http",
+	} {
+		if _, err := NormalizeOrigin(badOrigin, false, false); err == nil {
+			t.Fatalf("expected invalid origin %q to be rejected", badOrigin)
+		}
+	}
+	if _, err := normalizeHostHeader("oa.example.invalid?", "https"); err == nil {
+		t.Fatal("expected Host with query to be rejected")
+	}
+	if _, err := normalizeHostHeader("oa.example.invalid:0443", "https"); err == nil {
+		t.Fatal("expected Host with leading-zero port to be rejected")
+	}
+
+	rootSite := sampleSite()
+	rootSite.WorkerUser = "root"
+	if _, err := CompileSite(rootSite); err == nil {
+		t.Fatal("worker_user=root must be rejected")
+	}
+	upperHome := sampleSite()
+	upperHome.HomeURL = "https://OA.EXAMPLE.INVALID/"
+	s1, err := CompileSite(sampleSite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := CompileSite(upperHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.PolicyDigest != s2.PolicyDigest {
+		t.Fatalf("home_url host case changed digest: %s != %s", s1.PolicyDigest, s2.PolicyDigest)
+	}
+}
+
+func TestReconnectExpiryAbortAttachAndOneMinuteIdleLead(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.IdleTimeoutMinutes = 1
+	cfg.ReconnectSeconds = 10
+	clock := &remoteBrowserTestClock{now: time.Unix(1_700_000_000, 0)}
+	mgr := NewSessionManager(cfg)
+	mgr.nowFn = clock.Now
+	svc := &Service{cfg: cfg, sessions: mgr}
+	if lead := svc.idleWarningLead(); lead != 20*time.Second {
+		t.Fatalf("expected 1m idle timeout lead=20s, got %v", lead)
+	}
+
+	site, _ := CompileSite(sampleSite())
+	p := Principal{UserID: 7, Username: "bob", Role: "user", LeaseID: "lease-bob"}
+	vp := browserproto.Viewport{Width: 800, Height: 600, DeviceScaleFactor: 1}
+	snap, _, err := mgr.Reserve(p, site, "req-reconn", vp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Starting session must not be attachable before MarkReady.
+	if _, err := mgr.AttachController(p, snap.ID, "ctrl-early", ControllerCallbacks{}); !errors.Is(err, ErrSessionConflict) {
+		t.Fatalf("expected ErrSessionConflict attaching StateStarting, got %v", err)
+	}
+	mgr.MarkReady(snap.ID)
+	detachedAt := clock.Now()
+
+	// AbortAttachController must restore original DetachedAt rather than sliding reconnect TTL.
+	clock.Add(6 * time.Second)
+	if _, err := mgr.AttachController(p, snap.ID, "ctrl-abort", ControllerCallbacks{}); err != nil {
+		t.Fatalf("AttachController before expiry: %v", err)
+	}
+	if !mgr.AbortAttachController(snap.ID, "ctrl-abort") {
+		t.Fatal("AbortAttachController returned false")
+	}
+	afterAbort, ok := mgr.GetForLogin(p, snap.ID)
+	if !ok || !afterAbort.DetachedAt.Equal(detachedAt) {
+		t.Fatalf("AbortAttachController did not preserve DetachedAt: got %v want %v", afterAbort.DetachedAt, detachedAt)
+	}
+
+	// Advancing past original reconnectSeconds (6s + 5s = 11s > 10s) must expire both CurrentForLogin and AttachController.
+	clock.Add(5 * time.Second)
+	if _, found := mgr.CurrentForLogin(p, site.Policy.ID); found {
+		t.Fatal("expired detached session must not be returned by CurrentForLogin")
+	}
+	if _, err := mgr.AttachController(p, snap.ID, "ctrl-late", ControllerCallbacks{}); err == nil {
+		t.Fatal("expired detached session must not be attachable")
+	}
+}
+
+func TestFinalizeSessionCloseWaitsForOpeningBarrier(t *testing.T) {
+	db := openTestDB(t)
+	cat, _ := CompileSites([]SitePolicy{sampleSite()})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	fake := &fakeWorkerClient{closeCalls: make(chan string, 1)}
+	svc := &Service{
+		db:       db,
+		cfg:      cfg,
+		catalog:  cat,
+		sessions: NewSessionManager(cfg),
+		worker:   fake,
+	}
+	site, _ := cat.Get("oa")
+	p := Principal{UserID: 2, Username: "alice", Role: "user", LeaseID: "lease-open-race"}
+	snap, _, err := svc.sessions.Reserve(p, site, "req-open-race", browserproto.Viewport{Width: 800, Height: 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.sessions.BeginOpening(snap.ID, func() {}) {
+		t.Fatal("BeginOpening failed")
+	}
+	closingSnap, ok := svc.sessions.MarkClosing(snap.ID, "grant_revoked")
+	if !ok {
+		t.Fatal("MarkClosing failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		svc.finalizeSessionClose(closingSnap, "并发撤权")
+		close(done)
+	}()
+	select {
+	case <-fake.closeCalls:
+		t.Fatal("CloseSession was issued before in-flight OpenSession finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	svc.sessions.FinishOpening(snap.ID)
+	select {
+	case <-fake.closeCalls:
+	case <-time.After(time.Second):
+		t.Fatal("CloseSession was not issued after FinishOpening")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("finalizeSessionClose did not finish")
+	}
+}

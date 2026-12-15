@@ -37,13 +37,15 @@ type Service struct {
 // When cfg.Enabled is true and config/sites_file is invalid, Service fails closed
 // (records initErr, reports unavailable) rather than crashing unrelated Mooncell modules (§2 / §6.1).
 func NewService(db *sql.DB, cfg Config) *Service {
+	unixWorker := NewUnixWorkerClient()
 	s := &Service{
 		db:       db,
 		cfg:      cfg,
 		sessions: NewSessionManager(cfg),
-		worker:   NewUnixWorkerClient(),
+		worker:   unixWorker,
 		stopCh:   make(chan struct{}),
 	}
+	unixWorker.SetOnSiteDisconnect(s.handleWorkerSiteDisconnected)
 	if !cfg.Enabled {
 		return s
 	}
@@ -100,6 +102,9 @@ func (s *Service) Catalog() *SiteCatalog {
 func (s *Service) SetWorkerClient(w WorkerClient) {
 	if s != nil && w != nil {
 		s.worker = w
+		if uw, ok := w.(*UnixWorkerClient); ok {
+			uw.SetOnSiteDisconnect(s.handleWorkerSiteDisconnected)
+		}
 	}
 }
 
@@ -155,11 +160,37 @@ func (s *Service) Start() {
 	}()
 }
 
+func (s *Service) idleWarningLead() time.Duration {
+	idleTimeout := time.Duration(s.cfg.IdleTimeoutMinutes) * time.Minute
+	if idleTimeout <= 0 {
+		return idleWarningLeadTime
+	}
+	if lead := idleTimeout / 3; lead < idleWarningLeadTime {
+		return lead
+	}
+	return idleWarningLeadTime
+}
+
+func (s *Service) handleWorkerSiteDisconnected(siteID string) {
+	if s == nil || s.sessions == nil || siteID == "" {
+		return
+	}
+	// Worker reclaims all sessions owned by a management connection when that Unix socket closes.
+	// Reap active/detached sessions on this site immediately so quota is freed and ghost sessions
+	// cannot linger in StateDetached until reconnect_seconds expires.
+	snaps := s.sessions.CollectMatching("worker_disconnected", func(sess *Session) bool {
+		return sess.SiteID == siteID && (sess.State == StateDetached || sess.State == StateActive)
+	})
+	for _, snap := range snaps {
+		go s.finalizeSessionClose(snap, "浏览器服务连接断开回收")
+	}
+}
+
 func (s *Service) dispatchIdleWarnings() {
 	if s.sessions == nil {
 		return
 	}
-	for _, dispatch := range s.sessions.MarkIdleWarnings(idleWarningLeadTime) {
+	for _, dispatch := range s.sessions.MarkIdleWarnings(s.idleWarningLead()) {
 		if dispatch.Send != nil {
 			dispatch.Send()
 		}
@@ -247,6 +278,20 @@ func (s *Service) EndDrain() {
 	s.sessions.EndDrain()
 }
 
+// BlockUser / UnblockUser fence new session creation for all sites of userID during
+// password reset, user deletion, or grant-update transactions (§5.3).
+func (s *Service) BlockUser(userID int64) {
+	if s != nil && s.sessions != nil {
+		s.sessions.BlockUser(userID)
+	}
+}
+
+func (s *Service) UnblockUser(userID int64) {
+	if s != nil && s.sessions != nil {
+		s.sessions.UnblockUser(userID)
+	}
+}
+
 // BlockUserSite / UnblockUserSite fence new session creation during grant-update transactions (§5.3).
 func (s *Service) BlockUserSite(userID int64, siteID string) {
 	if s != nil && s.sessions != nil {
@@ -300,6 +345,18 @@ func (s *Service) InvalidateUserSite(userID int64, siteID string) {
 }
 
 func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) {
+	// If OpenSession was in flight when MarkClosing won, wait for it to return before sending
+	// CloseSession and releasing quota so Worker cannot open an orphan Chromium after IPCClose.
+	if snap.OpeningDone != nil {
+		waitDur := time.Duration(s.cfg.StartupTimeoutSeconds)*time.Second + 10*time.Second
+		if waitDur < 15*time.Second {
+			waitDur = 15 * time.Second
+		}
+		select {
+		case <-snap.OpeningDone:
+		case <-time.After(waitDur):
+		}
+	}
 	if site, ok := s.catalog.Get(snap.SiteID); ok && s.worker != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_ = s.worker.CloseSession(ctx, site, snap.WorkerSessionID)
@@ -335,6 +392,13 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc)
 	mux.HandleFunc("GET /api/remote-browser/sessions/{id}/downloads/{transferId}", wrap(s.handleDownload))
 }
 
+func guardErrorCode(err error) string {
+	if errors.Is(err, ErrHTTPSRequired) {
+		return browserproto.CodeHTTPSRequired
+	}
+	return browserproto.CodeOriginDenied
+}
+
 func (s *Service) checkGuard(w http.ResponseWriter, r *http.Request, isWS bool) bool {
 	if !s.Ready() {
 		WriteError(w, http.StatusServiceUnavailable, browserproto.CodeRuntimeUnavailable,
@@ -342,7 +406,7 @@ func (s *Service) checkGuard(w http.ResponseWriter, r *http.Request, isWS bool) 
 		return false
 	}
 	if err := s.originGuard.ValidateRequest(r, isWS); err != nil {
-		WriteError(w, http.StatusForbidden, browserproto.CodeOriginDenied, err.Error(), false)
+		WriteError(w, http.StatusForbidden, guardErrorCode(err), err.Error(), false)
 		return false
 	}
 	return true
@@ -367,7 +431,7 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.originGuard.ValidateRequest(r, false); err != nil {
-		WriteError(w, http.StatusForbidden, browserproto.CodeOriginDenied, err.Error(), false)
+		WriteError(w, http.StatusForbidden, guardErrorCode(err), err.Error(), false)
 		return
 	}
 
@@ -395,9 +459,6 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 
 	all := s.catalog.List()
 	items := make([]siteDTO, 0, len(all))
-	probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	defer cancel()
-
 	for _, site := range all {
 		if !p.IsAdmin() {
 			digest, has := allowed[site.Policy.ID]
@@ -405,7 +466,9 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
+		probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		st := s.worker.ProbeSite(probeCtx, site)
+		cancel()
 		items = append(items, siteDTO{
 			ID:           site.Policy.ID,
 			Name:         site.Policy.Name,
@@ -434,7 +497,7 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.originGuard.ValidateRequest(r, false); err != nil {
-		WriteError(w, http.StatusForbidden, browserproto.CodeOriginDenied, err.Error(), false)
+		WriteError(w, http.StatusForbidden, guardErrorCode(err), err.Error(), false)
 		return
 	}
 
@@ -512,27 +575,48 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "缺少 siteId 或 requestId", false)
 		return
 	}
+	if len(body.RequestID) > 128 {
+		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "requestId 超过长度上限", false)
+		return
+	}
 	if err := body.Viewport.Validate(); err != nil {
 		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, err.Error(), false)
 		return
 	}
 	if !s.authorizeSite(w, p, body.SiteID) {
+		_ = WriteAudit(s.db, AuditEntry{
+			User:   p.Username,
+			Action: "远程浏览器·拒绝创建",
+			SiteID: body.SiteID,
+			Result: "未授权或策略已变更",
+		})
 		return
 	}
 	site, _ := s.catalog.Get(body.SiteID)
 
 	snap, reused, err := s.sessions.Reserve(p, site, body.RequestID, body.Viewport)
 	if err != nil {
+		denyResult := "准入被拒绝"
 		switch {
 		case errors.Is(err, ErrDraining):
+			denyResult = browserproto.CodeUpdating
 			WriteError(w, http.StatusConflict, browserproto.CodeUpdating, err.Error(), true)
 		case errors.Is(err, ErrQuotaExceeded):
+			denyResult = browserproto.CodeQuotaExceeded
 			WriteError(w, http.StatusTooManyRequests, browserproto.CodeQuotaExceeded, err.Error(), true)
 		case errors.Is(err, ErrSessionConflict), errors.Is(err, ErrRevokeInProgress):
+			denyResult = browserproto.CodeSessionConflict
 			WriteError(w, http.StatusConflict, browserproto.CodeSessionConflict, err.Error(), false)
 		default:
+			denyResult = browserproto.CodeInternalError
 			WriteError(w, http.StatusInternalServerError, browserproto.CodeInternalError, err.Error(), true)
 		}
+		_ = WriteAudit(s.db, AuditEntry{
+			User:   p.Username,
+			Action: "远程浏览器·拒绝创建",
+			SiteID: site.Policy.ID,
+			Result: denyResult,
+		})
 		return
 	}
 	if reused {
@@ -548,24 +632,35 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Result:  "启动中",
 		TraceID: snap.TraceID,
 	}); err != nil {
-		s.sessions.Release(snap.ID)
+		log.Printf("[remote-browser] 准入审计写入失败 traceId=%s: %v", snap.TraceID, err)
+		s.sessions.AbortReservation(snap.ID)
 		WriteError(w, http.StatusInternalServerError, browserproto.CodeInternalError, "准入审计写入失败，已拒绝创建会话", true)
 		return
 	}
 
 	startCtx, cancel := context.WithTimeout(r.Context(), time.Duration(s.cfg.StartupTimeoutSeconds)*time.Second)
 	defer cancel()
-	if !s.sessions.SetStartCancel(snap.ID, cancel) {
+	if !s.sessions.BeginOpening(snap.ID, cancel) {
 		WriteError(w, http.StatusConflict, browserproto.CodeSessionConflict, "会话已被取消", false)
 		return
 	}
-	if _, err := s.worker.OpenSession(startCtx, site, browserproto.OpenSessionPayload{
+	openingFinished := false
+	finishOpening := func() {
+		if !openingFinished {
+			openingFinished = true
+			s.sessions.FinishOpening(snap.ID)
+		}
+	}
+	defer finishOpening()
+	_, openErr := s.worker.OpenSession(startCtx, site, browserproto.OpenSessionPayload{
 		WorkerSessionID: snap.WorkerSessionID,
 		TraceID:         snap.TraceID,
 		Viewport:        body.Viewport,
 		MaxTabs:         s.cfg.MaxTabs,
 		LeaseTTLSeconds: s.cfg.IdleTimeoutMinutes * 60,
-	}); err != nil {
+	})
+	finishOpening()
+	if openErr != nil {
 		// Client-side timeout/cancellation does not propagate through the Unix IPC call by
 		// itself: the Worker may still be in asynchronous Chromium startup. Take close
 		// ownership through MarkClosing; the winner waits for Worker cleanup before Release,
@@ -577,10 +672,10 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			User:    p.Username,
 			Action:  "远程浏览器·创建失败",
 			SiteID:  site.Policy.ID,
-			Result:  classifyWorkerError(err),
+			Result:  classifyWorkerError(openErr),
 			TraceID: snap.TraceID,
 		})
-		WriteError(w, http.StatusServiceUnavailable, classifyWorkerError(err), "浏览器服务不可用，请检查站点运行时状态", true)
+		WriteError(w, http.StatusServiceUnavailable, classifyWorkerError(openErr), "浏览器服务不可用，请检查站点运行时状态", true)
 		return
 	}
 

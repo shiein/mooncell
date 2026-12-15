@@ -33,6 +33,11 @@ type SiteStatus struct {
 // of leaving a phantom session behind for a later restart.
 var ErrWorkerManagementClosed = errors.New("worker management connection closed")
 
+// ErrWorkerConsumerSlow marks a slow per-stream consumer detached from a healthy site mux.
+// Unlike ErrWorkerManagementClosed, the Worker session itself is still alive and may be
+// resumed within reconnect_seconds.
+var ErrWorkerConsumerSlow = errors.New("worker event consumer queue full")
+
 // WorkerEvent is one asynchronous event received from the site's persistent IPC mux.
 // Exactly one of Event, Frame, or Err is meaningful.
 type WorkerEvent struct {
@@ -74,6 +79,8 @@ type UnixWorkerClient struct {
 	mu           sync.Mutex
 	dialTimeout  time.Duration
 	skipPeerCred bool // ONLY true in explicit non-Linux local tests
+	closing      bool
+	onDisconnect func(siteID string)
 	conns        map[string]*siteMuxConn
 }
 
@@ -83,11 +90,12 @@ type muxResponse struct {
 }
 
 type siteMuxConn struct {
-	site   *CompiledSite
-	conn   *net.UnixConn
-	highCh chan []byte
-	lowCh  chan []byte
-	done   chan struct{}
+	site         *CompiledSite
+	conn         *net.UnixConn
+	highCh       chan []byte
+	lowCh        chan []byte
+	done         chan struct{}
+	onDisconnect func()
 
 	mu        sync.Mutex
 	eventMu   sync.Mutex // serializes subscriber channel sends with subscription close
@@ -105,6 +113,18 @@ func NewUnixWorkerClient() *UnixWorkerClient {
 		dialTimeout: 3 * time.Second,
 		conns:       make(map[string]*siteMuxConn),
 	}
+}
+
+// SetOnSiteDisconnect registers a callback invoked asynchronously when a site's
+// persistent management connection drops unexpectedly so Console can immediately reap
+// detached sessions that Worker reclaimed on EOF.
+func (c *UnixWorkerClient) SetOnSiteDisconnect(fn func(siteID string)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onDisconnect = fn
+	c.mu.Unlock()
 }
 
 // DisablePeerCredVerificationForNonLinuxTests explicitly disables peer-credential
@@ -208,7 +228,14 @@ func (c *UnixWorkerClient) dialAndHandshake(ctx context.Context, site *CompiledS
 }
 
 func (c *UnixWorkerClient) connForSite(ctx context.Context, site *CompiledSite) (*siteMuxConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return nil, errors.New("worker client closed")
+	}
 	if existing := c.conns[site.Policy.ID]; existing != nil && !existing.isClosed() {
 		c.mu.Unlock()
 		return existing, nil
@@ -220,12 +247,20 @@ func (c *UnixWorkerClient) connForSite(ctx context.Context, site *CompiledSite) 
 	if err != nil {
 		return nil, err
 	}
-	mux := newSiteMuxConn(site, uconn)
+	var mux *siteMuxConn
+	mux = newSiteMuxConn(site, uconn, func() {
+		c.handleMuxClosed(site.Policy.ID, mux)
+	})
 
 	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		mux.closeWithoutNotify(errors.New("worker client closed"))
+		return nil, errors.New("worker client closed")
+	}
 	if existing := c.conns[site.Policy.ID]; existing != nil && !existing.isClosed() {
 		c.mu.Unlock()
-		mux.close(errors.New("duplicate site connection"))
+		mux.closeWithoutNotify(errors.New("duplicate site connection"))
 		return existing, nil
 	}
 	c.conns[site.Policy.ID] = mux
@@ -234,15 +269,29 @@ func (c *UnixWorkerClient) connForSite(ctx context.Context, site *CompiledSite) 
 	return mux, nil
 }
 
-func newSiteMuxConn(site *CompiledSite, conn *net.UnixConn) *siteMuxConn {
+func (c *UnixWorkerClient) handleMuxClosed(siteID string, closedMux *siteMuxConn) {
+	c.mu.Lock()
+	if c.conns[siteID] == closedMux {
+		delete(c.conns, siteID)
+	}
+	notify := !c.closing
+	cb := c.onDisconnect
+	c.mu.Unlock()
+	if notify && cb != nil {
+		go cb(siteID)
+	}
+}
+
+func newSiteMuxConn(site *CompiledSite, conn *net.UnixConn, onDisconnect func()) *siteMuxConn {
 	return &siteMuxConn{
-		site:    site,
-		conn:    conn,
-		highCh:  make(chan []byte, 256),
-		lowCh:   make(chan []byte, 8),
-		done:    make(chan struct{}),
-		pending: make(map[string]chan muxResponse),
-		subs:    make(map[string]map[uint64]chan WorkerEvent),
+		site:         site,
+		conn:         conn,
+		highCh:       make(chan []byte, 256),
+		lowCh:        make(chan []byte, 8),
+		done:         make(chan struct{}),
+		onDisconnect: onDisconnect,
+		pending:      make(map[string]chan muxResponse),
+		subs:         make(map[string]map[uint64]chan WorkerEvent),
 	}
 }
 
@@ -258,6 +307,14 @@ func (m *siteMuxConn) isClosed() bool {
 }
 
 func (m *siteMuxConn) close(err error) {
+	m.closeInternal(err, true)
+}
+
+func (m *siteMuxConn) closeWithoutNotify(err error) {
+	m.closeInternal(err, false)
+}
+
+func (m *siteMuxConn) closeInternal(err error, notify bool) {
 	if err == nil {
 		err = errors.New("worker management connection closed")
 	}
@@ -279,15 +336,34 @@ func (m *siteMuxConn) close(err error) {
 		m.eventMu.Lock()
 		for _, byID := range subs {
 			for _, ch := range byID {
-				select {
-				case ch <- WorkerEvent{Err: streamErr}:
-				default:
-				}
+				deliverTerminalEvent(ch, WorkerEvent{Err: streamErr})
 				close(ch)
 			}
 		}
 		m.eventMu.Unlock()
+		if notify && m.onDisconnect != nil {
+			m.onDisconnect()
+		}
 	})
+}
+
+// deliverTerminalEvent guarantees a buffered subscriber channel receives its terminal error
+// even when full by evicting at most one stale buffered item before writing. Must be called
+// while holding eventMu.
+func deliverTerminalEvent(ch chan WorkerEvent, ev WorkerEvent) {
+	select {
+	case ch <- ev:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- ev:
+	default:
+	}
 }
 
 func (m *siteMuxConn) writeLoop() {
@@ -407,10 +483,15 @@ func (m *siteMuxConn) dispatchWorkerEvent(workerSessionID string, ev WorkerEvent
 		select {
 		case tgt.ch <- ev:
 		default:
-			// A wedged controller must not block or kill unrelated sessions sharing this
-			// site mux. Detach only that subscription; the Console websocket bridge will
-			// observe Err and move the session through the normal detached/reconnect path.
-			err := errors.New("worker event consumer queue full")
+			// Binary screen frames are intentionally lossy under backpressure: dropping
+			// a frame must never detach a live controller or kill the remote browser session.
+			if len(ev.Frame) > 0 && ev.Event == nil && ev.Err == nil {
+				continue
+			}
+			// A wedged controller unable to drain control events must not block or kill
+			// unrelated sessions sharing this site mux. Detach only that subscription and
+			// deliver ErrWorkerConsumerSlow so the WS bridge detaches cleanly without killing
+			// the underlying Worker session.
 			m.mu.Lock()
 			if byID := m.subs[workerSessionID]; byID != nil {
 				if current, ok := byID[tgt.id]; ok && current == tgt.ch {
@@ -426,10 +507,7 @@ func (m *siteMuxConn) dispatchWorkerEvent(workerSessionID string, ev WorkerEvent
 			}
 			m.mu.Unlock()
 			if tgt.ch != nil {
-				select {
-				case tgt.ch <- WorkerEvent{Err: err}:
-				default:
-				}
+				deliverTerminalEvent(tgt.ch, WorkerEvent{Err: ErrWorkerConsumerSlow})
 				close(tgt.ch)
 			}
 			continue
@@ -438,6 +516,9 @@ func (m *siteMuxConn) dispatchWorkerEvent(workerSessionID string, ev WorkerEvent
 }
 
 func (m *siteMuxConn) call(ctx context.Context, kind browserproto.IPCKind, workerSessionID string, payload any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var raw json.RawMessage
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -624,8 +705,11 @@ func (c *UnixWorkerClient) SubscribeSession(ctx context.Context, site *CompiledS
 				return
 			case <-ticker.C:
 				callCtx, cancelCall := context.WithTimeout(context.Background(), 2*time.Second)
-				_, _ = mux.call(callCtx, browserproto.IPCLeaseRenew, workerSessionID, nil)
+				_, err := mux.call(callCtx, browserproto.IPCLeaseRenew, workerSessionID, nil)
 				cancelCall()
+				if err != nil && classifyWorkerError(err) == browserproto.CodeSessionNotFound {
+					return
+				}
 			}
 		}
 	}()
@@ -635,11 +719,12 @@ func (c *UnixWorkerClient) SubscribeSession(ctx context.Context, site *CompiledS
 // Close releases all pooled management connections.
 func (c *UnixWorkerClient) Close() error {
 	c.mu.Lock()
+	c.closing = true
 	conns := c.conns
 	c.conns = make(map[string]*siteMuxConn)
 	c.mu.Unlock()
 	for _, conn := range conns {
-		conn.close(errors.New("console shutdown"))
+		conn.closeWithoutNotify(errors.New("console shutdown"))
 	}
 	return nil
 }

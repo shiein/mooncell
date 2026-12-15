@@ -477,6 +477,16 @@ func (s *Store) createUserBundle(
 		if err := remotebrowser.SetUserGrantsTx(tx, newUserID, rbGrants, grantedBy, rbCatalog); err != nil {
 			return err
 		}
+		for _, g := range rbGrants {
+			if err := remotebrowser.WriteAuditTx(tx, remotebrowser.AuditEntry{
+				User:   grantedBy,
+				Action: "远程浏览器·变更站点授权",
+				SiteID: strings.TrimSpace(g.SiteID),
+				Result: "已授予:" + username,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }
@@ -614,7 +624,7 @@ func (s *Store) deleteUserWithID(username string) (bool, int64, error) {
 }
 
 // updateUserBundle 在同一 SQLite 事务中更新口令(可选)与各类授权(可选)。
-// 任一失败整单回滚，避免半成品。
+// 任一失败整单回滚，避免半成品。返回事务内确认被撤销/策略变更的远程浏览器站点列表。
 func (s *Store) updateUserBundle(
 	username, password string,
 	appIDs *[]string,
@@ -625,39 +635,39 @@ func (s *Store) updateUserBundle(
 	rbCatalog *remotebrowser.SiteCatalog,
 	grantedBy string,
 	beforeCommit func(),
-) error {
+) ([]string, error) {
 	var hash []byte
 	if strings.TrimSpace(password) != "" {
 		var err error
 		hash, err = bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
 	var targetUID int64
 	if err := tx.QueryRow("SELECT id FROM users WHERE username = ?", username).Scan(&targetUID); err != nil {
-		return err
+		return nil, err
 	}
 
 	if hash != nil {
 		res, err := tx.Exec("UPDATE users SET password_hash = ? WHERE username = ?", string(hash), username)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return sql.ErrNoRows
+			return nil, sql.ErrNoRows
 		}
 	}
 	if appIDs != nil {
 		if _, err := tx.Exec("DELETE FROM user_apps WHERE username = ?", username); err != nil {
-			return err
+			return nil, err
 		}
 		for _, id := range *appIDs {
 			id = strings.TrimSpace(id)
@@ -665,34 +675,82 @@ func (s *Store) updateUserBundle(
 				continue
 			}
 			if _, err := tx.Exec("INSERT INTO user_apps (username, app_id) VALUES (?, ?)", username, id); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if grants != nil {
 		if err := dataresource.SetUserGrantsTx(tx, username, *grants, grantedBy); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if serverGrants != nil {
 		if err := serverops.SetUserGrantsTx(tx, username, *serverGrants, grantedBy); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if etlGrants != nil {
 		if err := etlstore.SetUserGrantsTx(tx, username, *etlGrants, grantedBy); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	var revokedRBSites []string
 	if rbGrants != nil {
+		oldRBGrants, err := remotebrowser.UserGrantsTx(tx, targetUID)
+		if err != nil {
+			return nil, err
+		}
+		oldRB := make(map[string]string, len(oldRBGrants))
+		for _, g := range oldRBGrants {
+			oldRB[g.SiteID] = g.PolicyDigest
+		}
+		nextRB := make(map[string]string, len(*rbGrants))
+		for _, g := range *rbGrants {
+			nextRB[strings.TrimSpace(g.SiteID)] = strings.TrimSpace(g.PolicyDigest)
+		}
+		for _, old := range oldRBGrants {
+			if digest, still := nextRB[old.SiteID]; !still || digest != old.PolicyDigest {
+				revokedRBSites = append(revokedRBSites, old.SiteID)
+			}
+		}
 		if err := remotebrowser.SetUserGrantsTx(tx, targetUID, *rbGrants, grantedBy, rbCatalog); err != nil {
-			return err
+			return nil, err
+		}
+		for _, siteID := range revokedRBSites {
+			result := "已撤销:" + username
+			if _, still := nextRB[siteID]; still {
+				result = "策略更新重授:" + username
+			}
+			if err := remotebrowser.WriteAuditTx(tx, remotebrowser.AuditEntry{
+				User:   grantedBy,
+				Action: "远程浏览器·变更站点授权",
+				SiteID: siteID,
+				Result: result,
+			}); err != nil {
+				return nil, err
+			}
+		}
+		for _, g := range *rbGrants {
+			siteID := strings.TrimSpace(g.SiteID)
+			if _, existed := oldRB[siteID]; !existed {
+				if err := remotebrowser.WriteAuditTx(tx, remotebrowser.AuditEntry{
+					User:   grantedBy,
+					Action: "远程浏览器·变更站点授权",
+					SiteID: siteID,
+					Result: "已授予:" + username,
+				}); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	if beforeCommit != nil {
 		beforeCommit()
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revokedRBSites, nil
 }
 
 // countAdmins 用于防止删掉最后一个管理员。

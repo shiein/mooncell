@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,6 +14,11 @@ import (
 	"github.com/coder/websocket"
 
 	"mooncell/console/internal/browserproto"
+)
+
+var (
+	errIdleWarningPending = errors.New("空闲提醒待确认：请先明确选择继续会话或结束会话")
+	errAuthInvalidated    = errors.New("站点权限或登录态已失效，会话已结束")
 )
 
 const (
@@ -172,19 +178,30 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 				"会话已在其他窗口使用，不能自动抢占", false)
 			return
 		}
+		if errors.Is(err, ErrSessionConflict) {
+			WriteError(w, http.StatusConflict, browserproto.CodeSessionConflict,
+				"会话仍在启动，请稍后重连", true)
+			return
+		}
 		WriteError(w, http.StatusNotFound, browserproto.CodeSessionNotFound, "会话不存在或已结束", false)
 		return
 	}
-	attached := true
+	streamEstablished := false
 	defer func() {
-		if attached && s.sessions.DetachController(sessionID, controllerID) {
-			// A detached session must stop producing screen frames while it waits in the
-			// reconnect TTL window. Use a bounded fresh context: streamCtx is already
-			// canceled on the disconnect path, and cleanup must never block final close.
+		if !streamEstablished {
+			// Handshake or Worker sync failed before stream became active: restore original
+			// DetachedAt without resetting reconnect_seconds or issuing redundant Paused:true.
+			s.sessions.AbortAttachController(sessionID, controllerID)
+			return
+		}
+		// Pause Worker screencast WHILE still holding controller ownership so a fast
+		// reconnecting controller cannot race Paused:false before our Paused:true lands.
+		if s.sessions.IsCurrentController(sessionID, controllerID) {
 			pauseCtx, pauseCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			_, _ = s.worker.CallSession(pauseCtx, site, snap.WorkerSessionID, browserproto.IPCStreamControl,
 				browserproto.StreamControlPayload{Paused: true})
 			pauseCancel()
+			s.sessions.DetachController(sessionID, controllerID)
 		}
 	}()
 	snap = attachedSnap
@@ -216,6 +233,9 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 
 	workerEvents, cancelSubscription, err := s.worker.SubscribeSession(streamCtx, site, snap.WorkerSessionID)
 	if err != nil {
+		if isWorkerSessionGoneError(err) {
+			go s.closeSessionAfterWorkerEnded(snap.ID, "远端浏览器会话已不存在")
+		}
 		writeDirect(streamErrorEvent(snap, streamErrorPayload(err)))
 		return
 	}
@@ -225,14 +245,21 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	// On detach the deferred cleanup pauses the worker again.
 	if err := s.callWorkerSession(streamCtx, site, snap.WorkerSessionID, browserproto.IPCStreamControl,
 		browserproto.StreamControlPayload{Paused: false}, 2*time.Second); err != nil {
+		if isWorkerSessionGoneError(err) {
+			go s.closeSessionAfterWorkerEnded(snap.ID, "远端浏览器会话已不存在")
+		}
 		writeDirect(streamErrorEvent(snap, streamErrorPayload(err)))
 		return
 	}
 	syncPayload, err := s.syncWorkerSession(streamCtx, site, snap.WorkerSessionID)
 	if err != nil {
+		if isWorkerSessionGoneError(err) {
+			go s.closeSessionAfterWorkerEnded(snap.ID, "远端浏览器会话已不存在")
+		}
 		writeDirect(streamErrorEvent(snap, streamErrorPayload(err)))
 		return
 	}
+	streamEstablished = true
 
 	highCh := make(chan wsOutboundFrame, streamControlQueueSize)
 	lowCh := make(chan wsOutboundFrame, streamFrameQueueSize)
@@ -282,6 +309,8 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 		ActiveTabID:  syncPayload.ActiveTabID,
 		Viewport:     &viewport,
 		Capabilities: &caps,
+		MaxTabs:      s.cfg.MaxTabs,
+		Zoom:         syncPayload.Zoom,
 		Tabs:         syncPayload.Tabs,
 	}) {
 		return
@@ -344,16 +373,24 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 		}
 		var msg browserproto.ClientMessage
 		if err := browserproto.DecodeStrictJSON(data, &msg); err != nil {
+			rateViolations++
 			enqueueControl(streamErrorEvent(snap, browserproto.ErrorPayload{
 				Code: browserproto.CodeInvalidRequest, Message: "控制消息不是合法协议 JSON",
 			}))
+			if rateViolations >= streamMaxRateViolations {
+				return
+			}
 			continue
 		}
 		bucket := buckets[msg.Type]
 		if bucket == nil {
+			rateViolations++
 			enqueueControl(streamErrorEvent(snap, browserproto.ErrorPayload{
 				Code: browserproto.CodeInvalidRequest, Message: "不支持的控制消息类型",
 			}))
+			if rateViolations >= streamMaxRateViolations {
+				return
+			}
 			continue
 		}
 		if !bucket.allow() {
@@ -449,8 +486,15 @@ func streamWriter(ctx context.Context, cancel context.CancelFunc, conn *websocke
 	}
 
 	for {
-		// Strict control-before-frame priority: drain a ready control packet before
-		// considering binary frames, then block on either queue.
+		// Strict termination-and-control priority: deliver close reason first, then drain
+		// ready control packets before considering binary frames.
+		select {
+		case reason := <-closeReasonCh:
+			_ = writeClosed(reason)
+			cancel()
+			return
+		default:
+		}
 		select {
 		case pkt := <-highCh:
 			if !writePacket(pkt) {
@@ -472,9 +516,16 @@ func streamWriter(ctx context.Context, cancel context.CancelFunc, conn *websocke
 				return
 			}
 		case lowPkt := <-lowCh:
-			// select{} alone cannot express priority. Before writing a frame, re-check the
-			// control lane once more so a control message that raced frame selection is
-			// never queued behind that image.
+			// select{} alone cannot express priority. Before writing a frame, re-check
+			// closeReasonCh and the control lane once more so termination/control messages
+			// are never queued behind that image.
+			select {
+			case reason := <-closeReasonCh:
+				_ = writeClosed(reason)
+				cancel()
+				return
+			default:
+			}
 			select {
 			case controlPkt := <-highCh:
 				if !writePacket(controlPkt) {
@@ -532,7 +583,7 @@ func (s *Service) pumpWorkerEvents(ctx context.Context, cancel context.CancelFun
 			}
 			if ev.Err != nil {
 				enqueueControl(streamErrorEvent(snap, streamErrorPayload(ev.Err)))
-				if errors.Is(ev.Err, ErrWorkerManagementClosed) {
+				if errors.Is(ev.Err, ErrWorkerManagementClosed) || classifyWorkerError(ev.Err) == browserproto.CodeSessionNotFound {
 					go s.closeSessionAfterWorkerEnded(snap.ID, "浏览器服务连接已断开")
 				}
 				cancel()
@@ -550,12 +601,9 @@ func (s *Service) pumpWorkerEvents(ctx context.Context, cancel context.CancelFun
 				continue
 			}
 			evt := *ev.Event
-			if evt.SessionID == "" {
-				evt.SessionID = snap.ID
-			}
-			if evt.SiteID == "" {
-				evt.SiteID = snap.SiteID
-			}
+			// Always overwrite SessionID/SiteID from Console's authoritative session snapshot.
+			evt.SessionID = snap.ID
+			evt.SiteID = snap.SiteID
 			if !enqueueControl(evt) {
 				return
 			}
@@ -596,9 +644,25 @@ func streamErrorEvent(snap SessionSnapshot, payload browserproto.ErrorPayload) b
 	}
 }
 
+func isWorkerSessionGoneError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrWorkerManagementClosed) || classifyWorkerError(err) == browserproto.CodeSessionNotFound
+}
+
 func streamErrorPayload(err error) browserproto.ErrorPayload {
 	if err == nil {
 		return browserproto.ErrorPayload{Code: browserproto.CodeInternalError, Message: "未知错误", Retryable: true}
+	}
+	if errors.Is(err, errIdleWarningPending) {
+		return browserproto.ErrorPayload{Code: browserproto.CodeInvalidRequest, Message: err.Error(), Retryable: false}
+	}
+	if errors.Is(err, errAuthInvalidated) {
+		return browserproto.ErrorPayload{Code: browserproto.CodeForbidden, Message: err.Error(), Retryable: false}
+	}
+	if errors.Is(err, ErrWorkerConsumerSlow) {
+		return browserproto.ErrorPayload{Code: browserproto.CodeRuntimeUnavailable, Message: "浏览器事件消费过慢，正在断开并允许重连", Retryable: true}
 	}
 	msg := strings.TrimSpace(err.Error())
 	if len(msg) > 512 {
@@ -620,12 +684,18 @@ func streamErrorPayload(err error) browserproto.ErrorPayload {
 		return browserproto.ErrorPayload{Code: browserproto.CodeCapabilityDisabled, Message: msg}
 	case strings.HasPrefix(lower, strings.ToLower(browserproto.CodeClipboardDenied)+":"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeClipboardDenied, Message: msg}
-	case strings.Contains(lower, "会话") || strings.Contains(lower, "session"):
-		return browserproto.ErrorPayload{Code: browserproto.CodeSessionNotFound, Message: msg, Retryable: true}
+	case strings.HasPrefix(lower, strings.ToLower(browserproto.CodeSessionNotFound)+":") ||
+		strings.Contains(lower, "session not found") ||
+		strings.Contains(msg, "会话不存在") ||
+		strings.Contains(msg, "会话已结束") ||
+		strings.Contains(msg, "会话空闲时间已到期") ||
+		strings.Contains(msg, "断线保留时间已到期"):
+		return browserproto.ErrorPayload{Code: browserproto.CodeSessionNotFound, Message: msg, Retryable: false}
 	case strings.Contains(lower, "空") || strings.Contains(lower, "非法") || strings.Contains(lower, "invalid") ||
 		strings.Contains(lower, "不支持") || strings.Contains(lower, "缺失") || strings.Contains(lower, "超") ||
 		strings.Contains(lower, "有限") || strings.Contains(lower, "越界") || strings.Contains(lower, "过长") ||
-		strings.Contains(lower, "未知") || strings.Contains(lower, "为空") || strings.Contains(lower, "不能"):
+		strings.Contains(lower, "未知") || strings.Contains(lower, "为空") || strings.Contains(lower, "不能") ||
+		strings.Contains(msg, "空闲提醒"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeInvalidRequest, Message: msg}
 	default:
 		// Infrastructure errors from the Unix client may contain socket paths or other host
@@ -667,7 +737,7 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 	}
 	if s.sessions.IdleWarningPending(snap.ID) &&
 		msg.Type != browserproto.MsgContinue && msg.Type != browserproto.MsgFrameAck {
-		return false, errors.New("空闲提醒待确认：请先明确选择继续会话或结束会话")
+		return false, errIdleWarningPending
 	}
 
 	switch msg.Type {
@@ -687,8 +757,15 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 			if msg.Action != "down" && msg.Action != "up" && msg.Action != "move" {
 				return false, fmt.Errorf("不支持的 pointer action %q", msg.Action)
 			}
+			if math.IsNaN(msg.X) || math.IsInf(msg.X, 0) || math.IsNaN(msg.Y) || math.IsInf(msg.Y, 0) {
+				return false, errors.New("pointer 坐标必须为有限数值")
+			}
 			input.InputType = "pointer"
 		case browserproto.MsgWheel:
+			if math.IsNaN(msg.X) || math.IsInf(msg.X, 0) || math.IsNaN(msg.Y) || math.IsInf(msg.Y, 0) ||
+				math.IsNaN(msg.DeltaX) || math.IsInf(msg.DeltaX, 0) || math.IsNaN(msg.DeltaY) || math.IsInf(msg.DeltaY, 0) {
+				return false, errors.New("wheel 参数必须为有限数值")
+			}
 			input.InputType = "wheel"
 		case browserproto.MsgKey:
 			if msg.Action != "down" && msg.Action != "up" {
@@ -696,10 +773,20 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 			}
 			input.InputType = "key"
 		case browserproto.MsgIME:
+			if msg.Text == "" || len(msg.Text) > 512 {
+				return false, errors.New("IME 文本为空或超过 512 字节上限")
+			}
+			if strings.ContainsAny(msg.Text, "\r\n") {
+				return false, errors.New("IME 提交不允许包含换行符")
+			}
 			input.InputType = "ime"
 		}
 		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCInput, input, 1500*time.Millisecond); err != nil {
 			return false, err
+		}
+		// Pure mouse hover/move never extends the browser idle deadline or login lease (§5.4).
+		if msg.Type == browserproto.MsgPointer && msg.Action == "move" {
+			return false, nil
 		}
 		return true, nil
 
@@ -715,6 +802,9 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 			}
 			if len(msg.URL) > 4096 {
 				return false, errors.New("导航目标超过长度上限")
+			}
+			if _, _, _, err := site.ValidateNavigationTarget(msg.URL); err != nil {
+				return false, err
 			}
 		default:
 			return false, fmt.Errorf("不支持的 navigate action %q", msg.Action)
@@ -741,6 +831,12 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 		if msg.Viewport == nil {
 			return false, errors.New("缺少 viewport")
 		}
+		if err := msg.Viewport.Validate(); err != nil {
+			return false, err
+		}
+		if math.IsNaN(msg.Zoom) || math.IsInf(msg.Zoom, 0) || (msg.Zoom != 0 && (msg.Zoom < 0.5 || msg.Zoom > 2.0)) {
+			return false, errors.New("zoom 参数越界")
+		}
 		payload := browserproto.ResizePayload{Epoch: msg.Epoch, Viewport: *msg.Viewport, Zoom: msg.Zoom}
 		if err := s.callWorkerSession(ctx, site, snap.WorkerSessionID, browserproto.IPCResize, payload, 4*time.Second); err != nil {
 			return false, err
@@ -756,11 +852,11 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 		if !s.sessions.IdleWarningPending(snap.ID) {
 			return false, errors.New("当前没有待确认的空闲提醒")
 		}
-		if s.sessionValidator != nil && !s.sessionValidator(p.LeaseID) {
-			return false, errors.New("登录态已失效，不能继续远程浏览器会话")
-		}
-		if !s.isSiteStillAuthorized(p, site) {
-			return false, errors.New("站点权限已撤销或策略已更新，不能继续远程浏览器会话")
+		if (s.sessionValidator != nil && !s.sessionValidator(p.LeaseID)) || !s.isSiteStillAuthorized(p, site) {
+			if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "authorization_invalidated"); transitioned {
+				go s.finalizeSessionClose(closingSnap, "续期校验权限失效")
+			}
+			return false, errAuthInvalidated
 		}
 		// The Worker re-checks the current frame/input epoch before renewing its own lease;
 		// Console then atomically re-checks warning state, controller ownership, and deadline.
@@ -776,6 +872,9 @@ func (s *Service) forwardClientCommand(ctx context.Context, p Principal, site *C
 	case browserproto.MsgDialogResponse:
 		if msg.DialogID == "" || msg.TabID == "" {
 			return false, errors.New("缺少 dialogId 或 tabId")
+		}
+		if len(msg.PromptText) > 4096 {
+			return false, errors.New("对话框输入超过长度上限")
 		}
 		payload := browserproto.DialogResponsePayload{
 			DialogID: msg.DialogID, TabID: msg.TabID,

@@ -3,6 +3,7 @@ package remotebrowser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/user"
@@ -191,8 +192,15 @@ func TestSiteMuxSlowSubscriberIsDetachedWithoutKillingMux(t *testing.T) {
 	if subscriptionPresent(mux, "ws_slow", 1) {
 		t.Fatal("slow subscriber was not detached")
 	}
+	var sawSlowErr bool
 	for i := 0; i < 32; i++ {
-		<-full
+		ev := <-full
+		if errors.Is(ev.Err, ErrWorkerConsumerSlow) {
+			sawSlowErr = true
+		}
+	}
+	if !sawSlowErr {
+		t.Fatal("detached slow subscriber did not receive ErrWorkerConsumerSlow")
 	}
 	if _, ok := <-full; ok {
 		t.Fatal("detached subscriber channel must be closed")
@@ -229,5 +237,61 @@ func TestSiteMuxSlowSubscriberIsDetachedWithoutKillingMux(t *testing.T) {
 	case <-closeDone:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("mux close blocked behind a full subscriber")
+	}
+}
+
+func TestSiteMuxDropsOverflowFramesWithoutDetachingAndNotifiesDisconnect(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mcmux-frame-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	site := compileMuxTestSite(t, filepath.Join(tmp, "control.sock"))
+	peers := startFakeWorkerMux(t, site)
+
+	disconnected := make(chan string, 1)
+	client := NewUnixWorkerClient()
+	if runtime.GOOS != "linux" {
+		client.skipPeerCred = true
+	}
+	client.SetOnSiteDisconnect(func(siteID string) {
+		disconnected <- siteID
+	})
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	mux, err := client.connForSite(ctx, site)
+	if err != nil {
+		t.Fatalf("connForSite: %v", err)
+	}
+	var peer *fakeWorkerPeer
+	select {
+	case peer = <-peers:
+	case <-time.After(time.Second):
+		t.Fatal("fake worker did not accept mux connection")
+	}
+
+	full := make(chan WorkerEvent, 1)
+	full <- WorkerEvent{Frame: []byte{1, 2, 3}}
+	mux.mu.Lock()
+	mux.subs["ws_frames"] = map[uint64]chan WorkerEvent{1: full}
+	mux.mu.Unlock()
+
+	// Dispatching a binary frame to a full channel must drop the frame, NOT detach the subscriber.
+	mux.dispatchWorkerEvent("ws_frames", WorkerEvent{Frame: []byte{4, 5, 6}})
+	if !subscriptionPresent(mux, "ws_frames", 1) {
+		t.Fatal("overflowing binary frame detached a live subscriber")
+	}
+
+	// Unexpected peer disconnect must notify onDisconnect so detached sessions are reaped.
+	_ = peer.conn.Close()
+	select {
+	case siteID := <-disconnected:
+		if siteID != site.Policy.ID {
+			t.Fatalf("unexpected disconnected siteID=%q", siteID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unexpected worker disconnect did not trigger onDisconnect callback")
 	}
 }

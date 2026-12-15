@@ -44,6 +44,10 @@ type Session struct {
 	HasController bool
 	ControllerID  string
 
+	prevDetachedAt  time.Time
+	openingDone     chan struct{}
+	openingFinished bool
+
 	cancelStart   func()
 	closeStream   func(reason string)
 	warningStream func(info browserproto.IdleWarningInfo)
@@ -68,6 +72,7 @@ type SessionSnapshot struct {
 	CreatedAt       time.Time
 	DetachedAt      time.Time
 	Viewport        browserproto.Viewport
+	OpeningDone     <-chan struct{}
 }
 
 var (
@@ -100,7 +105,13 @@ type idempotencyRecord struct {
 	SessionID string
 	Viewport  browserproto.Viewport
 	Closed    bool
+	UpdatedAt time.Time
 }
+
+const (
+	maxIdempotencyRecords = 4096
+	idempotencyClosedTTL  = time.Hour
+)
 
 type revokeKey struct {
 	UserID int64
@@ -167,6 +178,31 @@ func (m *SessionManager) EndDrain() {
 	m.draining = false
 }
 
+// BlockUser blocks new session creation for all sites of userID during password reset,
+// user deletion, or grant-update transactions (§5.3).
+func (m *SessionManager) BlockUser(userID int64) {
+	if userID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revokingUsers[userID]++
+}
+
+// UnblockUser releases a prior BlockUser fence.
+func (m *SessionManager) UnblockUser(userID int64) {
+	if userID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.revokingUsers[userID] <= 1 {
+		delete(m.revokingUsers, userID)
+	} else {
+		m.revokingUsers[userID]--
+	}
+}
+
 // BlockUserSite blocks new session creation for (userID, siteID) before a grant-update tx commits (§5.3).
 func (m *SessionManager) BlockUserSite(userID int64, siteID string) {
 	m.mu.Lock()
@@ -231,6 +267,7 @@ func (m *SessionManager) Reserve(p Principal, site *CompiledSite, requestID stri
 	}
 
 	now := m.now()
+	m.pruneIdempotencyLocked(now)
 	sess := &Session{
 		ID:              "rbs_" + randomHex(12),
 		WorkerSessionID: "ws_" + randomHex(16),
@@ -257,9 +294,67 @@ func (m *SessionManager) Reserve(p Principal, site *CompiledSite, requestID stri
 			SiteID:    site.Policy.ID,
 			SessionID: sess.ID,
 			Viewport:  vp,
+			UpdatedAt: now,
 		}
 	}
 	return snapshotOf(sess), false, nil
+}
+
+// BeginOpening registers startup cancellation and an opening-completion barrier before
+// calling Worker OpenSession so concurrent close paths wait for OpenSession to finish
+// before issuing CloseSession and releasing quota.
+func (m *SessionManager) BeginOpening(sessionID string, cancel func()) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.State != StateStarting || cancel == nil {
+		return false
+	}
+	s.cancelStart = cancel
+	if s.openingDone == nil {
+		s.openingDone = make(chan struct{})
+		s.openingFinished = false
+	}
+	return true
+}
+
+// FinishOpening signals that the in-flight Worker OpenSession call has returned.
+func (m *SessionManager) FinishOpening(sessionID string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.openingDone == nil || s.openingFinished {
+		m.mu.Unlock()
+		return
+	}
+	s.openingFinished = true
+	ch := s.openingDone
+	m.mu.Unlock()
+	close(ch)
+}
+
+// AbortReservation releases a pre-startup reservation (e.g. admission audit failure before
+// Worker OpenSession) without marking its requestId permanently closed.
+func (m *SessionManager) AbortReservation(sessionID string) {
+	m.mu.Lock()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	var ch chan struct{}
+	if s.openingDone != nil && !s.openingFinished {
+		s.openingFinished = true
+		ch = s.openingDone
+	}
+	s.State = StateClosed
+	if s.RequestID != "" {
+		delete(m.idempotency, s.LeaseID+":"+s.RequestID)
+	}
+	delete(m.sessions, sessionID)
+	m.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
 }
 
 // SetStartCancel registers cancellation for an in-flight Worker open operation.
@@ -326,12 +421,17 @@ func (m *SessionManager) MarkReady(sessionID string) (SessionSnapshot, bool) {
 }
 
 // CurrentForLogin returns the current session for (UserID, LeaseID, siteID), if any (§6).
+// Expired idle or detached sessions are excluded even before the periodic sweep runs.
 func (m *SessionManager) CurrentForLogin(p Principal, siteID string) (SessionSnapshot, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
 	for _, s := range m.sessions {
 		if s.UserID == p.UserID && s.LeaseID == p.LeaseID && s.SiteID == siteID &&
 			s.State != StateClosing && s.State != StateClosed {
+			if !now.Before(s.IdleDeadline) || m.isReconnectExpiredLocked(s, now) {
+				continue
+			}
 			return snapshotOf(s), true
 		}
 	}
@@ -349,6 +449,11 @@ func (m *SessionManager) GetForLogin(p Principal, sessionID string) (SessionSnap
 	return snapshotOf(s), true
 }
 
+func (m *SessionManager) isReconnectExpiredLocked(s *Session, now time.Time) bool {
+	reconnectTTL := time.Duration(m.cfg.ReconnectSeconds) * time.Second
+	return s.State == StateDetached && !s.DetachedAt.IsZero() && reconnectTTL > 0 && now.Sub(s.DetachedAt) > reconnectTTL
+}
+
 // AttachController binds a single WebSocket controller to sessionID (never preempts an active controller).
 func (m *SessionManager) AttachController(p Principal, sessionID, controllerID string, callbacks ControllerCallbacks) (SessionSnapshot, error) {
 	m.mu.Lock()
@@ -357,12 +462,20 @@ func (m *SessionManager) AttachController(p Principal, sessionID, controllerID s
 	if !ok || s.UserID != p.UserID || s.LeaseID != p.LeaseID || s.State == StateClosing || s.State == StateClosed {
 		return SessionSnapshot{}, errors.New("session not found")
 	}
+	if s.State == StateStarting {
+		return SessionSnapshot{}, ErrSessionConflict
+	}
 	if s.HasController {
 		return SessionSnapshot{}, ErrControllerConflict
 	}
-	if !m.now().Before(s.IdleDeadline) {
+	now := m.now()
+	if !now.Before(s.IdleDeadline) {
 		return SessionSnapshot{}, errors.New("会话空闲时间已到期")
 	}
+	if m.isReconnectExpiredLocked(s, now) {
+		return SessionSnapshot{}, errors.New("断线保留时间已到期")
+	}
+	s.prevDetachedAt = s.DetachedAt
 	s.HasController = true
 	s.ControllerID = controllerID
 	s.closeStream = callbacks.OnClose
@@ -370,6 +483,38 @@ func (m *SessionManager) AttachController(p Principal, sessionID, controllerID s
 	s.State = StateActive
 	s.DetachedAt = time.Time{}
 	return snapshotOf(s), nil
+}
+
+// AbortAttachController rolls back an incomplete attachment (before WS handshake / Worker sync
+// succeeded) and preserves the original DetachedAt timestamp so failed reconnect loops cannot
+// extend reconnect_seconds indefinitely.
+func (m *SessionManager) AbortAttachController(sessionID, controllerID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	if !ok || s.ControllerID != controllerID {
+		return false
+	}
+	s.HasController = false
+	s.ControllerID = ""
+	s.closeStream = nil
+	s.warningStream = nil
+	if s.State == StateActive {
+		s.State = StateDetached
+		s.DetachedAt = s.prevDetachedAt
+		if s.DetachedAt.IsZero() {
+			s.DetachedAt = m.now()
+		}
+	}
+	return true
+}
+
+// IsCurrentController reports whether controllerID currently owns sessionID in StateActive.
+func (m *SessionManager) IsCurrentController(sessionID, controllerID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sessionID]
+	return ok && s.State == StateActive && s.HasController && s.ControllerID == controllerID
 }
 
 // ValidateController re-checks exact login and live controller ownership before a
@@ -553,15 +698,46 @@ func (m *SessionManager) Release(sessionID string) {
 	if !ok {
 		return
 	}
+	now := m.now()
 	s.State = StateClosed
 	if s.RequestID != "" {
 		k := s.LeaseID + ":" + s.RequestID
 		if rec, exists := m.idempotency[k]; exists {
 			rec.Closed = true
+			rec.UpdatedAt = now
 			m.idempotency[k] = rec
 		}
 	}
 	delete(m.sessions, sessionID)
+	m.pruneIdempotencyLocked(now)
+}
+
+func (m *SessionManager) pruneIdempotencyLocked(now time.Time) {
+	if len(m.idempotency) < 256 {
+		return
+	}
+	for k, rec := range m.idempotency {
+		if rec.Closed && !rec.UpdatedAt.IsZero() && now.Sub(rec.UpdatedAt) > idempotencyClosedTTL {
+			delete(m.idempotency, k)
+		}
+	}
+	for len(m.idempotency) > maxIdempotencyRecords {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, rec := range m.idempotency {
+			if !rec.Closed {
+				continue
+			}
+			if oldestKey == "" || rec.UpdatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = rec.UpdatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(m.idempotency, oldestKey)
+	}
 }
 
 // ListSnapshots returns stable snapshots without changing session state. Lifecycle
@@ -626,5 +802,6 @@ func snapshotOf(s *Session) SessionSnapshot {
 		CreatedAt:       s.CreatedAt,
 		DetachedAt:      s.DetachedAt,
 		Viewport:        s.Viewport,
+		OpeningDone:     s.openingDone,
 	}
 }

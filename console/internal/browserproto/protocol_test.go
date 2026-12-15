@@ -2,6 +2,7 @@ package browserproto
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"testing"
 )
@@ -72,6 +73,15 @@ func TestDecodeStrictJSONRejectsUnknownFieldsAndTrailingData(t *testing.T) {
 	}
 	if err := DecodeStrictJSON([]byte(`{"type":"ping"}{"type":"ping"}`), &bad); err == nil {
 		t.Fatal("expected trailing JSON data to be rejected")
+	}
+	if err := DecodeStrictJSON([]byte(`null`), &bad); err == nil {
+		t.Fatal("expected null JSON payload to be rejected")
+	}
+	if err := (Viewport{Width: 800, Height: 600, DeviceScaleFactor: math.NaN()}).Validate(); err == nil {
+		t.Fatal("expected NaN deviceScaleFactor to be rejected")
+	}
+	if err := (Viewport{Width: 800, Height: 600, DeviceScaleFactor: math.Inf(1)}).Validate(); err == nil {
+		t.Fatal("expected Inf deviceScaleFactor to be rejected")
 	}
 }
 

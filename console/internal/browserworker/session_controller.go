@@ -573,6 +573,7 @@ func (c *sessionController) syncResult() browserproto.OpenSessionResultPayload {
 		Epoch:          c.frameGate.Epoch(),
 		ActiveTabID:    c.activeTabID,
 		Tabs:           c.tabsLocked(),
+		Zoom:           c.zoom,
 		BrowserVersion: c.browser.Version,
 	}
 }

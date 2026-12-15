@@ -10,6 +10,9 @@ import (
 	"strings"
 )
 
+// ErrHTTPSRequired indicates a request did not arrive via direct TLS or a configured trusted proxy.
+var ErrHTTPSRequired = errors.New("远程浏览器仅允许经可信 HTTPS 入口访问")
+
 // OriginGuard enforces §6.1 strict single-public_origin HTTPS and Origin verification.
 // Unlike serverops/origin.go, empty Origin is ALWAYS rejected on WebSocket and mutating requests,
 // and X-Forwarded-Proto is ONLY accepted from configured trusted_proxies.
@@ -37,7 +40,7 @@ func NewOriginGuard(publicOrigin string, trustedProxies []string) (*OriginGuard,
 		}
 		prefixes = append(prefixes, p)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := normalizeCanonicalHost(u.Hostname())
 	port := effectivePort("https", u.Port())
 	return &OriginGuard{
 		publicOrigin:   norm,
@@ -63,7 +66,7 @@ func (g *OriginGuard) ValidateHTTPS(r *http.Request) error {
 	}
 	if r.TLS == nil {
 		if !g.isTrustedProxyHTTPS(r) {
-			return errors.New("远程浏览器仅允许经可信 HTTPS 入口访问")
+			return ErrHTTPSRequired
 		}
 	}
 	reqHost, err := normalizeHostHeader(r.Host, "https")
@@ -156,14 +159,17 @@ func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
 
 func normalizeHostHeader(hostHeader, scheme string) (string, error) {
 	raw := strings.TrimSpace(hostHeader)
-	if raw == "" || strings.ContainsAny(raw, " /\\@") {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n/\\@?#") {
 		return "", errors.New("空或非法 Host")
 	}
 	u, err := url.Parse(scheme + "://" + raw)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.User != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", errors.New("解析 Host 失败")
 	}
-	host := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && !validStrictPort(port) {
+		return "", errors.New("Host 端口非法")
+	}
+	host := normalizeCanonicalHost(u.Hostname())
 	port := effectivePort(scheme, u.Port())
 	return formatHostEffectivePort(host, port), nil
 }

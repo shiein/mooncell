@@ -146,33 +146,10 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取用户标识失败"})
 		return
 	}
-	var revokedRBSites []string
-	if body.RemoteBrowserGrants != nil && targetUID > 0 {
-		oldRBGrants, err := remotebrowser.UserGrants(a.store.db, targetUID)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取远程浏览器授权失败"})
-			return
-		}
-		nextRB := make(map[string]string, len(*body.RemoteBrowserGrants))
-		for _, g := range *body.RemoteBrowserGrants {
-			nextRB[strings.TrimSpace(g.SiteID)] = strings.TrimSpace(g.PolicyDigest)
-		}
-		for _, old := range oldRBGrants {
-			if digest, still := nextRB[old.SiteID]; !still || digest != old.PolicyDigest {
-				revokedRBSites = append(revokedRBSites, old.SiteID)
-			}
-		}
-		// 事务前先封锁被撤权站点的新建准入，防止提交竞态；defer 确保回滚或提交后恢复准入（§5.3）。
-		if a.remoteBrowser != nil {
-			for _, siteID := range revokedRBSites {
-				a.remoteBrowser.BlockUserSite(targetUID, siteID)
-			}
-			defer func() {
-				for _, siteID := range revokedRBSites {
-					a.remoteBrowser.UnblockUserSite(targetUID, siteID)
-				}
-			}()
-		}
+	// 事务前先封锁该用户的远程浏览器新建准入，防止授权变更/改密期间的并发准入竞态（§5.3）。
+	if a.remoteBrowser != nil && targetUID > 0 && (body.RemoteBrowserGrants != nil || strings.TrimSpace(body.Password) != "") {
+		a.remoteBrowser.BlockUser(targetUID)
+		defer a.remoteBrowser.UnblockUser(targetUID)
 	}
 	var beforeCommit func()
 	if grants != nil || serverGrants != nil {
@@ -186,7 +163,8 @@ func (a *api) updateUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := a.store.updateUserBundle(target, body.Password, appIDs, grants, serverGrants, etlGrants, body.RemoteBrowserGrants, a.remoteBrowserCatalog(), actor, beforeCommit); err != nil {
+	revokedRBSites, err := a.store.updateUserBundle(target, body.Password, appIDs, grants, serverGrants, etlGrants, body.RemoteBrowserGrants, a.remoteBrowserCatalog(), actor, beforeCommit)
+	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, remotebrowser.ErrInvalidGrant) {
 			status = http.StatusBadRequest
@@ -228,6 +206,10 @@ func (a *api) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if a.store.userRole(target) == "admin" && a.store.countAdmins() <= 1 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不能删除最后一个管理员"})
 		return
+	}
+	if targetUID, err := a.store.lookupUserID(target); err == nil && targetUID > 0 && a.remoteBrowser != nil {
+		a.remoteBrowser.BlockUser(targetUID)
+		defer a.remoteBrowser.UnblockUser(targetUID)
 	}
 	// 先原子删除数据库用户及授权记录，再清理该用户全部数据资源工作台、SSH 与远程浏览器会话。
 	deleted, deletedUID, err := a.store.deleteUserWithID(target)

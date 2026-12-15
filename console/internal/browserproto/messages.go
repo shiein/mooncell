@@ -135,6 +135,8 @@ type ServerEvent struct {
 	ActiveTabID  string           `json:"activeTabId,omitempty"`
 	Viewport     *Viewport        `json:"viewport,omitempty"`
 	Capabilities *Capabilities    `json:"capabilities,omitempty"`
+	MaxTabs      int              `json:"maxTabs,omitempty"`
+	Zoom         float64          `json:"zoom,omitempty"`
 	Tabs         []TabState       `json:"tabs,omitempty"`
 	Dialog       *DialogInfo      `json:"dialog,omitempty"`
 	IdleWarning  *IdleWarningInfo `json:"idleWarning,omitempty"`
@@ -213,6 +215,7 @@ type OpenSessionResultPayload struct {
 	Epoch          uint64     `json:"epoch"`
 	ActiveTabID    string     `json:"activeTabId"`
 	Tabs           []TabState `json:"tabs"`
+	Zoom           float64    `json:"zoom,omitempty"`
 	BrowserVersion string     `json:"browserVersion,omitempty"`
 }
 

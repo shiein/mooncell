@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 const (
@@ -109,6 +110,9 @@ func (v Viewport) Validate() error {
 	if v.Height < 240 || v.Height > 2160 {
 		return fmt.Errorf("viewport height %d out of range [240, 2160]", v.Height)
 	}
+	if math.IsNaN(v.DeviceScaleFactor) || math.IsInf(v.DeviceScaleFactor, 0) {
+		return fmt.Errorf("deviceScaleFactor %v is not finite", v.DeviceScaleFactor)
+	}
 	if v.DeviceScaleFactor != 0 && (v.DeviceScaleFactor < 0.5 || v.DeviceScaleFactor > 3.0) {
 		return fmt.Errorf("deviceScaleFactor %v out of range [0.5, 3.0]", v.DeviceScaleFactor)
 	}
@@ -130,9 +134,13 @@ type ErrorPayload struct {
 	Retryable bool   `json:"retryable"`
 }
 
-// DecodeStrictJSON decodes a single JSON object rejecting unknown fields and trailing data.
+// DecodeStrictJSON decodes a single JSON object rejecting null, unknown fields, and trailing data.
 func DecodeStrictJSON(data []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("empty or null JSON payload")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err

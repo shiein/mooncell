@@ -70,7 +70,7 @@ func DecodeBinaryFrame(raw []byte) (FrameHeader, []byte, error) {
 		return FrameHeader{}, nil, fmt.Errorf("binary frame %d exceeds limit %d", len(raw), MaxBinaryMessageBytes)
 	}
 	hdrLen := int(binary.BigEndian.Uint32(raw[:4]))
-	if hdrLen == 0 || hdrLen > MaxFrameHeaderBytes {
+	if hdrLen <= 0 || hdrLen > MaxFrameHeaderBytes {
 		return FrameHeader{}, nil, fmt.Errorf("invalid frame header length: %d", hdrLen)
 	}
 	if 4+hdrLen >= len(raw) {

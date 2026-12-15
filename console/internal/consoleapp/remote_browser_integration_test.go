@@ -49,7 +49,7 @@ func TestRemoteBrowserUserIDGrantIsolationOnRecreateAndLastAdminGuard(t *testing
 	}
 
 	// 2. Verify updateUserBundle with nil rbGrants preserves existing grants (§5.3).
-	if err := store.updateUserBundle("alice", "", nil, nil, nil, nil, nil, cat, "admin", nil); err != nil {
+	if _, err := store.updateUserBundle("alice", "", nil, nil, nil, nil, nil, cat, "admin", nil); err != nil {
 		t.Fatalf("updateUserBundle(preserve): %v", err)
 	}
 	gs, err := remotebrowser.UserGrants(store.db, aliceUID1)

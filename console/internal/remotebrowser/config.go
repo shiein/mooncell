@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -204,6 +204,9 @@ func CompileSite(p SitePolicy) (*CompiledSite, error) {
 	if p.WorkerUser == "" {
 		return nil, errors.New("worker_user 不能为空")
 	}
+	if strings.EqualFold(p.WorkerUser, "root") || p.WorkerUser == "0" {
+		return nil, errors.New("worker_user 禁止使用 root")
+	}
 	if p.MaxFileMiB == 0 {
 		p.MaxFileMiB = browserproto.DefaultMaxFileMiB
 	}
@@ -257,7 +260,8 @@ func CompileSite(p SitePolicy) (*CompiledSite, error) {
 	// Canonicalize HomeURL string for digest calculation (preserve path/query, strip default port).
 	canonHome := *homeParsed
 	canonHome.Scheme = strings.ToLower(canonHome.Scheme)
-	canonHome.Host = canonicalHostPort(canonHome.Hostname(), effectivePort(canonHome.Scheme, canonHome.Port()), canonHome.Scheme)
+	canonHost := normalizeCanonicalHost(canonHome.Hostname())
+	canonHome.Host = canonicalHostPort(canonHost, effectivePort(canonHome.Scheme, canonHome.Port()), canonHome.Scheme)
 	if canonHome.Path == "" {
 		canonHome.Path = "/"
 	}
@@ -412,8 +416,8 @@ func NormalizeOrigin(raw string, allowWS bool, httpsOnly bool) (string, error) {
 	if s == "" {
 		return "", errors.New("来源为空")
 	}
-	if strings.ContainsAny(s, "* \t\r\n") {
-		return "", errors.New("来源不允许通配符或空白字符")
+	if strings.ContainsAny(s, "* \t\r\n?#") {
+		return "", errors.New("来源不允许通配符、查询、片段或空白字符")
 	}
 	u, err := url.Parse(s)
 	if err != nil {
@@ -422,7 +426,7 @@ func NormalizeOrigin(raw string, allowWS bool, httpsOnly bool) (string, error) {
 	if u.User != nil {
 		return "", errors.New("来源不允许包含用户信息")
 	}
-	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+	if u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", errors.New("来源不允许包含路径、查询参数或片段")
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -494,18 +498,29 @@ func URLOrigin(u *url.URL) (string, error) {
 	if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
 		return "", fmt.Errorf("非法协议 %q", u.Scheme)
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := normalizeCanonicalHost(u.Hostname())
 	if host == "" || strings.ContainsAny(host, "*\\/@ ") {
 		return "", fmt.Errorf("非法主机名 %q", u.Host)
 	}
 	port := u.Port()
-	if port != "" {
-		if _, err := net.LookupPort("tcp", port); err != nil {
-			return "", fmt.Errorf("非法端口 %q", port)
-		}
+	if port != "" && !validStrictPort(port) {
+		return "", fmt.Errorf("非法端口 %q", port)
 	}
 	effPort := effectivePort(scheme, port)
 	return scheme + "://" + canonicalHostPort(host, effPort, scheme), nil
+}
+
+func normalizeCanonicalHost(raw string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return host
+}
+
+func validStrictPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
 }
 
 func effectivePort(scheme, port string) string {

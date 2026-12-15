@@ -794,3 +794,63 @@ func TestSessionStreamClipboardCommandsRejectedWhenDisabledOrOversized(t *testin
 		}
 	}
 }
+
+func TestPointerMoveDoesNotRenewIdleAndMalformedBurstDisconnects(t *testing.T) {
+	h := newStreamTestHarness(t)
+	conn := h.dial(t)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	if ready := readWSEvent(t, conn); ready.Type != browserproto.EvtReady {
+		t.Fatalf("unexpected ready event: %+v", ready)
+	}
+	snapBefore, _ := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID)
+	time.Sleep(15 * time.Millisecond)
+
+	writeWSJSON(t, conn, browserproto.ClientMessage{
+		Type: browserproto.MsgPointer, TabID: "t1", Epoch: 2, Action: "move", X: 50, Y: 50,
+	})
+	h.worker.waitForKind(t, browserproto.IPCInput)
+	time.Sleep(25 * time.Millisecond)
+	snapAfter, _ := h.service.sessions.GetForLogin(h.principal, h.snapshot.ID)
+	if !snapAfter.IdleDeadline.Equal(snapBefore.IdleDeadline) {
+		t.Fatalf("pure pointer move extended idle deadline: before=%v after=%v", snapBefore.IdleDeadline, snapAfter.IdleDeadline)
+	}
+	if got := h.touchCount(); got != 0 {
+		t.Fatalf("pure pointer move renewed login lease: touches=%d", got)
+	}
+
+	// Verify streamErrorPayload does not misclassify idle warning or auth failure as SESSION_NOT_FOUND.
+	if p := streamErrorPayload(errIdleWarningPending); p.Code != browserproto.CodeInvalidRequest || p.Retryable {
+		t.Fatalf("bad idle warning error payload: %+v", p)
+	}
+	if p := streamErrorPayload(errAuthInvalidated); p.Code != browserproto.CodeForbidden || p.Retryable {
+		t.Fatalf("bad auth invalidated error payload: %+v", p)
+	}
+
+	// Repeated malformed JSON must hit rate limit and close the control stream.
+	for i := 0; i < streamMaxRateViolations-1; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"bad":true}`))
+		cancel()
+		evt := readWSEvent(t, conn)
+		if evt.Type != browserproto.EvtError || evt.Error == nil || evt.Error.Code != browserproto.CodeInvalidRequest {
+			t.Fatalf("expected invalid-request error on attempt %d, got %+v", i, evt)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"bad":true}`))
+	cancel()
+	// The threshold violation closes the stream (optionally delivering one final error frame first).
+	closed := false
+	for attempt := 0; attempt < 2; attempt++ {
+		readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+		_, _, err := conn.Read(readCtx)
+		readCancel()
+		if err != nil {
+			closed = true
+			break
+		}
+	}
+	if !closed {
+		t.Fatal("stream stayed open after repeated malformed JSON messages")
+	}
+}
