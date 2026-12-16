@@ -280,3 +280,50 @@ func TestWorkerServerExpiredLeaseReclaimsSession(t *testing.T) {
 		t.Fatalf("unexpected post-lease-expiry probe: %+v", st)
 	}
 }
+
+func TestWorkerCleanupFailureRequiresPositiveConfirmation(t *testing.T) {
+	// A regular file in place of the directory's parent makes RemoveAll
+	// fail deterministically without requiring elevated permissions.
+	parent := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(parent, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	close(done)
+	b := &ChromiumInstance{waitCh: done, UserDataDir: filepath.Join(parent, "profile")}
+	ctl := &sessionController{browser: b, closeCh: make(chan struct{})}
+	owner := &serverConn{}
+	srv := &Server{sessions: map[string]*workerSession{"ws_test": {ctl: ctl, owner: owner}}}
+	for i := 0; i < 2; i++ {
+		if err := srv.closeSessionForOwner("ws_test", owner); err == nil {
+			t.Fatal("cleanup failure reported as success")
+		}
+		if srv.sessions["ws_test"] == nil || srv.controllerForConn("ws_test", owner) != nil {
+			t.Fatal("closing session must remain counted and inaccessible")
+		}
+		if ctl.Close("repeat") == nil {
+			t.Fatal("repeat close lost original error")
+		}
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	srv.closeExpiredLeases(time.Now().Add(time.Minute))
+	if len(srv.sessions) != 0 {
+		t.Fatal("cleanup was not retried with the owner connected")
+	}
+}
+
+func TestRejectedHandshakeDeliversPolicyError(t *testing.T) {
+	_, _, site, _ := newLiveWorkerServer(t, "")
+	client := newNonLinuxTestWorkerClient()
+	defer client.Close()
+	mismatch := *site
+	mismatch.PolicyDigest = "wrong-digest"
+	for i := 0; i < 8; i++ {
+		st := client.ProbeSite(context.Background(), &mismatch)
+		if st.Connected || st.ErrorCode != browserproto.CodePolicyMismatch {
+			t.Fatalf("attempt %d: %+v", i, st)
+		}
+	}
+}

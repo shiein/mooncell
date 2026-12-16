@@ -66,6 +66,14 @@ func TestPolicyDigestStabilityAndNavigationGuard(t *testing.T) {
 		t.Fatal("capability change must rotate policy digest")
 	}
 
+	for _, legacy := range []int{0, 1, 100, 1024} {
+		pUpload.MaxFileMiB = legacy
+		withLegacy, err := CompileSite(pUpload)
+		if err != nil || withLegacy.PolicyDigest != sUpload.PolicyDigest || withLegacy.Policy.MaxFileMiB != 0 {
+			t.Fatalf("legacy size field affected policy: %d, %v", legacy, err)
+		}
+	}
+
 	// In-site relative path allowed and display URL strips query/fragment.
 	full, disp, plain, err := s1.ValidateNavigationTarget("/approvals?id=42#top")
 	if err != nil {
@@ -806,7 +814,51 @@ func TestServiceSweepLifecycleTimeoutsLoginAndGrant(t *testing.T) {
 	})
 }
 
+func TestOfflineWorkerDoesNotReserveQuota(t *testing.T) {
+	db := openTestDB(t)
+	w := &fakeWorkerClient{openErr: openNotSentError{errors.New("missing socket")}, closeCalls: make(chan string, 1)}
+	svc, _ := newHTTPTestService(t, db, w)
+	if rec := performRBCreate(t, svc, "offline"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline status=%d", rec.Code)
+	}
+	if len(w.closeCalls) != 0 || len(svc.sessions.ListSnapshots()) != 0 {
+		t.Fatal("unsent open occupied a slot or required cleanup")
+	}
+}
+
+func TestCleanupFailureRetainsQuotaUntilConfirmed(t *testing.T) {
+	db := openTestDB(t)
+	w := &fakeWorkerClient{closeCalls: make(chan string, 4), closeErr: errors.New("cleanup failed")}
+	svc, _ := newHTTPTestService(t, db, w)
+	resp := performRBCreate(t, svc, "retry-close")
+	if resp.Code != http.StatusCreated {
+		t.Fatal(resp.Body.String())
+	}
+	id := svc.sessions.ListSnapshots()[0].ID
+	for i := 0; i < 2; i++ {
+		del := performRBDelete(t, svc, id, "lease-retry-close")
+		if del.Code != http.StatusServiceUnavailable || !strings.Contains(del.Body.String(), browserproto.CodeCleanupPending) {
+			t.Fatalf("close %d: %d %s", i, del.Code, del.Body.String())
+		}
+		snap := svc.sessions.ListSnapshots()[0]
+		if snap.CleanupAttempts != i+1 || snap.CleanupRetryAt.Sub(svc.sessions.Now()) < time.Duration(9<<i)*time.Second {
+			t.Fatalf("missing retry backoff: %+v", snap)
+		}
+		if got := svc.sessions.ListSnapshots(); len(got) != 1 || got[0].State != StateClosing || got[0].CleanupRetryAt.IsZero() {
+			t.Fatalf("lost quota: %+v", got)
+		}
+		if svc.BeginDrain() == nil {
+			t.Fatal("drain allowed with cleanup pending")
+		}
+	}
+	w.closeErr = nil
+	if del := performRBDelete(t, svc, id, "lease-retry-close"); del.Code != http.StatusNoContent || len(svc.sessions.ListSnapshots()) != 0 {
+		t.Fatal("confirmed close did not release quota")
+	}
+}
+
 type fakeWorkerClient struct {
+	closeErr   error
 	openErr    error
 	closeCalls chan string
 }
@@ -825,7 +877,7 @@ func (f *fakeWorkerClient) CallSession(context.Context, *CompiledSite, string, b
 }
 func (f *fakeWorkerClient) CloseSession(_ context.Context, _ *CompiledSite, workerSessionID string) error {
 	f.closeCalls <- workerSessionID
-	return nil
+	return f.closeErr
 }
 func (f *fakeWorkerClient) SubscribeSession(context.Context, *CompiledSite, string) (<-chan WorkerEvent, func(), error) {
 	return nil, nil, errors.New("not implemented")

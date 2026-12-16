@@ -64,7 +64,7 @@ type SitePolicy struct {
 	AllowUpload       bool     `toml:"allow_upload"`
 	AllowDownload     bool     `toml:"allow_download"`
 	AllowClipboard    bool     `toml:"allow_clipboard"`
-	MaxFileMiB        int      `toml:"max_file_mib"`
+	MaxFileMiB        int      `toml:"max_file_mib"` // Legacy digest compatibility only. No transfer size limit.
 }
 
 // CompiledSite is a validated, immutable site policy with canonical origins and SHA-256 digest.
@@ -207,11 +207,12 @@ func CompileSite(p SitePolicy) (*CompiledSite, error) {
 	if strings.EqualFold(p.WorkerUser, "root") || p.WorkerUser == "0" {
 		return nil, errors.New("worker_user 禁止使用 root")
 	}
-	if p.MaxFileMiB == 0 {
-		p.MaxFileMiB = browserproto.DefaultMaxFileMiB
-	}
-	if p.MaxFileMiB < 1 || p.MaxFileMiB > 100 {
-		return nil, fmt.Errorf("max_file_mib 越界: %d", p.MaxFileMiB)
+	// Preserve the old digest on sites without transfers. File-enabled
+	// sites require a fresh grant for the new, unrestricted size policy.
+	if p.AllowUpload || p.AllowDownload {
+		p.MaxFileMiB = 0
+	} else if p.MaxFileMiB == 0 {
+		p.MaxFileMiB = 20
 	}
 	if len(p.NavigationOrigins) == 0 {
 		return nil, errors.New("navigation_origins 至少需要一个允许来源")
@@ -270,7 +271,6 @@ func CompileSite(p SitePolicy) (*CompiledSite, error) {
 		AllowUpload:    p.AllowUpload,
 		AllowDownload:  p.AllowDownload,
 		AllowClipboard: p.AllowClipboard,
-		MaxFileMiB:     p.MaxFileMiB,
 	}
 
 	// PolicyDigest intentionally EXCLUDES p.Name so display-name tweaks do not invalidate grants (§5.1).

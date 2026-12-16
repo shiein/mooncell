@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func TestSessionControllerLiveUploadAndDownload(t *testing.T) {
 	bin := liveTestBrowserBin(t)
 	_ = bin
 
-	downloadBytes := make([]byte, 96*1024)
+	downloadBytes := make([]byte, (65<<20)+17)
 	for i := range downloadBytes {
 		downloadBytes[i] = byte((i*31 + 17) & 0xff)
 	}
@@ -208,7 +209,7 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		return false
 	})
 
-	uploadData := []byte(strings.Repeat("审批附件内容-Mooncell-M2.2\n", 4096))
+	uploadData := downloadBytes
 	upSum := sha256.Sum256(uploadData)
 	wantUpHash := hex.EncodeToString(upSum[:])
 
@@ -229,7 +230,7 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		t.Fatal("reused chooserId must be rejected")
 	}
 
-	const chunkSz = 32 * 1024
+	const chunkSz = 256 * 1024
 	var seq uint64
 	for off := 0; off < len(uploadData); off += chunkSz {
 		end := off + chunkSz
@@ -249,7 +250,7 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		seq++
 	}
 
-	waitForCondition(t, 4*time.Second, "remote page received uploaded file with exact hash", func() bool {
+	waitForCondition(t, 15*time.Second, "remote page received uploaded file with exact hash", func() bool {
 		uploadMu.Lock()
 		defer uploadMu.Unlock()
 		return gotUploadHash != ""
@@ -278,34 +279,34 @@ document.getElementById('f').addEventListener('change', async (e) => {
 	if readyDL.Filename != "审批回执-测试.bin" {
 		t.Fatalf("unexpected download filename: %q", readyDL.Filename)
 	}
-	var gotDL []byte
+	gotDL := sha256.New()
 	var off int64
 	for {
 		ch, err := ctl.handleDownloadRead(browserproto.DownloadReadPayload{
-			TransferID: readyDL.TransferID, Offset: off, MaxBytes: 32 * 1024,
+			TransferID: readyDL.TransferID, Offset: off, MaxBytes: 256 * 1024,
 		})
 		if err != nil {
 			t.Fatalf("handleDownloadRead offset=%d: %v", off, err)
 		}
-		gotDL = append(gotDL, ch.Data...)
+		gotDL.Write(ch.Data)
 		off += int64(len(ch.Data))
 		if ch.Final {
 			break
 		}
 	}
-	gotDLSum := sha256.Sum256(gotDL)
+	gotDLSum := gotDL.Sum(nil)
 	if hex.EncodeToString(gotDLSum[:]) != wantDLHash {
 		t.Fatalf("download hash mismatch: got=%x want=%s", gotDLSum, wantDLHash)
 	}
 
-	// Oversize download (> 1 MiB) -> must fail and leave no file.
+	// A second ready file can coexist with more than 64 MiB already staged.
 	click(40, 135)
-	waitForCondition(t, 5*time.Second, "oversize download failed", func() bool {
+	waitForCondition(t, 5*time.Second, "second download ready", func() bool {
 		sink.mu.Lock()
 		defer sink.mu.Unlock()
 		for i := len(sink.events) - 1; i >= 0; i-- {
 			ev := sink.events[i]
-			if ev.Type == browserproto.EvtTransfer && ev.Transfer != nil && ev.Transfer.Direction == "download" && ev.Transfer.Stage == "failed" {
+			if ev.Type == browserproto.EvtTransfer && ev.Transfer != nil && ev.Transfer.Direction == "download" && ev.Transfer.Stage == "ready" && ev.Transfer.Filename == "too-big.bin" {
 				return true
 			}
 		}
@@ -320,7 +321,7 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		defer sink.mu.Unlock()
 		for i := len(sink.events) - 1; i >= 0; i-- {
 			ev := sink.events[i]
-			if ev.Type == browserproto.EvtTransfer && ev.Transfer != nil && ev.Transfer.Direction == "download" && ev.Transfer.Stage == "downloading" && ev.Transfer.TransferID != readyDL.TransferID {
+			if ev.Type == browserproto.EvtTransfer && ev.Transfer != nil && ev.Transfer.Direction == "download" && ev.Transfer.Stage == "downloading" && ev.Transfer.Filename == "slow.bin" {
 				slowID = ev.Transfer.TransferID
 				return true
 			}
@@ -334,6 +335,16 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		t.Fatal("cancelled download must not be readable")
 	}
 
+	if got := ctl.syncResult().Transfers; len(got) != 4 {
+		t.Fatalf("missing restorable transfer: %+v", got)
+	}
+	ctl.transferMu.Lock()
+	dir := ctl.transfers[bindRes.TransferID].stagingDir
+	ctl.transferMu.Unlock()
+	ctl.invalidateTabTransfers(initial.ActiveTabID, false)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal("same document lost its file", err)
+	}
 	// Open chooser, then navigate away -> chooser must be invalidated.
 	prevChoosers := 0
 	sink.mu.Lock()
@@ -368,6 +379,22 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		ChooserID: navChooser.ChooserID, TabID: navChooser.TabID, Epoch: navChooser.Epoch, Filename: "stale.txt",
 	}); err == nil {
 		t.Fatal("chooser invalidated by navigation must be rejected")
+	}
+
+	waitForCondition(t, 3*time.Second, "upload removed after document change", func() bool {
+		_, err := os.Stat(dir)
+		return os.IsNotExist(err)
+	})
+	ctl.expireTransfers(time.Now().Add(downloadReadyTTL + time.Minute))
+	stages := map[string]int{}
+	for _, tr := range ctl.syncResult().Transfers {
+		stages[tr.Stage]++
+	}
+	if stages["expired"] != 2 || stages["cancelled"] != 1 || stages["delivered"] != 1 || stages["ready"] != 0 {
+		t.Fatalf("wrong terminal metadata: %+v", stages)
+	}
+	if _, err := ctl.handleDownloadRead(browserproto.DownloadReadPayload{TransferID: readyDL.TransferID}); err == nil {
+		t.Fatal("expired download readable")
 	}
 
 	// 2. Disabled site: clicking <input type="file"> must NOT emit EvtFileChooser (only deny notice).
@@ -429,4 +456,101 @@ document.getElementById('f').addEventListener('change', async (e) => {
 		}
 	}
 	disabledSink.mu.Unlock()
+}
+
+func TestTransferExpirationAndDocumentScope(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	c := &sessionController{
+		site:        &remotebrowser.CompiledSite{Capabilities: browserproto.Capabilities{AllowDownload: true}},
+		downloadDir: dir, transfers: make(map[string]*workerTransfer), downloadsByGUID: make(map[string]*workerTransfer),
+		pendingChooser: &pendingFileChooser{expiresAt: now},
+	}
+	for _, id := range []string{"old", "active"} {
+		tr := &workerTransfer{id: id, direction: "download", stage: "ready", diskPath: filepath.Join(dir, id), guid: id, bytesTotal: 4, expiresAt: now.Add(time.Minute)}
+		if err := os.WriteFile(tr.diskPath, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c.transfers[id] = tr
+		c.downloadsByGUID[id] = tr
+	}
+	if _, err := c.handleDownloadRead(browserproto.DownloadReadPayload{TransferID: "active", MaxBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"main", "child", "stalled"} {
+		stage := filepath.Join(dir, id)
+		if err := os.Mkdir(stage, 0700); err != nil {
+			t.Fatal(err)
+		}
+		tr := &workerTransfer{id: id, direction: "upload", stage: "delivered", tabID: "t1", frameID: id, stagingDir: stage}
+		c.transfers[id] = tr
+		if id == "stalled" {
+			c.activeTransferID = id
+			tr.stage = "uploading"
+			tr.expiresAt = now
+			f, err := os.Create(filepath.Join(stage, "partial"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr.file = f
+		}
+	}
+	c.invalidateFrameTransfers("t1", "child", true)
+	c.expireTransfers(now.Add(2 * time.Minute))
+	for _, id := range []string{"old", "child", "stalled"} {
+		if _, err := os.Stat(filepath.Join(dir, id)); !os.IsNotExist(err) || c.transfers[id] != nil {
+			t.Fatalf("leftover %s: %v", id, err)
+		}
+	}
+	if c.pendingChooser != nil || c.activeTransferID != "" || len(c.downloadsByGUID) != 1 || len(c.transfers) != 2 {
+		t.Fatal("stale transfer state")
+	}
+	for _, id := range []string{"main", "active"} {
+		if _, err := os.Stat(filepath.Join(dir, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT} {
+		if transferIPCErrorCode(&os.PathError{Op: "write", Err: cause}) != browserproto.CodeStorageFull {
+			t.Fatal("missing disk error")
+		}
+	}
+}
+
+func TestDeliveryAndLateDownloadCleanup(t *testing.T) {
+	if name, err := sanitizeUploadFilename("审批...终版.docx"); err != nil || name != "审批...终版.docx" {
+		t.Fatal(name, err)
+	}
+	dir := t.TempDir()
+	stage := filepath.Join(dir, "upload")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tr := &workerTransfer{id: "up", stage: "delivering", direction: "upload", tabID: "t1", stagingDir: stage}
+	c := &sessionController{activeTransferID: "up", transfers: map[string]*workerTransfer{"up": tr}, downloadDir: dir}
+	if err := c.handleCancelTransfer(browserproto.CancelTransferPayload{TransferID: "up"}); err != nil {
+		t.Fatal(err)
+	}
+	c.invalidateTabTransfers("t1", true)
+	if _, err := os.Stat(stage); err != nil || tr.stage != "delivering" || !tr.documentGone {
+		t.Fatalf("delivery file removed early: %v %+v", err, tr)
+	}
+	c.failOrCancelUploadAfterClose("up", "cancelled", "document changed")
+	c.failOrCancelUploadAfterClose("up", "failed", "late")
+	if tr.stage != "cancelled" {
+		t.Fatal("terminal state overwritten")
+	}
+	for _, stage := range []string{"unknown", "cancelled", "ready"} {
+		path := filepath.Join(dir, stage)
+		if err := os.WriteFile(path, []byte("OK"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if stage != "unknown" {
+			c.downloadsByGUID = map[string]*workerTransfer{stage: {stage: stage, diskPath: path}}
+		}
+		c.handleDownloadProgress(CDPEvent{Params: json.RawMessage(fmt.Sprintf(`{"guid":"%s","state":"completed"}`, stage))})
+		if _, err := os.Stat(path); (err == nil) != (stage == "ready") {
+			t.Errorf("late completion: %s stat=%v", stage, err)
+		}
+	}
 }

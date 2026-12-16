@@ -2,6 +2,7 @@ package browserworker
 
 import (
 	"sync"
+	"time"
 
 	"mooncell/console/internal/browserproto"
 )
@@ -29,9 +30,8 @@ type FrameGate struct {
 	mu           sync.Mutex
 	epoch        uint64
 	nextSeq      uint64
-	inFlight     bool
-	inFlightSeq  uint64
-	inFlightTab  string
+	inFlight     *ScreencastFrame
+	sentAt       time.Time
 	candidate    *ScreencastFrame
 	sentFrames   uint64
 	droppedCount uint64
@@ -56,9 +56,7 @@ func (g *FrameGate) AdvanceEpoch() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.epoch++
-	g.inFlight = false
-	g.inFlightSeq = 0
-	g.inFlightTab = ""
+	g.inFlight = nil
 	if g.candidate != nil {
 		g.droppedCount++
 		g.candidate = nil
@@ -69,9 +67,12 @@ func (g *FrameGate) AdvanceEpoch() uint64 {
 // Enqueue accepts a freshly decoded frame for the current epoch.
 // Returns a frame immediately if no frame is in-flight; otherwise stores it as the
 // single latest candidate (overwriting any previous un-sent candidate and counting a drop).
-func (g *FrameGate) Enqueue(tabID string, codec browserproto.ImageCodec, width, height int, payload []byte) (*ScreencastFrame, bool) {
+func (g *FrameGate) Enqueue(tabID string, expectedEpoch uint64, codec browserproto.ImageCodec, width, height int, payload []byte) (*ScreencastFrame, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if expectedEpoch != g.epoch {
+		return nil, false
+	}
 	g.nextSeq++
 	f := &ScreencastFrame{
 		Header: browserproto.FrameHeader{
@@ -84,13 +85,8 @@ func (g *FrameGate) Enqueue(tabID string, codec browserproto.ImageCodec, width, 
 		},
 		Payload: payload,
 	}
-	if !g.inFlight {
-		g.inFlight = true
-		g.inFlightSeq = f.Header.Seq
-		g.inFlightTab = f.Header.TabID
-		g.sentFrames++
-		g.sentBytes += uint64(len(payload))
-		return f, true
+	if g.inFlight == nil {
+		return g.sendLocked(f, time.Now()), true
 	}
 	if g.candidate != nil {
 		g.droppedCount++
@@ -104,23 +100,42 @@ func (g *FrameGate) Enqueue(tabID string, codec browserproto.ImageCodec, width, 
 func (g *FrameGate) Ack(tabID string, epoch, seq uint64) (*ScreencastFrame, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if epoch != g.epoch || !g.inFlight || seq != g.inFlightSeq || tabID != g.inFlightTab {
+	if epoch != g.epoch || g.inFlight == nil || seq != g.inFlight.Header.Seq || tabID != g.inFlight.Header.TabID {
 		return nil, false
 	}
-	if g.candidate != nil {
-		next := g.candidate
-		g.candidate = nil
-		g.inFlight = true
-		g.inFlightSeq = next.Header.Seq
-		g.inFlightTab = next.Header.TabID
-		g.sentFrames++
-		g.sentBytes += uint64(len(next.Payload))
-		return next, true
+	g.inFlight = nil
+	if g.candidate == nil {
+		return nil, false
 	}
-	g.inFlight = false
-	g.inFlightSeq = 0
-	g.inFlightTab = ""
-	return nil, false
+	return g.sendLocked(g.candidate, time.Now()), true
+}
+
+func (g *FrameGate) sendLocked(f *ScreencastFrame, now time.Time) *ScreencastFrame {
+	g.candidate = nil
+	g.inFlight = f
+	g.sentAt = now
+	g.sentFrames++
+	g.sentBytes += uint64(len(f.Payload))
+	return f
+}
+
+// A downstream queue can drop the only outstanding frame. Retry even on a static page,
+// with a fresh sequence so late acknowledgements cannot unlock the replacement.
+func (g *FrameGate) retryExpired(now time.Time) *ScreencastFrame {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight == nil || now.Sub(g.sentAt) < 4*time.Second {
+		return nil
+	}
+	f := g.candidate
+	if f == nil {
+		copyFrame := *g.inFlight
+		g.nextSeq++
+		copyFrame.Header.Seq = g.nextSeq
+		f = &copyFrame
+	}
+	g.droppedCount++
+	return g.sendLocked(f, now)
 }
 
 // Metrics returns a snapshot of current frame counters.
@@ -128,7 +143,7 @@ func (g *FrameGate) Metrics() FrameMetrics {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	unacked := 0
-	if g.inFlight {
+	if g.inFlight != nil {
 		unacked = 1
 	}
 	return FrameMetrics{

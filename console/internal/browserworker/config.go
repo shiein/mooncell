@@ -37,6 +37,9 @@ func LoadWorkerConfig(path string) (*LoadedConfig, error) {
 	if undec := md.Undecoded(); len(undec) > 0 {
 		return nil, fmt.Errorf("worker.toml 含未知字段: %v", undec)
 	}
+	for _, v := range []*string{&cfg.SiteID, &cfg.ConsoleUser, &cfg.BrowserBin, &cfg.SitesFile, &cfg.WorkDir} {
+		*v = strings.TrimSpace(*v)
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}

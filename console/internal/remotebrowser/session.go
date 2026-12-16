@@ -47,6 +47,8 @@ type Session struct {
 	prevDetachedAt  time.Time
 	openingDone     chan struct{}
 	openingFinished bool
+	cleanupRetryAt  time.Time
+	cleanupAttempts int
 
 	cancelStart   func()
 	closeStream   func(reason string)
@@ -67,12 +69,15 @@ type SessionSnapshot struct {
 	State           SessionState
 	Recoverable     bool
 	HasController   bool
+	ControllerID    string `json:"-"`
 	IdleDeadline    time.Time
 	WarningSentAt   time.Time
 	CreatedAt       time.Time
 	DetachedAt      time.Time
 	Viewport        browserproto.Viewport
 	OpeningDone     <-chan struct{}
+	CleanupRetryAt  time.Time
+	CleanupAttempts int
 }
 
 var (
@@ -392,25 +397,6 @@ func (m *SessionManager) AcceptActivity(p Principal, sessionID, controllerID str
 	return true
 }
 
-// TouchSessionActivity validates an active, non-warning, non-expired session owned by p
-// for authenticated HTTP transfer requests and slides its idle deadline.
-func (m *SessionManager) TouchSessionActivity(p Principal, sessionID string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.sessions[sessionID]
-	if !ok || s.State != StateActive || !s.HasController ||
-		s.UserID != p.UserID || s.LeaseID != p.LeaseID {
-		return false
-	}
-	now := m.now()
-	if !now.Before(s.IdleDeadline) || !s.WarningSentAt.IsZero() {
-		return false
-	}
-	s.LastActivityAt = now
-	s.IdleDeadline = now.Add(time.Duration(m.cfg.IdleTimeoutMinutes) * time.Minute)
-	return true
-}
-
 // UpdateViewport records the last accepted remote viewport so a reconnecting controller
 // receives the actual worker geometry rather than the original launch-time size.
 func (m *SessionManager) UpdateViewport(sessionID string, viewport browserproto.Viewport) bool {
@@ -689,7 +675,11 @@ func (m *SessionManager) MarkClosing(sessionID, reason string) (SessionSnapshot,
 		m.mu.Unlock()
 		return SessionSnapshot{}, false
 	}
-	alreadyClosing := s.State == StateClosing
+	if s.State == StateClosing && (s.cleanupRetryAt.IsZero() || (reason != "user_closed" && reason != "shutdown" && m.now().Before(s.cleanupRetryAt))) {
+		m.mu.Unlock()
+		return SessionSnapshot{}, false
+	}
+	s.cleanupRetryAt = time.Time{}
 	s.State = StateClosing
 	cancelStart := s.cancelStart
 	closeStream := s.closeStream
@@ -706,7 +696,17 @@ func (m *SessionManager) MarkClosing(sessionID, reason string) (SessionSnapshot,
 	if closeStream != nil {
 		closeStream(reason)
 	}
-	return snap, !alreadyClosing
+	return snap, true
+}
+
+// RetryCleanup keeps the closing session non-attachable and charged to quota.
+func (m *SessionManager) RetryCleanup(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.sessions[id]; s != nil && s.State == StateClosing {
+		s.cleanupRetryAt = m.now().Add(min(10*time.Second<<min(s.cleanupAttempts, 5), 5*time.Minute))
+		s.cleanupAttempts++
+	}
 }
 
 // Release frees the quota slot after Worker cleanup has confirmed process exit (§5.4).
@@ -816,11 +816,14 @@ func snapshotOf(s *Session) SessionSnapshot {
 		State:           s.State,
 		Recoverable:     s.State == StateDetached && !s.HasController,
 		HasController:   s.HasController,
+		ControllerID:    s.ControllerID,
 		IdleDeadline:    s.IdleDeadline,
 		WarningSentAt:   s.WarningSentAt,
 		CreatedAt:       s.CreatedAt,
 		DetachedAt:      s.DetachedAt,
 		Viewport:        s.Viewport,
 		OpeningDone:     s.openingDone,
+		CleanupRetryAt:  s.cleanupRetryAt,
+		CleanupAttempts: s.cleanupAttempts,
 	}
 }

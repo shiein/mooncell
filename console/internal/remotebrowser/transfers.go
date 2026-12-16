@@ -15,10 +15,27 @@ import (
 	"mooncell/console/internal/browserproto"
 )
 
-const (
-	transferStreamChunkBytes = 256 << 10 // 256 KiB streaming chunk over local IPC
-	uploadMultipartOverhead  = 256 << 10 // 256 KiB multipart header/boundary allowance
-)
+const transferStreamChunkBytes = 256 << 10
+
+// Check ownership on every chunk. Revalidate persisted grants periodically
+// and immediately before committing an upload, even on a fast local link.
+func (s *Service) transferGuard(p Principal, site *CompiledSite, snap SessionSnapshot) func(bool) bool {
+	next := s.sessions.Now().Add(time.Second)
+	return func(final bool) bool {
+		cur, ok := s.sessions.GetForLogin(p, snap.ID)
+		now := s.sessions.Now()
+		if !ok || cur.State != StateActive || !cur.HasController || cur.ControllerID != snap.ControllerID || !now.Before(cur.IdleDeadline) {
+			return false
+		}
+		if final || !now.Before(next) {
+			if (s.sessionValidator != nil && !s.sessionValidator(p.LeaseID)) || !s.isSiteStillAuthorized(p, site) {
+				return false
+			}
+			next = now.Add(time.Second)
+		}
+		return true
+	}
+}
 
 // handleUpload streams one single-file multipart upload directly from the authenticated browser
 // request to the owning site's Worker without ever writing file content to Console disk (§8).
@@ -71,11 +88,6 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		epoch = parsed
 	}
 
-	maxFileBytes := int64(site.Capabilities.MaxFileMiB) << 20
-	if maxFileBytes <= 0 {
-		maxFileBytes = int64(browserproto.DefaultMaxFileMiB) << 20
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxFileBytes+uploadMultipartOverhead)
 	mr, err := r.MultipartReader()
 	if err != nil {
 		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传请求必须为 multipart/form-data", false)
@@ -102,165 +114,103 @@ func (s *Service) handleUpload(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 
-	var (
-		transferID  string
-		boundName   string
-		totalBytes  int64
-		fileHandled bool
-	)
-
-	for {
-		part, partErr := mr.NextPart()
-		if errors.Is(partErr, io.EOF) {
-			break
-		}
-		if partErr != nil {
-			if isMaxBytesError(partErr) {
-				cancelRemote(transferID)
-				auditUpload(totalBytes, "too_large")
-				WriteError(w, http.StatusRequestEntityTooLarge, browserproto.CodeFileTooLarge,
-					fmt.Sprintf("上传文件超过站点上限（≤ %d MiB）", site.Capabilities.MaxFileMiB), false)
-				return
-			}
-			cancelRemote(transferID)
-			auditUpload(totalBytes, "aborted")
-			WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "读取上传内容失败或连接已中断", false)
-			return
-		}
-
-		// Only one file part is allowed; reject multiple files or directories.
-		if part.FormName() != "file" {
-			_ = part.Close()
-			continue
-		}
-		if fileHandled {
-			_ = part.Close()
-			cancelRemote(transferID)
-			auditUpload(totalBytes, "multi_file_rejected")
-			WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "仅支持单文件上传，拒绝多文件请求", false)
-			return
-		}
-		fileHandled = true
-
-		filename := strings.TrimSpace(part.FileName())
-		if filename == "" {
-			_ = part.Close()
-			auditUpload(0, "invalid_filename")
-			WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传文件缺少有效文件名", false)
-			return
-		}
-
-		bindCtx, bindCancel := context.WithTimeout(r.Context(), 5*time.Second)
-		rawBind, bindErr := s.worker.CallSession(bindCtx, site, snap.WorkerSessionID, browserproto.IPCUploadBind,
-			browserproto.UploadBindPayload{
-				ChooserID: chooserID,
-				TabID:     tabID,
-				Epoch:     epoch,
-				Filename:  filename,
-				Size:      0, // Enforce exact byte ceiling strictly while streaming.
-			})
-		bindCancel()
-		if bindErr != nil {
-			_ = part.Close()
-			code, status, msg := classifyTransferError(bindErr, false)
-			auditUpload(0, code)
-			WriteError(w, status, code, msg, false)
-			return
-		}
-		var bindRes browserproto.UploadBindResultPayload
-		if err := browserproto.DecodeStrictJSON(rawBind, &bindRes); err != nil || bindRes.TransferID == "" {
-			_ = part.Close()
-			auditUpload(0, "protocol_error")
-			WriteError(w, http.StatusBadGateway, browserproto.CodeInternalError, "浏览器服务返回非法上传绑定响应", false)
-			return
-		}
-		transferID = bindRes.TransferID
-		boundName = bindRes.Filename
-
-		buf := make([]byte, transferStreamChunkBytes)
-		var seq uint64
-		for {
-			if r.Context().Err() != nil {
-				_ = part.Close()
-				cancelRemote(transferID)
-				auditUpload(totalBytes, "cancelled")
-				WriteError(w, http.StatusRequestTimeout, browserproto.CodeTransferCancelled, "上传已取消", false)
-				return
-			}
-			// Re-check revocation/session liveness during multi-chunk uploads.
-			if (s.sessionValidator != nil && !s.sessionValidator(p.LeaseID)) || !s.isSiteStillAuthorized(p, site) {
-				_ = part.Close()
-				cancelRemote(transferID)
-				auditUpload(totalBytes, "auth_revoked")
-				WriteError(w, http.StatusForbidden, browserproto.CodeForbidden, "站点权限或登录态已失效", false)
-				return
-			}
-
-			n, readErr := part.Read(buf)
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				_ = part.Close()
-				cancelRemote(transferID)
-				if isMaxBytesError(readErr) {
-					auditUpload(totalBytes, "too_large")
-					WriteError(w, http.StatusRequestEntityTooLarge, browserproto.CodeFileTooLarge,
-						fmt.Sprintf("上传文件超过站点上限（≤ %d MiB）", site.Capabilities.MaxFileMiB), false)
-					return
-				}
-				auditUpload(totalBytes, "cancelled")
-				WriteError(w, http.StatusBadRequest, browserproto.CodeTransferCancelled, "上传数据流中断，已取消传输", false)
-				return
-			}
-
-			totalBytes += int64(n)
-			if totalBytes > maxFileBytes {
-				_ = part.Close()
-				cancelRemote(transferID)
-				auditUpload(totalBytes, "too_large")
-				WriteError(w, http.StatusRequestEntityTooLarge, browserproto.CodeFileTooLarge,
-					fmt.Sprintf("上传文件超过站点上限（≤ %d MiB）", site.Capabilities.MaxFileMiB), false)
-				return
-			}
-
-			isFinal := errors.Is(readErr, io.EOF)
-			if n > 0 || isFinal {
-				chunkCtx, chunkCancel := context.WithTimeout(r.Context(), 10*time.Second)
-				_, chunkErr := s.worker.CallSession(chunkCtx, site, snap.WorkerSessionID, browserproto.IPCTransferChunk,
-					browserproto.TransferChunkPayload{
-						TransferID: transferID,
-						Seq:        seq,
-						Data:       buf[:n],
-						Final:      isFinal,
-					})
-				chunkCancel()
-				if chunkErr != nil {
-					_ = part.Close()
-					cancelRemote(transferID)
-					code, status, msg := classifyTransferError(chunkErr, false)
-					auditUpload(totalBytes, code)
-					WriteError(w, status, code, msg, false)
-					return
-				}
-				seq++
-			}
-			if isFinal {
-				break
-			}
-		}
-		_ = part.Close()
+	part, err := mr.NextPart()
+	if err != nil || part.FormName() != "file" {
+		auditUpload(0, "invalid_part")
+		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传请求必须包含一个 file 字段", false)
+		return
 	}
-
-	if !fileHandled || transferID == "" {
-		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传请求未包含 file 字段", false)
+	filename := strings.TrimSpace(part.FileName())
+	if filename == "" {
+		auditUpload(0, "invalid_filename")
+		WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传文件缺少有效文件名", false)
 		return
 	}
 
-	if s.sessions.TouchSessionActivity(p, snap.ID) && s.touchSession != nil {
-		go s.touchSession(p.LeaseID)
+	bindCtx, bindCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	rawBind, bindErr := s.worker.CallSession(bindCtx, site, snap.WorkerSessionID, browserproto.IPCUploadBind,
+		browserproto.UploadBindPayload{
+			ChooserID: chooserID,
+			TabID:     tabID,
+			Epoch:     epoch,
+			Filename:  filename,
+			Size:      0, // Unknown until the final chunk.
+		})
+	bindCancel()
+	if bindErr != nil {
+		code, status, msg := classifyTransferError(bindErr, false)
+		auditUpload(0, code)
+		WriteError(w, status, code, msg, false)
+		return
 	}
+	var bindRes browserproto.UploadBindResultPayload
+	if err := browserproto.DecodeStrictJSON(rawBind, &bindRes); err != nil || bindRes.TransferID == "" {
+		auditUpload(0, "protocol_error")
+		WriteError(w, http.StatusBadGateway, browserproto.CodeInternalError, "浏览器服务返回非法上传绑定响应", false)
+		return
+	}
+	transferID := bindRes.TransferID
+	committed := false
+	defer func() {
+		if !committed {
+			cancelRemote(transferID)
+		}
+	}()
+	allowed := s.transferGuard(p, site, snap)
+	toucher := s.activityToucher(p, site, snap)
+	var totalBytes int64
+	buf := make([]byte, transferStreamChunkBytes)
+	for seq := uint64(0); ; seq++ {
+		n, readErr := io.ReadFull(part, buf)
+		final := readErr == io.EOF || readErr == io.ErrUnexpectedEOF
+		// A short final chunk is valid only if NextPart confirms the closing
+		// boundary. A truncated body may return a wrapped EOF instead.
+		if readErr != nil && !final {
+			auditUpload(totalBytes, "aborted")
+			WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "上传数据流中断，文件未交付", false)
+			return
+		}
+		totalBytes += int64(n)
+		if final {
+			if _, tailErr := mr.NextPart(); tailErr != io.EOF {
+				auditUpload(totalBytes, "invalid_multipart")
+				WriteError(w, http.StatusBadRequest, browserproto.CodeInvalidRequest, "仅支持单文件上传，文件或请求结尾无效", false)
+				return
+			}
+		}
+		if r.Context().Err() != nil {
+			auditUpload(totalBytes, "cancelled")
+			WriteError(w, http.StatusRequestTimeout, browserproto.CodeTransferCancelled, "上传已取消", false)
+			return
+		}
+		if !allowed(final) {
+			auditUpload(totalBytes, "auth_revoked")
+			WriteError(w, http.StatusForbidden, browserproto.CodeForbidden, "会话或站点授权已失效", false)
+			return
+		}
+		chunkCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		_, err := s.worker.CallSession(chunkCtx, site, snap.WorkerSessionID, browserproto.IPCTransferChunk,
+			browserproto.TransferChunkPayload{TransferID: transferID, Seq: seq, Data: buf[:n], Final: final})
+		cancel()
+		if err != nil {
+			code, status, msg := classifyTransferError(err, false)
+			auditUpload(totalBytes, code)
+			WriteError(w, status, code, msg, false)
+			return
+		}
+		if (n > 0 || final) && s.sessions.AcceptActivity(p, snap.ID, snap.ControllerID) {
+			toucher.trigger()
+		}
+		if final {
+			committed = true
+			break
+		}
+	}
+
 	auditUpload(totalBytes, "ok")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"transferId": transferID,
-		"filename":   boundName,
+		"filename":   bindRes.Filename,
 		"bytes":      totalBytes,
 	})
 }
@@ -317,22 +267,19 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	flusher, _ := w.(http.Flusher)
 	var (
-		offset        int64
-		writtenBytes  int64
-		headersSent   bool
+		offset       int64
+		writtenBytes int64
+		headersSent  bool
 	)
+	allowed := s.transferGuard(p, site, snap)
+	toucher := s.activityToucher(p, site, snap)
 
 	for {
 		if r.Context().Err() != nil {
 			auditDownload(writtenBytes, "aborted")
 			return
 		}
-		// Re-check session liveness and site authorization on every chunk so revocation
-		// or session close immediately terminates an in-flight download stream (§8).
-		curSnap, stillOwned := s.sessions.GetForLogin(p, sessionID)
-		if !stillOwned || curSnap.State != StateActive ||
-			(s.sessionValidator != nil && !s.sessionValidator(p.LeaseID)) ||
-			!s.isSiteStillAuthorized(p, site) {
+		if !allowed(false) {
 			if !headersSent {
 				WriteError(w, http.StatusForbidden, browserproto.CodeForbidden, "会话或站点授权已失效", false)
 			}
@@ -392,6 +339,9 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 				flusher.Flush()
 			}
 			offset += int64(len(chunk.Data))
+			if s.sessions.AcceptActivity(p, snap.ID, snap.ControllerID) {
+				toucher.trigger()
+			}
 		}
 		if chunk.Final {
 			break
@@ -403,9 +353,6 @@ func (s *Service) handleDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.sessions.TouchSessionActivity(p, snap.ID) && s.touchSession != nil {
-		go s.touchSession(p.LeaseID)
-	}
 	auditDownload(writtenBytes, "ok")
 }
 
@@ -451,47 +398,41 @@ func buildAttachmentDisposition(filename string) string {
 			fallback = "download.bin"
 		}
 	}
-	encoded := strings.ReplaceAll(url.PathEscape(clean), "+", "%20")
+	encoded := strings.ReplaceAll(url.QueryEscape(clean), "+", "%20")
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, encoded)
-}
-
-func isMaxBytesError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var mbe *http.MaxBytesError
-	if errors.As(err, &mbe) {
-		return true
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "request body too large")
 }
 
 func classifyTransferError(err error, isDownload bool) (code string, status int, msg string) {
 	if err == nil {
 		return browserproto.CodeInternalError, http.StatusInternalServerError, "未知错误"
 	}
-	raw := strings.TrimSpace(err.Error())
-	switch {
-	case strings.HasPrefix(raw, browserproto.CodeCapabilityDisabled+":"):
-		return browserproto.CodeCapabilityDisabled, http.StatusForbidden, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeCapabilityDisabled+":"))
-	case strings.HasPrefix(raw, browserproto.CodeFileTooLarge+":"):
-		return browserproto.CodeFileTooLarge, http.StatusRequestEntityTooLarge, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeFileTooLarge+":"))
-	case strings.HasPrefix(raw, browserproto.CodeChooserInvalid+":"):
-		return browserproto.CodeChooserInvalid, http.StatusConflict, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeChooserInvalid+":"))
-	case strings.HasPrefix(raw, browserproto.CodeTransferCancelled+":"):
-		return browserproto.CodeTransferCancelled, http.StatusConflict, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeTransferCancelled+":"))
-	case strings.HasPrefix(raw, browserproto.CodeTransferInvalid+":"):
+	var rpc *browserproto.ErrorPayload
+	if !errors.As(err, &rpc) {
+		// Compatibility with local WorkerClient implementations returning prefixed errors.
+		prefix, detail, _ := strings.Cut(err.Error(), ":")
+		rpc = &browserproto.ErrorPayload{Code: prefix, Message: strings.TrimSpace(detail)}
+	}
+	switch rpc.Code {
+	case browserproto.CodeCapabilityDisabled:
+		return browserproto.CodeCapabilityDisabled, http.StatusForbidden, rpc.Message
+	case browserproto.CodeStorageFull:
+		return browserproto.CodeStorageFull, http.StatusInsufficientStorage, "远端暂存空间不足，请清理后重试"
+	case browserproto.CodeChooserInvalid:
+		return browserproto.CodeChooserInvalid, http.StatusConflict, rpc.Message
+	case browserproto.CodeTransferCancelled:
+		return browserproto.CodeTransferCancelled, http.StatusConflict, rpc.Message
+	case browserproto.CodeTransferInvalid:
 		st := http.StatusConflict
 		if isDownload {
 			st = http.StatusNotFound
 		}
-		return browserproto.CodeTransferInvalid, st, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeTransferInvalid+":"))
-	case strings.HasPrefix(raw, browserproto.CodeStaleEpoch+":"):
-		return browserproto.CodeStaleEpoch, http.StatusConflict, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeStaleEpoch+":"))
-	case strings.HasPrefix(raw, browserproto.CodeSessionNotFound+":"):
+		return browserproto.CodeTransferInvalid, st, rpc.Message
+	case browserproto.CodeStaleEpoch:
+		return browserproto.CodeStaleEpoch, http.StatusConflict, rpc.Message
+	case browserproto.CodeSessionNotFound:
 		return browserproto.CodeSessionNotFound, http.StatusNotFound, "会话不存在或已结束"
-	case strings.HasPrefix(raw, browserproto.CodeInvalidRequest+":"):
-		return browserproto.CodeInvalidRequest, http.StatusBadRequest, strings.TrimSpace(strings.TrimPrefix(raw, browserproto.CodeInvalidRequest+":"))
+	case browserproto.CodeInvalidRequest:
+		return browserproto.CodeInvalidRequest, http.StatusBadRequest, rpc.Message
 	default:
 		return browserproto.CodeRuntimeUnavailable, http.StatusServiceUnavailable, "浏览器文件传输暂不可用"
 	}

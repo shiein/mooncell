@@ -548,7 +548,7 @@ func TestSessionStreamWorkerClosedEventFinalizesSession(t *testing.T) {
 		evt := readWSEvent(t, conn)
 		if evt.Type == browserproto.EvtClosed {
 			seenClosed = true
-			if !strings.Contains(evt.Reason, "Chromium") && !strings.Contains(evt.Reason, "worker") && evt.Reason == "" {
+			if evt.Reason != "Chromium 进程异常退出" {
 				t.Fatalf("closed event lost reason: %+v", evt)
 			}
 		}
@@ -839,7 +839,10 @@ func TestPointerMoveDoesNotRenewIdleAndMalformedBurstDisconnects(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"bad":true}`))
 	cancel()
-	// The threshold violation closes the stream (optionally delivering one final error frame first).
+	if evt := readWSEvent(t, conn); evt.Type != browserproto.EvtError || evt.Error == nil || evt.Error.Code != browserproto.CodeInvalidRequest {
+		t.Fatalf("terminal error not delivered: %+v", evt)
+	}
+	// The threshold violation closes the stream after delivering the final error.
 	closed := false
 	for attempt := 0; attempt < 2; attempt++ {
 		readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
@@ -852,5 +855,17 @@ func TestPointerMoveDoesNotRenewIdleAndMalformedBurstDisconnects(t *testing.T) {
 	}
 	if !closed {
 		t.Fatal("stream stayed open after repeated malformed JSON messages")
+	}
+}
+
+func TestStreamPreservesTypedErrorsAndBoundedClipboard(t *testing.T) {
+	msg := strings.Repeat("<&>", 5400)
+	b, err := marshalStreamEvent(browserproto.ServerEvent{Type: browserproto.EvtClipboard, Text: msg})
+	if err != nil || len(b) > browserproto.MaxControlMessageBytes {
+		t.Fatal(err)
+	}
+	src := browserproto.ErrorPayload{Code: browserproto.CodeStorageFull, Message: "空间不足", Retryable: true}
+	if got := streamErrorPayload(fmt.Errorf("RPC: %w", &src)); got != src {
+		t.Fatalf("lost error: %+v", got)
 	}
 }

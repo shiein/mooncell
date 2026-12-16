@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mooncell/console/internal/browserproto"
 )
@@ -39,7 +41,9 @@ func (f *transferFakeWorker) OpenSession(_ context.Context, _ *CompiledSite, _ b
 func (f *transferFakeWorker) SyncSession(_ context.Context, _ *CompiledSite, _ string) (browserproto.OpenSessionResultPayload, error) {
 	return browserproto.OpenSessionResultPayload{Epoch: 1, ActiveTabID: "t1"}, nil
 }
-func (f *transferFakeWorker) CloseSession(_ context.Context, _ *CompiledSite, _ string) error { return nil }
+func (f *transferFakeWorker) CloseSession(_ context.Context, _ *CompiledSite, _ string) error {
+	return nil
+}
 func (f *transferFakeWorker) SubscribeSession(_ context.Context, _ *CompiledSite, _ string) (<-chan WorkerEvent, func(), error) {
 	ch := make(chan WorkerEvent, 1)
 	return ch, func() {}, nil
@@ -50,6 +54,8 @@ func (f *transferFakeWorker) CallSession(_ context.Context, _ *CompiledSite, _ s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch kind {
+	case browserproto.IPCLeaseRenew:
+		return nil, nil
 	case browserproto.IPCUploadBind:
 		p := payload.(browserproto.UploadBindPayload)
 		if p.ChooserID != "chs_valid" {
@@ -62,7 +68,6 @@ func (f *transferFakeWorker) CallSession(_ context.Context, _ *CompiledSite, _ s
 		return json.Marshal(browserproto.UploadBindResultPayload{
 			TransferID: "trf_up1",
 			Filename:   p.Filename,
-			MaxBytes:   1 << 20,
 		})
 	case browserproto.IPCTransferChunk:
 		p := payload.(browserproto.TransferChunkPayload)
@@ -214,21 +219,52 @@ func TestUploadDownloadHandlersSecurityStreamingAndAudit(t *testing.T) {
 			worker.uploadFinal, len(worker.uploadData), len(upContent), worker.uploadName)
 	}
 
-	// 3. Oversize upload (> 1 MiB) -> 413 FILE_TOO_LARGE and worker receives cancelTransfer.
-	bigContent := make([]byte, 1200*1024)
-	body, ct = makeMultipartUpload(t, "file", "big.bin", bigContent)
-	req = httptest.NewRequest(http.MethodPost, "https://mooncell.example.invalid/api/remote-browser/sessions/"+snap.ID+"/uploads/chs_valid", body)
-	req.TLS = &tls.ConnectionState{}
-	req.Header.Set("Origin", "https://mooncell.example.invalid")
-	req.Header.Set("Content-Type", ct)
-	req = WithSession(req, owner.UserID, owner.Username, owner.Role, owner.LeaseID)
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), browserproto.CodeFileTooLarge) {
-		t.Fatalf("oversize upload status=%d body=%s", rec.Code, rec.Body.String())
+	// The legacy 1 MiB policy is accepted, but no longer limits the stream.
+	upload := func(b io.Reader, contentType string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://mooncell.example.invalid/api/remote-browser/sessions/"+snap.ID+"/uploads/chs_valid", b)
+		req.TLS = &tls.ConnectionState{}
+		req.Header.Set("Origin", "https://mooncell.example.invalid")
+		req.Header.Set("Content-Type", contentType)
+		resp := httptest.NewRecorder()
+		mux.ServeHTTP(resp, WithSession(req, owner.UserID, owner.Username, owner.Role, owner.LeaseID))
+		return resp
 	}
-	if len(worker.cancelledIDs) == 0 {
-		t.Fatal("oversize upload did not cancel worker transfer")
+	for _, size := range []int{0, transferStreamChunkBytes, 1200 * 1024} {
+		b, ct := makeMultipartUpload(t, "file", "big.bin", make([]byte, size))
+		if got := upload(b, ct); got.Code != http.StatusCreated || !worker.uploadFinal || len(worker.uploadData) != size {
+			t.Fatalf("stream size=%d status=%d response=%s", size, got.Code, got.Body.String())
+		}
+	}
+	for _, bad := range []string{"multiple", "truncated", "trailing-field"} {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		pw, err := mw.CreateFormFile("file", "first.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pw.Write(make([]byte, transferStreamChunkBytes+7)); err != nil {
+			t.Fatal(err)
+		}
+		switch bad {
+		case "multiple":
+			_, err = mw.CreateFormFile("file", "second.bin")
+		case "trailing-field":
+			err = mw.WriteField("extra", "x")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if bad == "truncated" {
+			b.Truncate(b.Len() - 5)
+		}
+		before := len(worker.cancelledIDs)
+		got := upload(&b, mw.FormDataContentType())
+		if got.Code != http.StatusBadRequest || worker.uploadFinal || len(worker.cancelledIDs) != before+1 {
+			t.Fatalf("%s status=%d final=%v cancels=%d", bad, got.Code, worker.uploadFinal, len(worker.cancelledIDs)-before)
+		}
 	}
 
 	// 4. Cross-login download -> 404 SESSION_NOT_FOUND.
@@ -287,5 +323,62 @@ func TestUploadDownloadHandlersSecurityStreamingAndAudit(t *testing.T) {
 	}
 	if !sawUploadAudit || !sawDownloadAudit {
 		t.Fatalf("missing upload/download audit records: upload=%v download=%v", sawUploadAudit, sawDownloadAudit)
+	}
+}
+
+func TestTransferStorageFull(t *testing.T) {
+	code, status, msg := classifyTransferError(errors.New(browserproto.CodeStorageFull+": /private/filename"), false)
+	if code != browserproto.CodeStorageFull || status != http.StatusInsufficientStorage || strings.Contains(msg, "filename") {
+		t.Fatalf("storage error: %s %d %s", code, status, msg)
+	}
+}
+
+func TestDispositionPreservesPlus(t *testing.T) {
+	name := "C++ 指南...终版.pdf"
+	_, params, err := mime.ParseMediaType(buildAttachmentDisposition(name))
+	if err != nil || params["filename"] != name {
+		t.Fatalf("filename = %v err %v", params, err)
+	}
+}
+
+func TestTransferActivityAndRevocationAcrossIdleDeadline(t *testing.T) {
+	cfg := DefaultConfig()
+	clock := &remoteBrowserTestClock{now: time.Unix(1700000000, 0)}
+	m := NewSessionManager(cfg)
+	m.nowFn = clock.Now
+	site, _ := CompileSite(sampleSite())
+	owner := Principal{UserID: 1, Role: "admin", Username: "admin", LeaseID: "active"}
+	start, _, err := m.Reserve(owner, site, "req-progress", browserproto.Viewport{Width: 800, Height: 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.MarkReady(start.ID)
+	snap, err := m.AttachController(owner, start.ID, "ctrl", ControllerCallbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	s := &Service{sessions: m, sessionValidator: func(string) bool { reads++; return true }}
+	allowed := s.transferGuard(owner, site, snap)
+	for i := 0; i < 4096; i++ {
+		if !allowed(false) {
+			t.Fatal("valid stream rejected")
+		}
+	}
+	if reads != 0 {
+		t.Fatalf("unthrottled checks: %d", reads)
+	}
+	for i := 0; i < 20; i++ {
+		clock.Add(time.Minute)
+		if !allowed(false) || !m.AcceptActivity(owner, snap.ID, "ctrl") {
+			t.Fatalf("lost transfer at minute %d", i+1)
+		}
+	}
+	if !allowed(true) || reads != 21 {
+		t.Fatalf("final validation missing; reads=%d", reads)
+	}
+	m.MarkClosing(start.ID, "grant_revoked")
+	if allowed(false) {
+		t.Fatal("allowed a chunk after revocation")
 	}
 }

@@ -1,18 +1,8 @@
 # Mooncell 轻量远程浏览器可选 Worker 服务模板（§2 / §3.3 / §5.1）
 #
-# 用法示例（以站点 oa 为例）：
-#   1. 创建专用非 root 账号与共享组：
-#        groupadd --system mooncell-browser
-#        useradd --system --no-create-home --shell /usr/sbin/nologin -g mooncell-browser mooncell-browser-oa
-#        usermod -aG mooncell-browser <console_user>
-#   2. 放置配置：
-#        /etc/mooncell-browser/sites.toml        (0640 root:mooncell-browser)
-#        /etc/mooncell-browser/oa.toml           (0640 root:mooncell-browser)
-#   3. 离线自检（必须以目标非 root 服务账号执行）：
-#        sudo -u mooncell-browser-oa /opt/mooncell/browser/mooncell-browser --config /etc/mooncell-browser/oa.toml --check
-#   4. 启用服务：
-#        systemctl daemon-reload
-#        systemctl enable --now mooncell-browser@oa
+# 安装后必须对每个站点运行 install-remote-browser.sh setup-site <siteId>。
+# 脚本生成独立 User/Group 的实例配置，并输出 sites.toml 所需的 worker_user。
+# 共享组只用于站点目录清单，实例套接字与站点配置文件使用专属组。
 #
 # 重要安全提醒：
 #   - 严禁以 root 运行 mooncell-browser；进程启动时若检测到 euid=0 会直接拒绝退出。
@@ -31,7 +21,7 @@ Type=simple
 User=mooncell-browser-%i
 Group=mooncell-browser
 
-# 运行时套接字目录 /run/mooncell-browser/%i 权限 0750（属主 worker，属组 mooncell-browser 供 Console 连接）。
+# 运行时套接字目录 /run/mooncell-browser/%i 权限 0750（属主 worker，属组由站点实例设置，供 Console 连接）。
 RuntimeDirectory=mooncell-browser/%i
 RuntimeDirectoryMode=0750
 

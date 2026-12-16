@@ -363,7 +363,13 @@ func TestSessionControllerLiveResourceOnlySubframe(t *testing.T) {
 
 	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/framed-resource" {
-			fmt.Fprintf(w, `<html><title>主页</title><iframe src=%q></iframe>`, resource.URL+"/frame")
+			fmt.Fprintf(w, `<html><title>主页</title><iframe src=%q></iframe>
+ <iframe srcdoc="<p>local</p>"></iframe>
+ <script>
+ const frame=document.createElement('iframe');
+ frame.src=URL.createObjectURL(new Blob(['<p>blob</p>'], {type:'text/html'}));
+ document.body.appendChild(frame);
+ </script>`, resource.URL+"/frame")
 			return
 		}
 		fmt.Fprint(w, `<html><title>主页</title>home`)
@@ -383,7 +389,10 @@ func TestSessionControllerLiveResourceOnlySubframe(t *testing.T) {
 		t.Fatalf("navigate framed resource page: %v", err)
 	}
 	waitForCondition(t, 2*time.Second, "resource-only subframe load", func() bool {
-		return resourceHitsCount() > 0
+		ctl.mu.Lock()
+		defer ctl.mu.Unlock()
+		tab := ctl.tabs[initial.ActiveTabID]
+		return resourceHitsCount() > 0 && tab != nil && len(tab.childFrames) >= 3 && !tab.loading
 	})
 }
 
@@ -507,6 +516,9 @@ func TestSessionControllerLiveDialogAndPrint(t *testing.T) {
 
 	promptClick := clickAsync(20, 60)
 	prompt := waitDialog("prompt")
+	if got := ctl.syncResult().Dialogs; len(got) != 1 || got[0] != prompt {
+		t.Fatalf("unrestorable prompt %+v", got)
+	}
 	if prompt.DefaultPrompt != "默认" {
 		t.Fatalf("unexpected prompt default: %+v", prompt)
 	}
@@ -514,6 +526,9 @@ func TestSessionControllerLiveDialogAndPrint(t *testing.T) {
 		t.Fatalf("answer prompt: %v", err)
 	}
 	waitInputDone(promptClick)
+	if got := ctl.syncResult().Dialogs; len(got) != 0 {
+		t.Fatalf("stale prompts: %+v", got)
+	}
 	if tab := ctl.tabs[initial.ActiveTabID]; tab != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		res, err := ctl.cdp.Call(ctx, tab.cdpSessionID, "Runtime.evaluate", map[string]any{"expression": "window.promptResult", "returnByValue": true})
@@ -710,6 +725,31 @@ func TestSessionControllerLiveScreencastBackpressureAndResize(t *testing.T) {
 	waitForCondition(t, 3*time.Second, "resized frame on reactivated pre-existing tab", func() bool {
 		hdr, err := sink.frameAt(sink.frameCount() - 1)
 		return err == nil && hdr.TabID == secondTabID && hdr.Width == 640 && hdr.Height == 400
+	})
+}
+
+func TestStaticFrameHighDPI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "<html>static</html>") }))
+	defer srv.Close()
+	sink := &liveSessionSink{}
+	ctl, initial := newLiveTestController(t, srv, sink)
+	ctl.setStreamPaused(true)
+	if err := ctl.handleResize(browserproto.ResizePayload{Epoch: ctl.frameGate.Epoch(), Viewport: browserproto.Viewport{Width: 1728, Height: 1117, DeviceScaleFactor: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	ctl.mu.Lock()
+	tab := ctl.tabs[initial.ActiveTabID]
+	ctl.mu.Unlock()
+	if err := ctl.captureStaticKeyframe(tab); err != nil {
+		t.Fatal(err)
+	}
+	ctl.setStreamPaused(false)
+	waitForCondition(t, 3*time.Second, "bounded HiDPI frame", func() bool {
+		if sink.frameCount() == 0 {
+			return false
+		}
+		h, err := sink.frameAt(sink.frameCount() - 1)
+		return err == nil && h.Epoch == ctl.frameGate.Epoch() && h.Width <= 1920 && h.Height <= 1080 && h.Width > 1500
 	})
 }
 

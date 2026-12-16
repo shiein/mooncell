@@ -66,6 +66,7 @@ const (
 	EvtReady        ServerEventType = "ready"
 	EvtTabs         ServerEventType = "tabs"
 	EvtDialog       ServerEventType = "dialog"
+	EvtDialogClosed ServerEventType = "dialogClosed"
 	EvtIdleWarning  ServerEventType = "idleWarning"
 	EvtIdleContinue ServerEventType = "idleContinue"
 	EvtTransfer     ServerEventType = "transfer"
@@ -110,7 +111,7 @@ type IdleWarningInfo struct {
 type TransferInfo struct {
 	TransferID string `json:"transferId"`
 	Direction  string `json:"direction"` // upload|download
-	Stage      string `json:"stage"`     // uploading|delivered|downloading|ready|cancelled|failed
+	Stage      string `json:"stage"`     // uploading|delivered|downloading|ready|cancelled|failed|expired|removed|delivering
 	Filename   string `json:"filename"`
 	BytesDone  int64  `json:"bytesDone"`
 	BytesTotal int64  `json:"bytesTotal,omitempty"` // 0 when unknown
@@ -123,11 +124,11 @@ type FileChooserInfo struct {
 	TabID     string   `json:"tabId"`
 	Epoch     uint64   `json:"epoch"`
 	Accept    []string `json:"accept,omitempty"`
-	MaxBytes  int64    `json:"maxBytes"`
 }
 
 // ServerEvent is sent from Console to BrowserWorkspace over WSS.
 type ServerEvent struct {
+	Replay       bool             `json:"replay,omitempty"`
 	Type         ServerEventType  `json:"type"`
 	SessionID    string           `json:"sessionId,omitempty"`
 	SiteID       string           `json:"siteId,omitempty"`
@@ -203,20 +204,23 @@ type HelloPayload struct {
 
 // OpenSessionPayload asks the Worker to launch an isolated Chromium instance for one session.
 type OpenSessionPayload struct {
-	WorkerSessionID string   `json:"workerSessionId"`
-	TraceID         string   `json:"traceId"`
-	Viewport        Viewport `json:"viewport"`
-	MaxTabs         int      `json:"maxTabs"`
-	LeaseTTLSeconds int      `json:"leaseTtlSeconds"`
+	WorkerSessionID       string   `json:"workerSessionId"`
+	TraceID               string   `json:"traceId"`
+	Viewport              Viewport `json:"viewport"`
+	MaxTabs               int      `json:"maxTabs"`
+	StartupTimeoutSeconds int      `json:"startupTimeoutSeconds,omitempty"`
+	LeaseTTLSeconds       int      `json:"leaseTtlSeconds"`
 }
 
 // OpenSessionResultPayload is returned when a Worker successfully publishes a session.
 type OpenSessionResultPayload struct {
-	Epoch          uint64     `json:"epoch"`
-	ActiveTabID    string     `json:"activeTabId"`
-	Tabs           []TabState `json:"tabs"`
-	Zoom           float64    `json:"zoom,omitempty"`
-	BrowserVersion string     `json:"browserVersion,omitempty"`
+	Dialogs        []DialogInfo   `json:"dialogs,omitempty"`
+	Transfers      []TransferInfo `json:"transfers,omitempty"`
+	Epoch          uint64         `json:"epoch"`
+	ActiveTabID    string         `json:"activeTabId"`
+	Tabs           []TabState     `json:"tabs"`
+	Zoom           float64        `json:"zoom,omitempty"`
+	BrowserVersion string         `json:"browserVersion,omitempty"`
 }
 
 // InputPayload carries the constrained input bridge fields. Raw CDP methods are never exposed.
@@ -320,7 +324,6 @@ type UploadBindPayload struct {
 type UploadBindResultPayload struct {
 	TransferID string `json:"transferId"`
 	Filename   string `json:"filename"`
-	MaxBytes   int64  `json:"maxBytes"`
 }
 
 // TransferChunkPayload streams one bounded file chunk in either direction (M2).

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"image/jpeg"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -47,6 +48,8 @@ func (c *sessionController) handleCDPEvent(ev CDPEvent) {
 				c.emitTabs()
 			}(tab)
 		}
+	case "Page.javascriptDialogClosed":
+		c.clearDialog(ev.SessionID, "")
 	case "Page.javascriptDialogOpening":
 		c.handleJavaScriptDialogOpening(ev)
 	case "Page.fileChooserOpened":
@@ -199,24 +202,18 @@ func (c *sessionController) removeTabForSetupFailure(tab *sessionTab) {
 	delete(c.tabs, tab.id)
 	delete(c.byTargetID, tab.targetID)
 	delete(c.byCDPSession, tab.cdpSessionID)
-	for dialogID, dialogTab := range c.dialogs {
-		if dialogTab == tab {
-			delete(c.dialogs, dialogID)
-		}
-	}
 	var nextActive *sessionTab
 	if c.activeTabID == tab.id {
 		c.activeTabID = ""
 		for i := c.nextTabSeq; i >= 1; i-- {
 			if candidate := c.tabs[fmt.Sprintf("t%d", i)]; candidate != nil {
 				nextActive = candidate
-				c.activeTabID = candidate.id
 				break
 			}
 		}
 	}
 	c.mu.Unlock()
-	c.invalidateTabTransfers(tab.id)
+	c.invalidateTabTransfers(tab.id, true)
 	if nextActive != nil {
 		// Re-activate fallback tab asynchronously through activateTab so viewport/zoom
 		// and activationMu ordering stay consistent without blocking eventLoop.
@@ -254,11 +251,6 @@ func (c *sessionController) handleTargetDetached(ev CDPEvent) {
 	delete(c.tabs, tab.id)
 	delete(c.byTargetID, tab.targetID)
 	delete(c.byCDPSession, tab.cdpSessionID)
-	for dialogID, dialogTab := range c.dialogs {
-		if dialogTab == tab {
-			delete(c.dialogs, dialogID)
-		}
-	}
 	wasActive := c.activeTabID == tab.id
 	remaining := len(c.tabs)
 	var nextActive *sessionTab
@@ -272,7 +264,7 @@ func (c *sessionController) handleTargetDetached(ev CDPEvent) {
 		}
 	}
 	c.mu.Unlock()
-	c.invalidateTabTransfers(tab.id)
+	c.invalidateTabTransfers(tab.id, true)
 
 	if remaining == 0 {
 		c.emitClosed("最后一个远程标签已关闭")
@@ -406,10 +398,14 @@ func (c *sessionController) handleFrameDetached(ev CDPEvent) {
 		return
 	}
 	c.mu.Lock()
-	if tab := c.byCDPSession[ev.SessionID]; tab != nil {
+	tab := c.byCDPSession[ev.SessionID]
+	if tab != nil {
 		delete(tab.childFrames, params.FrameID)
 	}
 	c.mu.Unlock()
+	if tab != nil {
+		c.invalidateFrameTransfers(tab.id, params.FrameID, true)
+	}
 }
 
 func (c *sessionController) handleFetchRequestPaused(ev CDPEvent) {
@@ -628,7 +624,16 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 	}
 	raw := params.Frame.URL
 	isChromiumErrorPage := strings.HasPrefix(raw, "chrome-error://")
-	if raw != "" && raw != "about:blank" && !isChromiumErrorPage {
+	localChild := params.Frame.ParentID != "" && raw == "about:srcdoc"
+	if params.Frame.ParentID != "" && strings.HasPrefix(raw, "blob:") {
+		c.mu.Lock()
+		parentURL := tab.displayURL
+		c.mu.Unlock()
+		origin, err := validateWorkerFetchURL(c.site, strings.TrimPrefix(raw, "blob:"), "Document", false)
+		parentOrigin, parentErr := validateWorkerFetchURL(c.site, parentURL, "Document", true)
+		localChild = err == nil && parentErr == nil && origin == parentOrigin
+	}
+	if raw != "" && raw != "about:blank" && !isChromiumErrorPage && !localChild {
 		if _, err := validateWorkerFetchURL(c.site, raw, "Document", params.Frame.ParentID == ""); err != nil {
 			// Defense in depth: Fetch is the enforcement point; if a non-HTTP bypass or
 			// internal-page navigation is observed after commit, close the affected tab.
@@ -663,11 +668,13 @@ func (c *sessionController) handleFrameNavigated(ev CDPEvent) {
 	}
 	c.mu.Unlock()
 	if params.Frame.ParentID == "" {
-		c.invalidateTabTransfers(tab.id)
+		c.invalidateTabTransfers(tab.id, true)
 		go func(t *sessionTab) {
 			c.refreshHistoryState(t)
 			c.emitTabs()
 		}(tab)
+	} else if params.Frame.ID != "" {
+		c.invalidateFrameTransfers(tab.id, params.Frame.ID, true)
 	}
 }
 
@@ -691,7 +698,7 @@ func (c *sessionController) handleNavigatedWithinDocument(ev CDPEvent) {
 	}
 	c.mu.Unlock()
 	if isMain {
-		c.invalidateTabTransfers(tab.id)
+		c.invalidateTabTransfers(tab.id, false)
 		go func(t *sessionTab) {
 			c.refreshHistoryState(t)
 			c.emitTabs()
@@ -724,7 +731,7 @@ func (c *sessionController) handleFrameLoading(ev CDPEvent) {
 	}
 	c.mu.Unlock()
 	if isMainLoading {
-		c.invalidateTabTransfers(tab.id)
+		c.invalidateTabTransfers(tab.id, false)
 	}
 	if changed {
 		c.emitTabs()
@@ -844,19 +851,32 @@ func (c *sessionController) handleJavaScriptDialogOpening(ev CDPEvent) {
 	c.mu.Lock()
 	c.nextDialogSeq++
 	dialogID := fmt.Sprintf("d%d", c.nextDialogSeq)
-	c.dialogs[dialogID] = tab
+	dialog := &browserproto.DialogInfo{
+		DialogID: dialogID, TabID: tab.id, Kind: params.Type, Origin: origin,
+		Message: clampDialogText(params.Message), DefaultPrompt: clampDialogText(params.DefaultPrompt),
+	}
+	tab.dialog = dialog
 	c.mu.Unlock()
-	c.emitEvent(browserproto.ServerEvent{
-		Type: browserproto.EvtDialog,
-		Dialog: &browserproto.DialogInfo{
-			DialogID:      dialogID,
-			TabID:         tab.id,
-			Kind:          params.Type,
-			Origin:        origin,
-			Message:       clampDialogText(params.Message),
-			DefaultPrompt: clampDialogText(params.DefaultPrompt),
-		},
-	})
+	c.emitEvent(browserproto.ServerEvent{Type: browserproto.EvtDialog, Dialog: dialog})
+}
+
+func (c *sessionController) clearDialog(sessionID, id string) {
+	c.mu.Lock()
+	tab := c.byCDPSession[sessionID]
+	if tab == nil || tab.dialog == nil || (id != "" && tab.dialog.DialogID != id) {
+		c.mu.Unlock()
+		return
+	}
+	d := tab.dialog
+	tab.dialog = nil
+	resume := tab.resumeAfterDialog && !c.streamPaused && tab.id == c.activeTabID
+	tab.resumeAfterDialog = false
+	c.mu.Unlock()
+	c.emitEvent(browserproto.ServerEvent{Type: browserproto.EvtDialogClosed,
+		Dialog: &browserproto.DialogInfo{TabID: d.TabID, DialogID: d.DialogID}})
+	if resume {
+		go c.resumeDialogStream(tab)
+	}
 }
 
 func (c *sessionController) handleRuntimeBindingCalled(ev CDPEvent) {
@@ -919,11 +939,31 @@ func (c *sessionController) captureStaticKeyframe(tab *sessionTab) error {
 		return errors.New("nil tab")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	res, err := c.cdp.Call(ctx, tab.cdpSessionID, "Page.captureScreenshot", map[string]any{
-		"format":  "jpeg",
-		"quality": 80,
-	})
-	cancel()
+	defer cancel()
+	c.mu.Lock()
+	vp := c.viewport
+	c.mu.Unlock()
+	params := map[string]any{"format": "jpeg", "quality": 80}
+	if vp.DeviceScaleFactor > 1 || vp.Width > maxScreencastWidth || vp.Height > maxScreencastHeight {
+		// Page coordinates keep a scrolled or zoomed viewport aligned with the live stream.
+		metrics, err := c.cdp.Call(ctx, tab.cdpSessionID, "Page.getLayoutMetrics", nil)
+		if err != nil {
+			return err
+		}
+		var layout struct {
+			View struct{ PageX, PageY, ClientWidth, ClientHeight float64 } `json:"cssVisualViewport"`
+		}
+		if err := decodeCDPResult(metrics, &layout); err != nil {
+			return err
+		}
+		v := layout.View
+		if v.ClientWidth <= 0 || v.ClientHeight <= 0 {
+			return errors.New("静态首帧视口非法")
+		}
+		scale := math.Min(math.Min(float64(min(vp.Width, maxScreencastWidth))/v.ClientWidth, float64(min(vp.Height, maxScreencastHeight))/v.ClientHeight)/math.Max(1, vp.DeviceScaleFactor), 1)
+		params["clip"] = map[string]any{"x": v.PageX, "y": v.PageY, "width": v.ClientWidth, "height": v.ClientHeight, "scale": scale}
+	}
+	res, err := c.cdp.Call(ctx, tab.cdpSessionID, "Page.captureScreenshot", params)
 	if err != nil {
 		return err
 	}
@@ -996,46 +1036,19 @@ func (c *sessionController) stopScreencastLocked(tab *sessionTab) {
 	cancel()
 }
 
-func (c *sessionController) switchScreencast(tab *sessionTab) {
-	c.mu.Lock()
-	previousID := c.activeTabID
-	previous := c.tabs[previousID]
-	c.mu.Unlock()
-	c.screencastMu.Lock()
-	defer c.screencastMu.Unlock()
-	if previous != nil && previous != tab {
-		c.stopScreencastLocked(previous)
-	}
-	c.frameGate.AdvanceEpoch()
-	c.mu.Lock()
-	paused := c.streamPaused
-	c.mu.Unlock()
-	if tab != nil && !paused {
-		// Fallback activation after a tab closes is also a restart on a pre-existing page;
-		// capture one internal keyframe because static pages are not guaranteed to damage.
-		if err := c.captureStaticKeyframe(tab); err != nil {
-			c.emitError(browserproto.CodeRuntimeUnavailable, "回退静态首帧捕获失败")
-		}
-		if err := c.startScreencastLocked(tab); err != nil {
-			c.emitError(browserproto.CodeRuntimeUnavailable, "切换画面推流失败")
-		}
-	}
-}
-
-func (c *sessionController) advanceEpoch() uint64 {
-	c.mu.Lock()
+// Hold c.mu so snapshots never pair a new active tab or viewport with an old epoch.
+func (c *sessionController) advanceEpochLocked() {
 	c.pendingFrame = nil
 	if c.frameTimer != nil {
 		c.frameTimer.Stop()
 		c.frameTimer = nil
 	}
-	c.mu.Unlock()
-	return c.frameGate.AdvanceEpoch()
+	c.frameGate.AdvanceEpoch()
 }
 
 func (c *sessionController) enqueueFrame(tabID string, codec browserproto.ImageCodec, width, height int, payload []byte) {
-	epoch := c.frameGate.Epoch()
 	c.mu.Lock()
+	epoch := c.frameGate.Epoch()
 	if c.closing || c.streamPaused || tabID != c.activeTabID {
 		c.mu.Unlock()
 		return
@@ -1056,8 +1069,8 @@ func (c *sessionController) enqueueFrame(tabID string, codec browserproto.ImageC
 }
 
 func (c *sessionController) flushPendingFrame() {
-	currentEpoch := c.frameGate.Epoch()
 	c.mu.Lock()
+	currentEpoch := c.frameGate.Epoch()
 	frame := c.pendingFrame
 	c.pendingFrame = nil
 	c.frameTimer = nil
@@ -1072,15 +1085,19 @@ func (c *sessionController) flushPendingFrame() {
 }
 
 func (c *sessionController) offerFrame(tabID string, expectedEpoch uint64, codec browserproto.ImageCodec, width, height int, payload []byte) {
-	if expectedEpoch != c.frameGate.Epoch() {
-		return
-	}
-	frame, ok := c.frameGate.Enqueue(tabID, codec, width, height, payload)
-	if !ok || frame == nil {
+	frame, _ := c.frameGate.Enqueue(tabID, expectedEpoch, codec, width, height, payload)
+	c.sendFrame(frame)
+}
+
+func (c *sessionController) sendFrame(frame *ScreencastFrame) {
+	if frame == nil {
 		return
 	}
 	encoded, err := browserproto.EncodeBinaryFrame(frame.Header, frame.Payload)
 	if err != nil {
+		c.emitError(browserproto.CodeInvalidRequest, "画面编码失败")
+		next, _ := c.frameGate.Ack(frame.Header.TabID, frame.Header.Epoch, frame.Header.Seq)
+		c.sendFrame(next)
 		return
 	}
 	if c.sink != nil {

@@ -37,6 +37,8 @@ const (
 // request, including persistent connections. CONNECT is reserved for WebSocket
 // and TLS-style tunnels and is allowlisted by exact host/port.
 type egressProxy struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
 	listener   net.Listener
 	listenPort string
 	server     *http.Server
@@ -140,6 +142,7 @@ func startEgressProxy(site *remotebrowser.CompiledSite) (*egressProxy, error) {
 			http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 		},
 	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.server = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: proxyHandshakeTimeout,
@@ -342,10 +345,13 @@ func isWebSocketUpgradeRequest(r *http.Request) bool {
 	if r == nil || !strings.EqualFold(r.Method, http.MethodGet) {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+	return hasWebSocketUpgrade(r.Header)
+}
+func hasWebSocketUpgrade(header http.Header) bool {
+	if !strings.EqualFold(strings.TrimSpace(header.Get("Upgrade")), "websocket") {
 		return false
 	}
-	for _, val := range r.Header.Values("Connection") {
+	for _, val := range header.Values("Connection") {
 		for _, tok := range strings.Split(val, ",") {
 			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
 				return true
@@ -463,7 +469,7 @@ func (p *egressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = client.SetReadDeadline(time.Time{})
 
-	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
 	target, err := p.dialAllowedTCP(dialCtx, "tcp", net.JoinHostPort(key.host, key.port))
 	cancel()
 	if err != nil {
@@ -478,15 +484,31 @@ func (p *egressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer p.wg.Done()
 		defer p.untrackConn(client)
-		var upstreamReader io.Reader = rw.Reader
+		var down io.Reader = target
 		if len(initialPrefix) > 0 {
-			upstreamReader = io.MultiReader(bytes.NewReader(initialPrefix), rw.Reader)
+			defer target.Close()
+			defer client.Close()
+			_ = target.SetDeadline(time.Now().Add(proxyHandshakeTimeout))
+			if _, err := target.Write(initialPrefix); err != nil {
+				return
+			}
+			reader := bufio.NewReader(target)
+			header, err := readHeaderBounded(reader)
+			if err != nil {
+				return
+			}
+			res, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(header)), nil)
+			if err != nil || res.StatusCode != http.StatusSwitchingProtocols || !hasWebSocketUpgrade(res.Header) {
+				return
+			}
+			_ = target.SetDeadline(time.Time{})
+			down = io.MultiReader(bytes.NewReader(header), reader)
 		}
-		proxyTunnel(client, target, upstreamReader)
+		proxyTunnel(client, target, rw.Reader, down)
 	}()
 }
 
-func readWebSocketUpgradeHeader(r *bufio.Reader) ([]byte, error) {
+func readHeaderBounded(r *bufio.Reader) ([]byte, error) {
 	var buf bytes.Buffer
 	for buf.Len() < maxProxyHeaderBytes {
 		line, err := r.ReadSlice('\n')
@@ -495,6 +517,9 @@ func readWebSocketUpgradeHeader(r *bufio.Reader) ([]byte, error) {
 				return nil, errors.New("websocket handshake header too large")
 			}
 			buf.Write(line)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
 		}
 		if err != nil {
 			return nil, err
@@ -506,14 +531,22 @@ func readWebSocketUpgradeHeader(r *bufio.Reader) ([]byte, error) {
 	if !bytes.HasSuffix(buf.Bytes(), []byte("\r\n\r\n")) {
 		return nil, errors.New("incomplete websocket handshake header")
 	}
-	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(buf.Bytes())))
+	return buf.Bytes(), nil
+}
+
+func readWebSocketUpgradeHeader(r *bufio.Reader) ([]byte, error) {
+	header, err := readHeaderBounded(r)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(header)))
 	if err != nil {
 		return nil, err
 	}
 	if !isWebSocketUpgradeRequest(req) {
 		return nil, errors.New("cleartext CONNECT only permits WebSocket upgrade")
 	}
-	return buf.Bytes(), nil
+	return header, nil
 }
 
 func connectByteClassAllowed(first byte, tlsAllowed, wsAllowed bool) bool {
@@ -596,7 +629,7 @@ func (p *egressProxy) attachTunnel(client, target net.Conn) bool {
 	return true
 }
 
-func proxyTunnel(client, target net.Conn, clientReader io.Reader) {
+func proxyTunnel(client, target net.Conn, clientReader, targetReader io.Reader) {
 	done := make(chan struct{}, 2)
 	go func() {
 		_, _ = io.Copy(target, clientReader)
@@ -604,7 +637,7 @@ func proxyTunnel(client, target net.Conn, clientReader io.Reader) {
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, target)
+		_, _ = io.Copy(client, targetReader)
 		closeWrite(client)
 		done <- struct{}{}
 	}()
@@ -634,6 +667,9 @@ func (p *egressProxy) close() {
 		return
 	}
 	p.closeOnce.Do(func() {
+		if p.cancel != nil {
+			p.cancel()
+		}
 		p.mu.Lock()
 		p.closing = true
 		states := make([]*egressConnState, 0, len(p.conns))

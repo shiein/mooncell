@@ -243,7 +243,7 @@ function transfersPage() {
   <input id="fileInput" type="file">
   <a id="dlNormal" href="/download/report">下载审批回执</a>
   <a id="dlSlow" href="/download/slow">下载慢速附件</a>
-  <a id="dlBig" href="/download/oversize">下载超限附件</a>
+  <a id="dlBig" href="/download/oversize">下载大附件</a>
   <div id="uploadInfo">等待附件操作</div>
 </div>
 <script>
@@ -336,14 +336,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname === '/download/oversize') {
       record('download-oversize-hit', {});
-      const big = Buffer.alloc(1300 * 1024, 0x42);
+      const big = Buffer.alloc(21 * 1024 * 1024 + 13, 0x42);
       res.writeHead(200, {
         'content-type': 'application/octet-stream',
         'content-disposition': 'attachment; filename="oversize.bin"',
-        'content-length': String(big.length),
+        // Exercise a chunked response with no declared total size.
         'cache-control': 'no-store',
       });
-      res.end(big);
+      res.write(big.subarray(0, 65536));
+      res.end(big.subarray(65536));
       return;
     }
     if (u.pathname === '/download/slow') {

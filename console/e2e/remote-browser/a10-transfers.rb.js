@@ -14,6 +14,7 @@ import {
   startWorkspaceSession,
   telemetry,
   waitTelemetry,
+  waitCanvasReady,
 } from './helpers.js';
 
 test.beforeEach(() => requireHarnessEnv());
@@ -24,7 +25,7 @@ async function navigateInWorkspace(page, path) {
   await urlBar.press('Enter');
 }
 
-test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/下载哈希一致、中文文件名、超限、取消与跨登录隔离', async ({ page, browser }) => {
+test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/下载哈希一致、中文文件名、大文件、取消与跨登录隔离', async ({ page, browser }) => {
   test.setTimeout(60000);
   const root = process.env.RB_E2E_ROOT;
   let otherContext = null;
@@ -58,7 +59,7 @@ test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/�
     await expect(page.getByRole('dialog', { name: '受控单文件上传' })).toHaveCount(0);
     await endWorkspaceSession(page);
 
-    // 2. oacap 站点开启上传/下载（max_file_mib = 1）：完整双向哈希一致 + 中文文件名 + 超限 + 取消 + 跨登录拒绝。
+    // 2. oacap 站点开启上传/下载（兼容旧配置 max_file_mib = 1）：完整双向哈希一致 + 中文文件名 + 大文件 + 取消 + 跨登录拒绝。
     await resetTelemetry(page);
     await startWorkspaceSession(page, 'oacap');
     await waitTelemetry(page, 'page-loaded');
@@ -92,20 +93,23 @@ test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/�
       ev.sha256 === wantUploadHash
     ), 8000);
 
-    // 2b. 超限本地文件上传（1.2 MiB > 1 MiB 上限）被明确拒绝。
+    // 2b. 超过原来 20 MiB 默认值的文件经 HTTPS 交付，核对摘要。
     await clickRemote(page, 18, 16);
     await expect(chooserModal).toBeVisible({ timeout: 6000 });
     const [bigChooser] = await Promise.all([
       page.waitForEvent('filechooser'),
       chooserModal.getByRole('button', { name: '选择本地文件' }).click(),
     ]);
+    const bigBytes = Buffer.alloc(21 * 1024 * 1024 + 7, 0x41);
     await bigChooser.setFiles({
-      name: '超限文件.bin',
+      name: '大文件.bin',
       mimeType: 'application/octet-stream',
-      buffer: Buffer.alloc(1250 * 1024, 0x41),
+      buffer: bigBytes,
     });
-    await expect(page.getByText(/超过站点单文件上限/)).toBeVisible({ timeout: 6000 });
-    await chooserModal.getByRole('button', { name: '取消' }).click();
+    const hash = crypto.createHash('sha256').update(bigBytes).digest('hex');
+    await waitTelemetry(page, 'upload-received', (ev) => (
+      ev.name === '大文件.bin' && ev.size === bigBytes.length && ev.sha256 === hash
+    ), 20000);
 
     // 2c. 正常下载：完成态可保存，附件头/防缓存/防嗅探/UTF-8 中文名与 SHA-256 全部一致。
     await clickRemote(page, 18, 32);
@@ -115,7 +119,13 @@ test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/�
     const downloadHref = await saveLink.getAttribute('href');
     expect(downloadHref).toContain(`/api/remote-browser/sessions/${capSession.sessionId}/downloads/`);
 
-    const dlRes = await page.request.get(downloadHref);
+    await page.reload();
+    await waitCanvasReady(page);
+    await expect(page.locator('.rb-transfer-drawer')).toHaveCount(0);
+    await page.getByRole('button', { name: /^文件传输 \(/ }).click();
+    await expect(saveLink).toHaveAttribute('href', downloadHref);
+    await expect(page.locator('.rb-transfer-row', { hasText: '大文件.bin' })).toHaveCount(1);
+    const dlRes = await page.request.get(await saveLink.getAttribute('href'));
     expect(dlRes.status()).toBe(200);
     const cd = dlRes.headers()['content-disposition'] || '';
     expect(cd).toContain('attachment;');
@@ -145,13 +155,38 @@ test('M2.2/A10-transfers: 关闭能力默认阻断；开启后单文件上传/�
     await slowRow.getByRole('button', { name: '取消' }).click();
     await expect(slowRow.getByText('已取消', { exact: true })).toBeVisible({ timeout: 8000 });
 
-    // 2f. 超限下载（1.3 MiB > 1 MiB 上限）：自动中止并显示失败，不可保存到本地。
+    await page.reload();
+    await waitCanvasReady(page);
+    await expect(page.locator('.rb-transfer-drawer')).toHaveCount(0);
+    await page.getByRole('button', { name: /^文件传输 \(/ }).click();
+    await expect(slowRow.getByText('已取消', { exact: true })).toBeVisible();
+    await expect(slowRow.getByRole('link')).toHaveCount(0);
+    await expect(saveLink).toHaveAttribute('href', downloadHref);
+
+    // 2f. 大于旧配置值的下载仍可保存。
     await clickRemote(page, 18, 64);
     const bigRow = page.locator('.rb-transfer-row', { hasText: 'oversize.bin' });
     await expect(bigRow).toBeVisible({ timeout: 8000 });
-    await expect(bigRow.getByText('失败', { exact: true })).toBeVisible({ timeout: 8000 });
-    await expect(bigRow.locator('a', { hasText: '保存到本地' })).toHaveCount(0);
+    const bigLink = bigRow.getByRole('link', { name: '保存到本地' });
+    await expect(bigLink).toBeVisible({ timeout: 10000 });
+    const bigDownload = await page.request.get(await bigLink.getAttribute('href'));
+    expect(bigDownload.status()).toBe(200);
+    expect((await bigDownload.body()).equals(Buffer.alloc(21 * 1024 * 1024 + 13, 0x42))).toBeTruthy();
 
+    await bigRow.getByRole('button', { name: '移除暂存文件' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '移除', exact: true }).click();
+    await expect(bigRow).toContainText('已移除暂存文件');
+    await page.reload();
+    await waitCanvasReady(page);
+    await page.getByRole('button', { name: /^文件传输 \(/ }).click();
+    await expect(bigRow).toContainText('已移除暂存文件');
+    await expect(bigRow.getByRole('link')).toHaveCount(0);
+    await endWorkspaceSession(page);
+    await expect(page.locator('.rb-transfer-drawer')).toHaveCount(0);
+    await page.getByRole('button', { name: '启动新会话' }).click();
+    await waitCanvasReady(page);
+    await page.getByRole('button', { name: '文件传输', exact: true }).click();
+    await expect(page.getByText('暂无文件传输记录')).toBeVisible();
     await endWorkspaceSession(page);
 
     // 结束后校验 browser-work-cap 零残留暂存目录。

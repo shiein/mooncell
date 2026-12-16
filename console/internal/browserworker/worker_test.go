@@ -157,16 +157,16 @@ func TestFrameGateBoundedDropAndEpochFence(t *testing.T) {
 	g := NewFrameGate()
 
 	// First frame goes in-flight immediately.
-	f1, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{1})
+	f1, ok := g.Enqueue("t1", 1, browserproto.CodecJPEG, 800, 600, []byte{1})
 	if !ok || f1.Header.Seq != 1 || f1.Header.Epoch != 1 {
 		t.Fatalf("unexpected f1: ok=%v hdr=%+v", ok, f1)
 	}
 	// Second frame becomes latest candidate.
-	if f2, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{2}); ok || f2 != nil {
+	if f2, ok := g.Enqueue("t1", 1, browserproto.CodecJPEG, 800, 600, []byte{2}); ok || f2 != nil {
 		t.Fatal("expected second frame to wait as candidate")
 	}
 	// Third frame overwrites candidate -> 1 dropped frame.
-	if f3, ok := g.Enqueue("t1", browserproto.CodecJPEG, 800, 600, []byte{3}); ok || f3 != nil {
+	if f3, ok := g.Enqueue("t1", 1, browserproto.CodecJPEG, 800, 600, []byte{3}); ok || f3 != nil {
 		t.Fatal("expected third frame to replace candidate")
 	}
 	if m := g.Metrics(); m.DroppedFrames != 1 || m.UnackedFrames != 1 {
@@ -430,5 +430,28 @@ func TestLowPriorityFrameOverflowDoesNotCloseServerConnAndIMECap(t *testing.T) {
 		InputType: "ime", TabID: "t1", Epoch: 1, Text: "line1\nline2",
 	}); err == nil {
 		t.Fatal("multiline IME commit must be rejected so clipboard policy cannot be bypassed")
+	}
+}
+
+func TestFrameGateRecoversDroppedStaticAndMovingFrames(t *testing.T) {
+	g := NewFrameGate()
+	first, _ := g.Enqueue("x", 1, browserproto.CodecJPEG, 800, 600, []byte{1})
+	if g.retryExpired(time.Now()) != nil {
+		t.Fatal("premature resend")
+	}
+	second := g.retryExpired(time.Now().Add(5 * time.Second))
+	if second == nil || first.Header.Seq == second.Header.Seq {
+		t.Fatal("static frame not recovered")
+	}
+	g.Ack("x", 1, first.Header.Seq)
+	if _, sent := g.Enqueue("x", 1, browserproto.CodecJPEG, 800, 600, []byte{2}); sent {
+		t.Fatal("late ack released new frame")
+	}
+	if next := g.retryExpired(time.Now().Add(10 * time.Second)); next == nil || next.Payload[0] != 2 {
+		t.Fatal("latest candidate lost")
+	}
+	g.AdvanceEpoch()
+	if _, sent := g.Enqueue("x", 1, browserproto.CodecJPEG, 800, 600, []byte{3}); sent || g.retryExpired(time.Now().Add(time.Hour)) != nil {
+		t.Fatal("stale epoch escaped")
 	}
 }

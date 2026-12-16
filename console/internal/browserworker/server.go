@@ -40,19 +40,24 @@ type Server struct {
 }
 
 type workerSession struct {
-	id          string
-	traceID     string
-	ctl         *sessionController
-	owner       *serverConn
-	cancelOpen  context.CancelFunc
+	id         string
+	traceID    string
+	ctl        *sessionController
+	owner      *serverConn
+	cancelOpen context.CancelFunc
 	// openingDone is closed after an asynchronous open has either published ctl or
 	// completely reclaimed a late-started browser. Close paths wait for it so Console
 	// never releases quota before process-tree cleanup has actually finished.
-	openingDone chan struct{}
+	openingDone  chan struct{}
+	closing      bool
+	cleanupMu    sync.Mutex
+	retryCleanup func() error
+	retryAfter   time.Time // protected by Server.mu
 }
 
 type ipcWritePacket struct {
-	body []byte
+	body    []byte
+	written chan struct{}
 }
 
 // serverConn is one persistent multiplexed Console <-> Worker management connection.
@@ -93,7 +98,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := validatePrivateDir(s.loaded.Worker.WorkDir); err != nil {
 		return fmt.Errorf("工作目录安全校验失败 %s: %w", s.loaded.Worker.WorkDir, err)
 	}
-	cleanupStaleSessionDirs(s.loaded.Worker.WorkDir)
+	if err := cleanupStaleSessionDirs(s.loaded.Worker.WorkDir); err != nil {
+		return fmt.Errorf("启动清理会话目录失败: %w", err)
+	}
 
 	sockPath := s.loaded.Site.Policy.Socket
 	parent := filepath.Dir(sockPath)
@@ -196,25 +203,20 @@ func validatePrivateDir(dir string) error {
 
 // cleanupStaleSessionDirs removes only session-owned ws_* directories left in workDir
 // by a prior abnormal worker crash, never touching unrelated files (§5.4).
-func cleanupStaleSessionDirs(workDir string) {
+func cleanupStaleSessionDirs(workDir string) error {
 	entries, err := os.ReadDir(workDir)
 	if err != nil {
-		return
+		return err
 	}
 	for _, ent := range entries {
-		name := ent.Name()
-		if !strings.HasPrefix(name, "ws_") {
+		if !strings.HasPrefix(ent.Name(), "ws_") || !ent.IsDir() {
 			continue
 		}
-		target := filepath.Join(workDir, name)
-		st, err := os.Lstat(target)
-		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			continue
-		}
-		if err := os.RemoveAll(target); err != nil {
-			log.Printf("[mooncell-browser] 启动清理过期会话目录失败（已隔离）: %v", err)
+		if err := os.RemoveAll(filepath.Join(workDir, ent.Name())); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (s *Server) handleConn(serverCtx context.Context, conn *net.UnixConn) {
@@ -254,19 +256,19 @@ func (s *Server) handleConn(serverCtx context.Context, conn *net.UnixConn) {
 		}
 		var env browserproto.IPCEnvelope
 		if err := browserproto.DecodeStrictJSON(raw, &env); err != nil {
-			sc.sendError("", browserproto.IPCEvent, browserproto.CodeProtocolMismatch, "非法 IPC 消息")
+			sc.sendFinalError("", browserproto.IPCEvent, browserproto.CodeProtocolMismatch, "非法 IPC 消息")
 			return
 		}
 		if wasFirst && env.Kind != browserproto.IPCHello && env.Kind != browserproto.IPCCheck {
-			sc.sendError(env.RequestID, env.Kind, browserproto.CodeProtocolMismatch, "首帧必须是 hello/check 握手")
+			sc.sendFinalError(env.RequestID, env.Kind, browserproto.CodeProtocolMismatch, "首帧必须是 hello/check 握手")
 			return
 		}
 		if env.ProtocolVersion != browserproto.ProtocolVersion {
-			sc.sendError(env.RequestID, env.Kind, browserproto.CodeProtocolMismatch, "协议版本不匹配")
+			sc.sendFinalError(env.RequestID, env.Kind, browserproto.CodeProtocolMismatch, "协议版本不匹配")
 			return
 		}
 		if env.SiteID != s.loaded.Site.Policy.ID || env.PolicyDigest != s.loaded.Site.PolicyDigest {
-			sc.sendError(env.RequestID, env.Kind, browserproto.CodePolicyMismatch, "站点标识或策略摘要不匹配")
+			sc.sendFinalError(env.RequestID, env.Kind, browserproto.CodePolicyMismatch, "站点标识或策略摘要不匹配")
 			return
 		}
 		if wasFirst {
@@ -294,6 +296,23 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 		sc.sendError(env.RequestID, env.Kind, code, msg)
 	}
 
+	// Keep state-changing CDP calls in receive order. Dialog replies, frame acks
+	// and cancellation must remain able to unblock a slow operation.
+	serial := func(ctl *sessionController, fn func()) {
+		select {
+		case ctl.controls <- fn:
+		case <-ctl.closeCh:
+			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话已关闭")
+		default:
+			respondErr(browserproto.CodeRuntimeUnavailable, "会话操作队列已满")
+		}
+	}
+	commandError := func(err error, code string) {
+		if errors.Is(err, errStaleEpoch) {
+			code = browserproto.CodeStaleEpoch
+		}
+		respondErr(code, sanitizeWorkerError(err, s.loaded))
+	}
 	switch env.Kind {
 	case browserproto.IPCHello, browserproto.IPCCheck:
 		s.mu.Lock()
@@ -321,7 +340,15 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 			respondErr(browserproto.CodeInvalidRequest, "workerSessionId 不一致")
 			return
 		}
-		openCtx, cancelOpen := context.WithTimeout(serverCtx, 15*time.Second)
+		timeout := req.StartupTimeoutSeconds
+		if timeout == 0 {
+			timeout = 15
+		}
+		if timeout < 3 || timeout > 120 {
+			respondErr(browserproto.CodeInvalidRequest, "启动超时越界")
+			return
+		}
+		openCtx, cancelOpen := context.WithTimeout(serverCtx, time.Duration(timeout)*time.Second)
 		s.mu.Lock()
 		if _, duplicate := s.sessions[req.WorkerSessionID]; duplicate {
 			s.mu.Unlock()
@@ -354,7 +381,7 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 
 			s.mu.Lock()
 			current, stillPresent := s.sessions[req.WorkerSessionID]
-			ownerValid := stillPresent && current == placeholder && !sc.isClosed()
+			ownerValid := stillPresent && current == placeholder && !placeholder.closing && !sc.isClosed()
 			if err == nil && ownerValid {
 				current.ctl = ctl
 				if s.browserVersion == "" {
@@ -365,15 +392,28 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 				respond(result)
 				return
 			}
-			if stillPresent && current == placeholder {
+			placeholder.closing = true
+			placeholder.ctl = ctl
+			s.mu.Unlock()
+
+			var closeErr error
+			var pending *pendingLaunchCleanup
+			if errors.As(err, &pending) {
+				placeholder.retryCleanup = pending.retry
+				closeErr = pending
+			} else if ctl != nil {
+				closeErr = ctl.Close("会话启动期间连接关闭")
+			}
+			s.mu.Lock()
+			if closeErr != nil {
+				placeholder.retryAfter = time.Now().Add(30 * time.Second)
+			}
+			if closeErr == nil && s.sessions[req.WorkerSessionID] == placeholder {
 				delete(s.sessions, req.WorkerSessionID)
 			}
 			s.mu.Unlock()
-
-			if ctl != nil {
-				if closeErr := ctl.Close("会话启动期间连接关闭"); closeErr != nil {
-					log.Printf("[mooncell-browser] 启动竞态回收存在残留风险 workerSession=%s: %v", req.WorkerSessionID, closeErr)
-				}
+			if closeErr != nil {
+				log.Printf("[mooncell-browser] 启动回收失败 workerSession=%s: %v", req.WorkerSessionID, closeErr)
 			}
 			if err != nil {
 				respondErr(browserproto.CodeRuntimeUnavailable, sanitizeWorkerError(err, s.loaded))
@@ -399,7 +439,7 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 		if ctl := s.controllerForConn(env.WorkerSessionID, sc); ctl == nil {
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
 		} else if err := ctl.handleInput(p); err != nil {
-			respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+			commandError(err, browserproto.CodeInvalidRequest)
 		} else {
 			respond(nil)
 		}
@@ -417,13 +457,13 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 		}
 		// Dispatch blocking CDP operations off the mux read loop so JS dialogs or slow tabs
 		// cannot head-of-line block IPCDialogResponse or other sessions on the same connection.
-		go func() {
+		serial(ctl, func() {
 			if err := ctl.handleNavigate(p); err != nil {
-				respondErr(browserproto.CodeNavigationDenied, sanitizeWorkerError(err, s.loaded))
+				commandError(err, browserproto.CodeNavigationDenied)
 			} else {
 				respond(nil)
 			}
-		}()
+		})
 
 	case browserproto.IPCTab:
 		var p browserproto.TabControlPayload
@@ -436,13 +476,13 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
 			return
 		}
-		go func() {
+		serial(ctl, func() {
 			if err := ctl.handleTab(p); err != nil {
-				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+				commandError(err, browserproto.CodeInvalidRequest)
 			} else {
 				respond(nil)
 			}
-		}()
+		})
 
 	case browserproto.IPCResize:
 		var p browserproto.ResizePayload
@@ -455,13 +495,13 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
 			return
 		}
-		go func() {
+		serial(ctl, func() {
 			if err := ctl.handleResize(p); err != nil {
-				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+				commandError(err, browserproto.CodeInvalidRequest)
 			} else {
 				respond(nil)
 			}
-		}()
+		})
 
 	case browserproto.IPCDialogResponse:
 		var p browserproto.DialogResponsePayload
@@ -476,7 +516,7 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 		}
 		go func() {
 			if err := ctl.handleDialogResponse(p); err != nil {
-				respondErr(browserproto.CodeInvalidRequest, sanitizeWorkerError(err, s.loaded))
+				commandError(err, browserproto.CodeInvalidRequest)
 			} else {
 				respond(nil)
 			}
@@ -504,10 +544,10 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 			respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
 			return
 		}
-		go func() {
-			_ = ctl.handleTab(browserproto.TabControlPayload{Action: map[bool]string{true: "pauseStream", false: "resumeStream"}[p.Paused]})
+		serial(ctl, func() {
+			ctl.setStreamPaused(p.Paused)
 			respond(nil)
-		}()
+		})
 
 	case browserproto.IPCContinue:
 		var p browserproto.ContinuePayload
@@ -535,7 +575,14 @@ func (s *Server) handleIPCMessage(serverCtx context.Context, sc *serverConn, env
 	case browserproto.IPCClose:
 		// Only the owning management connection may close a session.
 		go func() {
-			s.closeSessionForOwner(env.WorkerSessionID, sc)
+			if err := s.closeSessionForOwner(env.WorkerSessionID, sc); err != nil {
+				if errors.Is(err, errSessionOwner) {
+					respondErr(browserproto.CodeSessionNotFound, "远程浏览器会话不存在")
+					return
+				}
+				respondErr(browserproto.CodeCleanupPending, "浏览器会话回收未确认")
+				return
+			}
 			respond(nil)
 		}()
 
@@ -697,6 +744,9 @@ func (c *serverConn) writeLoop() {
 
 func (c *serverConn) writePacket(p ipcWritePacket) bool {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if p.written != nil {
+		defer close(p.written)
+	}
 	if err := browserproto.WriteLengthPrefixed(c.conn, p.body, browserproto.MaxIPCMessageBytes); err != nil {
 		c.close()
 		return false
@@ -776,6 +826,34 @@ func (c *serverConn) sendResponse(requestID string, kind browserproto.IPCKind, w
 }
 
 func (c *serverConn) sendError(requestID string, kind browserproto.IPCKind, code, msg string) {
+	if b := c.errorPacket(requestID, kind, code, msg); b != nil {
+		c.enqueue(b, true)
+	}
+}
+
+func (c *serverConn) sendFinalError(requestID string, kind browserproto.IPCKind, code, msg string) {
+	b := c.errorPacket(requestID, kind, code, msg)
+	if b == nil {
+		return
+	}
+	written := make(chan struct{})
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case c.highCh <- ipcWritePacket{body: b, written: written}:
+	case <-c.done:
+		return
+	case <-timer.C:
+		return
+	}
+	select {
+	case <-written:
+	case <-c.done:
+	case <-timer.C:
+	}
+}
+
+func (c *serverConn) errorPacket(requestID string, kind browserproto.IPCKind, code, msg string) []byte {
 	if kind == "" {
 		kind = browserproto.IPCEvent
 	}
@@ -791,9 +869,7 @@ func (c *serverConn) sendError(requestID string, kind browserproto.IPCKind, code
 			Retryable: false,
 		},
 	})
-	if body != nil {
-		c.enqueue(body, true)
-	}
+	return body
 }
 
 // SendSessionEvent implements SessionEventSink for control events.
@@ -841,46 +917,76 @@ func (c *serverConn) SessionEnded(workerSessionID, reason string) {
 func (s *Server) controllerForConn(workerSessionID string, owner *serverConn) *sessionController {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if sess := s.sessions[workerSessionID]; sess != nil && sess.owner == owner {
+	if sess := s.sessions[workerSessionID]; sess != nil && !sess.closing && sess.owner == owner {
 		return sess.ctl
 	}
 	return nil
 }
 
 func (s *Server) closeSession(workerSessionID string) {
-	s.closeSessionForOwner(workerSessionID, nil)
+	if err := s.closeSessionForOwner(workerSessionID, nil); err != nil {
+		log.Printf("[mooncell-browser] 会话回收失败 workerSession=%s: %v", workerSessionID, err)
+	}
 }
 
-func (s *Server) closeSessionForOwner(workerSessionID string, owner *serverConn) {
+var errSessionOwner = errors.New("会话归属不匹配")
+
+func (s *Server) closeSessionForOwner(workerSessionID string, owner *serverConn) error {
 	s.mu.Lock()
-	sess, ok := s.sessions[workerSessionID]
-	if ok && owner != nil && sess != nil && sess.owner != owner {
+	sess := s.sessions[workerSessionID]
+	if sess == nil {
 		s.mu.Unlock()
-		return
+		return nil
 	}
-	if ok {
-		delete(s.sessions, workerSessionID)
+	if owner != nil && sess.owner != owner {
+		s.mu.Unlock()
+		return errSessionOwner
 	}
+	sess.closing = true
+	sess.retryAfter = time.Time{}
 	s.mu.Unlock()
-	if !ok || sess == nil {
-		return
-	}
+	defer func() {
+		s.mu.Lock()
+		if s.sessions[workerSessionID] == sess {
+			sess.retryAfter = time.Now().Add(30 * time.Second)
+		}
+		s.mu.Unlock()
+	}()
 	if sess.cancelOpen != nil {
 		sess.cancelOpen()
 	}
-	if sess.ctl == nil {
-		if sess.openingDone != nil {
-			select {
-			case <-sess.openingDone:
-			case <-time.After(30 * time.Second):
-				log.Printf("[mooncell-browser] 等待启动中的会话退出超时 workerSession=%s", workerSessionID)
-			}
+	if sess.openingDone != nil {
+		select {
+		case <-sess.openingDone:
+		case <-time.After(30 * time.Second):
+			return errors.New("等待启动中的会话退出超时")
 		}
-		return
 	}
-	if err := sess.ctl.Close("会话关闭"); err != nil {
-		log.Printf("[mooncell-browser] 会话回收存在残留风险 workerSession=%s: %v", workerSessionID, err)
+
+	// Concurrent owner/disconnect/lease closes must observe the same cleanup.
+	sess.cleanupMu.Lock()
+	defer sess.cleanupMu.Unlock()
+	s.mu.Lock()
+	current := s.sessions[workerSessionID] == sess
+	s.mu.Unlock()
+	if !current {
+		return nil
 	}
+	if sess.retryCleanup != nil {
+		if err := sess.retryCleanup(); err != nil {
+			return err
+		}
+	} else if sess.ctl != nil {
+		if err := sess.ctl.Close("会话关闭"); err != nil {
+			sess.retryCleanup = sess.ctl.browser.verifyCleanup
+			log.Printf("[mooncell-browser] 会话回收未确认 workerSession=%s: %v", workerSessionID, err)
+			return err
+		}
+	}
+	s.mu.Lock()
+	delete(s.sessions, workerSessionID)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Server) closeSessionsForConn(owner *serverConn) {
@@ -904,12 +1010,31 @@ func (s *Server) closeExpiredLeases(now time.Time) {
 		ctl *sessionController
 	}
 	expired := make([]expiredEntry, 0)
+	var live []*sessionController
+	var retries []string
 	for id, sess := range s.sessions {
+		if sess.closing {
+			if !sess.retryAfter.IsZero() && !now.Before(sess.retryAfter) {
+				retries = append(retries, id)
+			}
+			continue
+		}
 		if sess.ctl != nil && sess.ctl.leaseExpired(now) {
 			expired = append(expired, expiredEntry{id: id, ctl: sess.ctl})
+		} else if sess.ctl != nil {
+			live = append(live, sess.ctl)
 		}
 	}
 	s.mu.Unlock()
+	for _, id := range retries {
+		s.closeSession(id)
+	}
+	for _, ctl := range live {
+		if ctl.frameGate != nil {
+			ctl.sendFrame(ctl.frameGate.retryExpired(now))
+		}
+		ctl.expireTransfers(now)
+	}
 	for _, entry := range expired {
 		log.Printf("[mooncell-browser] 租约到期回收会话 %s", entry.id)
 		entry.ctl.emitClosed("会话租约已到期")

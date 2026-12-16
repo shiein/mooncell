@@ -67,7 +67,7 @@ type WorkerClient interface {
 	CloseSession(ctx context.Context, site *CompiledSite, workerSessionID string) error
 
 	// SubscribeSession subscribes to asynchronous events/frames for one worker session.
-	// The returned cancel function also stops the client's lease heartbeat.
+	// The returned cancel function unregisters this subscriber.
 	SubscribeSession(ctx context.Context, site *CompiledSite, workerSessionID string) (<-chan WorkerEvent, func(), error)
 
 	// Close shuts down pooled management connections.
@@ -90,10 +90,10 @@ type muxResponse struct {
 }
 
 type siteMuxConn struct {
-	site         *CompiledSite
-	conn         *net.UnixConn
-	highCh       chan []byte
-	lowCh        chan []byte
+	site   *CompiledSite
+	conn   *net.UnixConn
+	highCh chan []byte
+
 	done         chan struct{}
 	onDisconnect func()
 
@@ -207,7 +207,7 @@ func (c *UnixWorkerClient) dialAndHandshake(ctx context.Context, site *CompiledS
 	}
 	if env.Error != nil {
 		_ = uconn.Close()
-		return nil, browserproto.HelloPayload{}, fmt.Errorf("%s: %s", env.Error.Code, env.Error.Message)
+		return nil, browserproto.HelloPayload{}, env.Error
 	}
 	var hello browserproto.HelloPayload
 	if err := browserproto.DecodeStrictJSON(env.Payload, &hello); err != nil {
@@ -284,10 +284,10 @@ func (c *UnixWorkerClient) handleMuxClosed(siteID string, closedMux *siteMuxConn
 
 func newSiteMuxConn(site *CompiledSite, conn *net.UnixConn, onDisconnect func()) *siteMuxConn {
 	return &siteMuxConn{
-		site:         site,
-		conn:         conn,
-		highCh:       make(chan []byte, 256),
-		lowCh:        make(chan []byte, 8),
+		site:   site,
+		conn:   conn,
+		highCh: make(chan []byte, 256),
+
 		done:         make(chan struct{}),
 		onDisconnect: onDisconnect,
 		pending:      make(map[string]chan muxResponse),
@@ -373,18 +373,6 @@ func (m *siteMuxConn) writeLoop() {
 			if !m.writePacket(body) {
 				return
 			}
-			continue
-		default:
-		}
-		select {
-		case body := <-m.highCh:
-			if !m.writePacket(body) {
-				return
-			}
-		case body := <-m.lowCh:
-			if !m.writePacket(body) {
-				return
-			}
 		case <-m.done:
 			return
 		}
@@ -400,7 +388,7 @@ func (m *siteMuxConn) writePacket(body []byte) bool {
 	return true
 }
 
-func (m *siteMuxConn) enqueue(body []byte, high bool) error {
+func (m *siteMuxConn) enqueue(body []byte) error {
 	m.mu.Lock()
 	closed := m.closed
 	err := m.closeErr
@@ -408,12 +396,8 @@ func (m *siteMuxConn) enqueue(body []byte, high bool) error {
 	if closed {
 		return err
 	}
-	ch := m.lowCh
-	if high {
-		ch = m.highCh
-	}
 	select {
-	case ch <- body:
+	case m.highCh <- body:
 		return nil
 	case <-m.done:
 		return errors.New("worker management connection closed")
@@ -549,7 +533,7 @@ func (m *siteMuxConn) call(ctx context.Context, kind browserproto.IPCKind, worke
 	}
 	m.pending[requestID] = respCh
 	m.mu.Unlock()
-	if err := m.enqueue(envBytes, kind != browserproto.IPCFrame); err != nil {
+	if err := m.enqueue(envBytes); err != nil {
 		m.mu.Lock()
 		delete(m.pending, requestID)
 		m.mu.Unlock()
@@ -561,7 +545,7 @@ func (m *siteMuxConn) call(ctx context.Context, kind browserproto.IPCKind, worke
 			return nil, resp.err
 		}
 		if resp.env.Error != nil {
-			return nil, fmt.Errorf("%s: %s", resp.env.Error.Code, resp.env.Error.Message)
+			return nil, resp.env.Error
 		}
 		return resp.env.Payload, nil
 	case <-ctx.Done():
@@ -600,11 +584,17 @@ func (c *UnixWorkerClient) ProbeSite(ctx context.Context, site *CompiledSite) Si
 	return st
 }
 
+// openNotSentError is only used before any IPCOpen could have reached a
+// worker. Timeouts after dispatch still require explicit cleanup confirmation.
+type openNotSentError struct{ error }
+
+func (e openNotSentError) Unwrap() error { return e.error }
+
 // OpenSession sends IPCOpen over the site's persistent multiplexed connection.
 func (c *UnixWorkerClient) OpenSession(ctx context.Context, site *CompiledSite, req browserproto.OpenSessionPayload) (browserproto.OpenSessionResultPayload, error) {
 	mux, err := c.connForSite(ctx, site)
 	if err != nil {
-		return browserproto.OpenSessionResultPayload{}, err
+		return browserproto.OpenSessionResultPayload{}, openNotSentError{err}
 	}
 	raw, err := mux.call(ctx, browserproto.IPCOpen, req.WorkerSessionID, req)
 	if err != nil {
@@ -653,7 +643,7 @@ func (c *UnixWorkerClient) CloseSession(ctx context.Context, site *CompiledSite,
 	return err
 }
 
-// SubscribeSession subscribes to events/frames and starts a lightweight lease heartbeat.
+// SubscribeSession subscribes to events/frames without renewing idle time.
 func (c *UnixWorkerClient) SubscribeSession(ctx context.Context, site *CompiledSite, workerSessionID string) (<-chan WorkerEvent, func(), error) {
 	mux, err := c.connForSite(ctx, site)
 	if err != nil {
@@ -673,9 +663,8 @@ func (c *UnixWorkerClient) SubscribeSession(ctx context.Context, site *CompiledS
 	mux.subs[workerSessionID][subID] = ch
 	mux.mu.Unlock()
 
-	leaseCtx, leaseCancel := context.WithCancel(context.Background())
 	cancel := func() {
-		leaseCancel()
+
 		mux.eventMu.Lock()
 		mux.mu.Lock()
 		var chToClose chan WorkerEvent
@@ -694,25 +683,6 @@ func (c *UnixWorkerClient) SubscribeSession(ctx context.Context, site *CompiledS
 		}
 		mux.eventMu.Unlock()
 	}
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-leaseCtx.Done():
-				return
-			case <-mux.done:
-				return
-			case <-ticker.C:
-				callCtx, cancelCall := context.WithTimeout(context.Background(), 2*time.Second)
-				_, err := mux.call(callCtx, browserproto.IPCLeaseRenew, workerSessionID, nil)
-				cancelCall()
-				if err != nil && classifyWorkerError(err) == browserproto.CodeSessionNotFound {
-					return
-				}
-			}
-		}
-	}()
 	return ch, cancel, nil
 }
 
@@ -732,6 +702,10 @@ func (c *UnixWorkerClient) Close() error {
 func classifyWorkerError(err error) string {
 	if err == nil {
 		return ""
+	}
+	var rpc *browserproto.ErrorPayload
+	if errors.As(err, &rpc) {
+		return rpc.Code
 	}
 	msg := err.Error()
 	for _, code := range []string{

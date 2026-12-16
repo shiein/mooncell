@@ -1,10 +1,12 @@
 package remotebrowser
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -33,12 +35,12 @@ const (
 )
 
 type wsOutboundFrame struct {
-	typ  websocket.MessageType
-	data []byte
+	written chan struct{}
+	typ     websocket.MessageType
+	data    []byte
 }
 
 type wsTokenBucket struct {
-	mu     sync.Mutex
 	rate   float64
 	burst  float64
 	tokens float64
@@ -54,8 +56,6 @@ func (b *wsTokenBucket) allow() bool {
 		return true
 	}
 	now := time.Now()
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	elapsed := now.Sub(b.last).Seconds()
 	if elapsed > 0 {
 		b.tokens += elapsed * b.rate
@@ -104,6 +104,21 @@ func (t *loginTouchThrottle) trigger() {
 		}()
 		fn(leaseID)
 	}()
+}
+
+// Throttle both lease writes together. Passive subscriptions never renew either lease.
+func (s *Service) activityToucher(p Principal, site *CompiledSite, snap SessionSnapshot) *loginTouchThrottle {
+	return &loginTouchThrottle{leaseID: p.LeaseID, fn: func(id string) {
+		if !s.sessions.IsCurrentController(snap.ID, snap.ControllerID) || s.sessions.IdleWarningPending(snap.ID) {
+			return
+		}
+		if err := s.callWorkerSession(context.Background(), site, snap.WorkerSessionID, browserproto.IPCLeaseRenew, nil, 2*time.Second); err != nil {
+			log.Printf("[remote-browser] Worker 续期未确认 traceId=%s: %v", snap.TraceID, err)
+		}
+		if s.touchSession != nil {
+			s.touchSession(id)
+		}
+	}}
 }
 
 // handleSessionStream upgrades GET /api/remote-browser/sessions/{id}/stream to WSS
@@ -266,10 +281,22 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	enqueueControl := func(evt browserproto.ServerEvent) bool {
 		data, merr := marshalStreamEvent(evt)
 		if merr != nil {
+			cancelStream()
 			return false
 		}
+		var written chan struct{}
+		if evt.Type == browserproto.EvtError {
+			written = make(chan struct{})
+		}
 		select {
-		case highCh <- wsOutboundFrame{typ: websocket.MessageText, data: data}:
+		case highCh <- wsOutboundFrame{typ: websocket.MessageText, data: data, written: written}:
+			if written != nil {
+				select {
+				case <-written:
+				case <-streamCtx.Done():
+					return false
+				}
+			}
 			return true
 		default:
 			cancelStream()
@@ -315,6 +342,32 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
+	// Replay as ordinary, bounded events before live updates. A single ready
+	// frame containing the entire transfer list could exceed the WS limit.
+	replay := func(ev browserproto.ServerEvent) bool {
+		ev.Replay = true
+		ev.SessionID, ev.SiteID = snap.ID, snap.SiteID
+		data, err := marshalStreamEvent(ev)
+		if err != nil {
+			return false
+		}
+		select {
+		case highCh <- wsOutboundFrame{typ: websocket.MessageText, data: data}:
+			return true
+		case <-streamCtx.Done():
+			return false
+		}
+	}
+	for _, d := range syncPayload.Dialogs {
+		if !replay(browserproto.ServerEvent{Type: browserproto.EvtDialog, Dialog: &d}) {
+			return
+		}
+	}
+	for _, tr := range syncPayload.Transfers {
+		if !replay(browserproto.ServerEvent{Type: browserproto.EvtTransfer, Transfer: &tr}) {
+			return
+		}
+	}
 	// A warning already issued before a disconnect must be visible again on reconnect.
 	// New warnings arrive through the controller callback and are pumped independently
 	// of worker events so they cannot be starved by browser traffic.
@@ -351,14 +404,40 @@ func (s *Service) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 		browserproto.MsgClipboardPaste: newWSTokenBucket(4, 2),
 		browserproto.MsgCancelTransfer: newWSTokenBucket(8, 4),
 	}
-	toucher := &loginTouchThrottle{leaseID: p.LeaseID, fn: s.touchSession}
+	toucher := s.activityToucher(p, site, snap)
 	rateViolations := 0
 
-	for {
-		typ, data, readErr := conn.Read(streamCtx)
-		if readErr != nil {
-			return
+	// coder/websocket delivers pongs only during Read. Keep one bounded reader
+	// running even when ordered command processing waits for a slow Worker.
+	type incoming struct {
+		typ  websocket.MessageType
+		data []byte
+	}
+	input := make(chan incoming, 128)
+	go func() {
+		defer cancelStream()
+		for {
+			typ, data, err := conn.Read(streamCtx)
+			if err != nil {
+				return
+			}
+			select {
+			case input <- incoming{typ, data}:
+			case <-streamCtx.Done():
+				return
+			default:
+				return
+			}
 		}
+	}()
+	for {
+		var packet incoming
+		select {
+		case <-streamCtx.Done():
+			return
+		case packet = <-input:
+		}
+		typ, data := packet.typ, packet.data
 		if typ != websocket.MessageText {
 			enqueueControl(streamErrorEvent(snap, browserproto.ErrorPayload{
 				Code: browserproto.CodeInvalidRequest, Message: "客户端不得发送二进制控制消息",
@@ -463,6 +542,9 @@ func streamWriter(ctx context.Context, cancel context.CancelFunc, conn *websocke
 	highCh, lowCh <-chan wsOutboundFrame, closeReasonCh <-chan string, snap SessionSnapshot, done chan<- struct{}) {
 	defer close(done)
 	writePacket := func(pkt wsOutboundFrame) bool {
+		if pkt.written != nil {
+			defer close(pkt.written)
+		}
 		wctx, wcancel := context.WithTimeout(ctx, streamWriteTimeout)
 		err := conn.Write(wctx, pkt.typ, pkt.data)
 		wcancel()
@@ -604,15 +686,20 @@ func (s *Service) pumpWorkerEvents(ctx context.Context, cancel context.CancelFun
 			// Always overwrite SessionID/SiteID from Console's authoritative session snapshot.
 			evt.SessionID = snap.ID
 			evt.SiteID = snap.SiteID
-			if !enqueueControl(evt) {
-				return
-			}
 			if evt.Type == browserproto.EvtClosed {
 				reason := evt.Reason
 				if reason == "" {
 					reason = "浏览器会话已结束"
 				}
-				go s.closeSessionAfterWorkerEnded(snap.ID, reason)
+				// MarkClosing is the only producer of the terminal event.
+				if closing, ok := s.sessions.MarkClosing(snap.ID, reason); ok {
+					go s.finalizeSessionClose(closing, "远端会话已结束")
+				}
+				return
+			}
+			if !enqueueControl(evt) {
+				cancel()
+				return
 			}
 		}
 	}
@@ -625,10 +712,13 @@ func (s *Service) closeSessionAfterWorkerEnded(sessionID, reason string) {
 }
 
 func marshalStreamEvent(evt browserproto.ServerEvent) ([]byte, error) {
-	data, err := json.Marshal(evt)
-	if err != nil {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(evt); err != nil {
 		return nil, err
 	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(data) > browserproto.MaxControlMessageBytes {
 		return nil, fmt.Errorf("control event %d exceeds %d bytes", len(data), browserproto.MaxControlMessageBytes)
 	}
@@ -654,6 +744,10 @@ func isWorkerSessionGoneError(err error) bool {
 func streamErrorPayload(err error) browserproto.ErrorPayload {
 	if err == nil {
 		return browserproto.ErrorPayload{Code: browserproto.CodeInternalError, Message: "未知错误", Retryable: true}
+	}
+	var rpc *browserproto.ErrorPayload
+	if errors.As(err, &rpc) {
+		return *rpc
 	}
 	if errors.Is(err, errIdleWarningPending) {
 		return browserproto.ErrorPayload{Code: browserproto.CodeInvalidRequest, Message: err.Error(), Retryable: false}
@@ -691,8 +785,8 @@ func streamErrorPayload(err error) browserproto.ErrorPayload {
 		strings.Contains(msg, "会话空闲时间已到期") ||
 		strings.Contains(msg, "断线保留时间已到期"):
 		return browserproto.ErrorPayload{Code: browserproto.CodeSessionNotFound, Message: msg, Retryable: false}
-	case strings.Contains(lower, "空") || strings.Contains(lower, "非法") || strings.Contains(lower, "invalid") ||
-		strings.Contains(lower, "不支持") || strings.Contains(lower, "缺失") || strings.Contains(lower, "超") ||
+	case strings.Contains(lower, "非法") || strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "不支持") || strings.Contains(lower, "缺失") || strings.Contains(lower, "超过") || strings.Contains(lower, "超出") ||
 		strings.Contains(lower, "有限") || strings.Contains(lower, "越界") || strings.Contains(lower, "过长") ||
 		strings.Contains(lower, "未知") || strings.Contains(lower, "为空") || strings.Contains(lower, "不能") ||
 		strings.Contains(msg, "空闲提醒"):

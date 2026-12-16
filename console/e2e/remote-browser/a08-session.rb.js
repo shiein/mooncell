@@ -106,3 +106,34 @@ test('A08: 并发控制端不抢占，短线可恢复，超过重连窗口后回
   await expect(probePage.getByRole('button', { name: '启动会话' })).toBeVisible();
   await probePage.close();
 });
+
+
+test('A08: 离开工作台后迟到的创建响应不能接管控制端', async ({ page }) => {
+  await login(page);
+  await openWorkspace(page);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let created;
+  const ready = new Promise((resolve) => { created = resolve; });
+  await page.route('**/api/remote-browser/sessions', async (route) => {
+    const response = await route.fetch();
+    created(response.status());
+    await gate;
+    await route.fulfill({ response });
+  });
+  const streams = [];
+  page.on('websocket', (ws) => {
+    if (ws.url().includes('/api/remote-browser/sessions/')) streams.push(ws.url());
+  });
+  await page.getByRole('button', { name: '启动会话' }).click();
+  expect(await ready).toBe(201);
+  await page.goto('/#/');
+  await expect(page.getByRole('navigation')).toBeVisible();
+  const received = page.waitForResponse('**/api/remote-browser/sessions');
+  release();
+  await (await received).finished();
+  await openWorkspace(page);
+  await waitCanvasReady(page);
+  expect(streams).toHaveLength(1);
+  await endWorkspaceSession(page);
+});

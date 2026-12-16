@@ -68,4 +68,7 @@ test('A02/A06: 单站点离线按站点诊断，创建失败不伪装 ready 且�
 
   const current = await page.request.get('/api/remote-browser/sessions/current?siteId=broken');
   expect(current.status()).toBe(204);
+  const after = await page.request.get('/api/remote-browser/status');
+  const offline = (await after.json()).sites.find((s) => s.siteId === 'broken');
+  expect(offline.sessions).toBe(0);
 });

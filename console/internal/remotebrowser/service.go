@@ -222,6 +222,11 @@ func (s *Service) sweepInMemory() {
 		reason := ""
 		auditResult := ""
 		switch {
+		case snap.State == StateClosing:
+			if snap.CleanupRetryAt.IsZero() || now.Before(snap.CleanupRetryAt) {
+				continue
+			}
+			reason, auditResult = "cleanup_retry", "重试会话回收"
 		case !now.Before(snap.IdleDeadline):
 			reason = "idle_expired"
 			auditResult = "空闲到期回收"
@@ -249,6 +254,8 @@ func (s *Service) sweepAuthorization() {
 		reason := ""
 		auditResult := ""
 		switch {
+		case snap.State == StateClosing:
+			continue
 		case s.sessionValidator != nil && !s.sessionValidator(snap.LeaseID):
 			reason = "login_invalidated"
 			auditResult = "登录会话失效回收"
@@ -372,7 +379,7 @@ func (s *Service) InvalidateUserSite(userID int64, siteID string) {
 	}
 }
 
-func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) {
+func (s *Service) closeWorkerSession(snap SessionSnapshot) error {
 	// If OpenSession was in flight when MarkClosing won, wait for it to return before sending
 	// CloseSession and releasing quota so Worker cannot open an orphan Chromium after IPCClose.
 	if snap.OpeningDone != nil {
@@ -382,15 +389,34 @@ func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) {
 		}
 		select {
 		case <-snap.OpeningDone:
+			if _, owned := s.sessions.GetForLogin(Principal{UserID: snap.UserID, LeaseID: snap.LeaseID}, snap.ID); !owned {
+				return nil // Connection failed before IPCOpen was sent.
+			}
 		case <-time.After(waitDur):
+			return errors.New("等待会话启动退出超时")
 		}
 	}
-	if site, ok := s.catalog.Get(snap.SiteID); ok && s.worker != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_ = s.worker.CloseSession(ctx, site, snap.WorkerSessionID)
-		cancel()
+	site, ok := s.catalog.Get(snap.SiteID)
+	if !ok || s.worker == nil {
+		return errors.New("浏览器服务不可用")
 	}
-	s.sessions.Release(snap.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.worker.CloseSession(ctx, site, snap.WorkerSessionID)
+}
+
+func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) error {
+	closeErr := s.closeWorkerSession(snap)
+	if closeErr != nil {
+		reason += "，回收未确认，保留名额等待重试"
+		log.Printf("[remote-browser] 回收未确认 traceId=%s: %v", snap.TraceID, closeErr)
+		s.sessions.RetryCleanup(snap.ID)
+		if snap.CleanupAttempts > 0 {
+			return closeErr
+		}
+	} else {
+		s.sessions.Release(snap.ID)
+	}
 	if err := WriteAudit(s.db, AuditEntry{
 		User:    snap.Username,
 		Action:  "远程浏览器·结束会话",
@@ -400,6 +426,7 @@ func (s *Service) finalizeSessionClose(snap SessionSnapshot, reason string) {
 	}); err != nil {
 		log.Printf("[remote-browser] 关闭审计写入失败 traceId=%s: %v", snap.TraceID, err)
 	}
+	return closeErr
 }
 
 // RegisterRoutes mounts the §6 /api/remote-browser/* endpoints ONLY when enabled.
@@ -477,6 +504,7 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type siteDTO struct {
+		Status       *SiteStatus               `json:"status,omitempty"`
 		ID           string                    `json:"id"`
 		Name         string                    `json:"name"`
 		HomeURL      string                    `json:"homeUrl"`
@@ -487,6 +515,10 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 
 	all := s.catalog.List()
 	items := make([]siteDTO, 0, len(all))
+	var counts map[string]int
+	if p.IsAdmin() {
+		counts = s.sessions.CountBySite()
+	}
 	for _, site := range all {
 		if !p.IsAdmin() {
 			digest, has := allowed[site.Policy.ID]
@@ -497,7 +529,12 @@ func (s *Service) handleListSites(w http.ResponseWriter, r *http.Request) {
 		probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		st := s.worker.ProbeSite(probeCtx, site)
 		cancel()
-		items = append(items, siteDTO{
+		var status *SiteStatus
+		if p.IsAdmin() {
+			st.Sessions = counts[site.Policy.ID]
+			status = &st
+		}
+		items = append(items, siteDTO{Status: status,
 			ID:           site.Policy.ID,
 			Name:         site.Policy.Name,
 			HomeURL:      SanitizeDisplayURL(site.HomeURL),
@@ -624,6 +661,18 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	site, _ := s.catalog.Get(body.SiteID)
 	s.sweepInMemory()
 
+	// An explicit new start after a worker restart need not wait for the
+	// next sweep. Reconfirm the old session before trying to reserve its slot.
+	for _, prev := range s.sessions.ListSnapshots() {
+		if prev.SiteID == body.SiteID && prev.LeaseID == p.LeaseID && prev.UserID == p.UserID && !prev.CleanupRetryAt.IsZero() {
+			if retry, ok := s.sessions.MarkClosing(prev.ID, "user_closed"); ok {
+				if s.finalizeSessionClose(retry, "新建前确认上次会话回收") != nil {
+					WriteError(w, http.StatusServiceUnavailable, browserproto.CodeCleanupPending, "上次会话回收尚未确认，稍后自动重试", true)
+					return
+				}
+			}
+		}
+	}
 	snap, reused, err := s.sessions.Reserve(p, site, body.RequestID, body.Viewport)
 	if err != nil {
 		denyResult := "准入被拒绝"
@@ -683,12 +732,17 @@ func (s *Service) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	defer finishOpening()
 	_, openErr := s.worker.OpenSession(startCtx, site, browserproto.OpenSessionPayload{
-		WorkerSessionID: snap.WorkerSessionID,
-		TraceID:         snap.TraceID,
-		Viewport:        body.Viewport,
-		MaxTabs:         s.cfg.MaxTabs,
-		LeaseTTLSeconds: s.cfg.IdleTimeoutMinutes * 60,
+		WorkerSessionID:       snap.WorkerSessionID,
+		TraceID:               snap.TraceID,
+		Viewport:              body.Viewport,
+		MaxTabs:               s.cfg.MaxTabs,
+		StartupTimeoutSeconds: s.cfg.StartupTimeoutSeconds,
+		LeaseTTLSeconds:       s.cfg.IdleTimeoutMinutes * 60,
 	})
+	var notSent openNotSentError
+	if errors.As(openErr, &notSent) {
+		s.sessions.AbortReservation(snap.ID)
+	}
 	finishOpening()
 	if openErr != nil {
 		// Client-side timeout/cancellation does not propagate through the Unix IPC call by
@@ -760,8 +814,12 @@ func (s *Service) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "user_closed"); transitioned {
-		s.finalizeSessionClose(closingSnap, "用户主动结束")
+	closingSnap, transitioned := s.sessions.MarkClosing(snap.ID, "user_closed")
+	if !transitioned || s.finalizeSessionClose(closingSnap, "用户主动结束") != nil {
+		if _, pending := s.sessions.GetForLogin(p, sessionID); pending {
+			WriteError(w, http.StatusServiceUnavailable, browserproto.CodeCleanupPending, "会话回收尚未确认，已保留名额，稍后自动重试", true)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

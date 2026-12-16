@@ -45,11 +45,6 @@ const (
 	// DefaultClipboardMaxBytes is the initial plain-text clipboard transfer cap (§8).
 	DefaultClipboardMaxBytes = 16 << 10 // 16 KiB
 
-	// DefaultMaxFileMiB is the default single-file upload/download cap (§5.1 / §8).
-	DefaultMaxFileMiB = 20
-
-	// DefaultSessionScratchMiB caps per-session upload/download staging disk usage (§8).
-	DefaultSessionScratchMiB = 64
 )
 
 // Error codes shared across HTTP JSON responses ({code, message, retryable}),
@@ -67,7 +62,8 @@ const (
 	CodeControllerConflict = "CONTROLLER_CONFLICT"
 	CodeUpdating           = "CONSOLE_UPDATING"
 	CodeQuotaExceeded      = "QUOTA_EXCEEDED"
-	CodeFileTooLarge       = "FILE_TOO_LARGE"
+	CodeCleanupPending     = "CLEANUP_PENDING"
+	CodeStorageFull        = "STORAGE_FULL"
 	CodeRuntimeUnavailable = "RUNTIME_UNAVAILABLE"
 	CodePeerCredMismatch   = "PEER_CRED_MISMATCH"
 	CodeProtocolMismatch   = "PROTOCOL_MISMATCH"
@@ -124,7 +120,6 @@ type Capabilities struct {
 	AllowUpload    bool `json:"allowUpload"`
 	AllowDownload  bool `json:"allowDownload"`
 	AllowClipboard bool `json:"allowClipboard"`
-	MaxFileMiB     int  `json:"maxFileMiB"`
 }
 
 // ErrorPayload is the unified HTTP and WS error payload (§6.2).
@@ -133,6 +128,8 @@ type ErrorPayload struct {
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
 }
+
+func (e *ErrorPayload) Error() string { return e.Code + ": " + e.Message }
 
 // DecodeStrictJSON decodes a single JSON object rejecting null, unknown fields, and trailing data.
 func DecodeStrictJSON(data []byte, dst any) error {

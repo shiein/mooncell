@@ -109,7 +109,7 @@ export function uploadRemoteBrowserFile({ sessionId, chooserId, tabId, epoch, fi
     }
     xhr.onerror = () => {
       const err = new Error('上传连接中断');
-      err.code = 'TRANSFER_CANCELLED';
+      err.code = 'TRANSFER_INTERRUPTED';
       reject(err);
     };
     xhr.onabort = () => {
@@ -204,6 +204,10 @@ export function friendlyRemoteBrowserError(err) {
     case 'SITE_UNAVAILABLE':
     case 'RUNTIME_UNAVAILABLE':
       return '该站点的浏览器服务暂不可用（请检查 Chromium 运行时与 Worker 服务）。';
+    case 'PROTOCOL_MISMATCH':
+      return '浏览器服务协议不匹配，请确认 Worker 和 Console 版本一致。';
+    case 'TRANSFER_INTERRUPTED':
+      return '上传连接中断，请检查网络和网页中的文件状态。';
     case 'POLICY_MISMATCH':
       return '站点策略摘要与 Worker 不一致，请联系管理员重启同步配置。';
     case 'PEER_CRED_MISMATCH':
@@ -216,8 +220,8 @@ export function friendlyRemoteBrowserError(err) {
       return 'Console 正在自更新，请稍后再启动远程浏览器会话。';
     case 'QUOTA_EXCEEDED':
       return '远程浏览器并发会话名额已满，请等待其他会话结束。';
-    case 'FILE_TOO_LARGE':
-      return '文件大小超过站点上限。';
+    case 'STORAGE_FULL':
+      return '远端暂存空间不足，请清理后重试。';
     case 'CHOOSER_INVALID':
       return '文件选择动作已过期或页面已切换，请重新在网页中触发上传。';
     case 'TRANSFER_INVALID':

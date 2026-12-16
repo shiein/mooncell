@@ -248,6 +248,24 @@ function ServerResourceGrantPicker({ resources, grants, onChange }) {
   );
 }
 
+function useRemoteGrantSites(open, enabled, user) {
+  const [state, setState] = React.useState({ rbSites: [], rbLoadState: "idle" });
+  React.useEffect(() => {
+    if (!open || !enabled) return;
+    let cancelled = false;
+    setState({ rbSites: [], rbLoadState: "loading" });
+    const fail = () => {
+      if (!cancelled) setState({ rbSites: [], rbLoadState: "error" });
+    };
+    listRemoteBrowserSites().then(({ sites, error }) => {
+      if (error) fail();
+      else if (!cancelled) setState({ rbSites: sites, rbLoadState: "ok" });
+    }, fail);
+    return () => { cancelled = true; };
+  }, [open, enabled, user]);
+  return state;
+}
+
 /** 远程浏览器站点授权：按 policyDigest 绑定；过期摘要单列提示，不静默替换（§5.3）。 */
 function RemoteBrowserGrantPicker({ sites, loadState, grants, onChange }) {
   if (loadState === "error") {
@@ -256,7 +274,7 @@ function RemoteBrowserGrantPicker({ sites, loadState, grants, onChange }) {
   if (loadState === "loading") {
     return <div style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>正在加载站点清单…</div>;
   }
-  if (!sites.length) {
+  if (!sites.length && !grants?.length) {
     return <div style={{ fontSize: 12.5, color: "var(--muted-fg)" }}>暂无已登记的远程浏览器站点（由运维在 sites.toml 配置）</div>;
   }
   const bySite = {};
@@ -290,7 +308,8 @@ function RemoteBrowserGrantPicker({ sites, loadState, grants, onChange }) {
       })}
       {orphanGrants.length > 0 ? (
         <div style={{ fontSize: 11.5, color: "var(--warn)", marginTop: 4 }}>
-          以下旧授权对应站点已下线（重新保存将移除）：{orphanGrants.map((g) => g.siteId).join("、")}
+          已下线站点：{orphanGrants.map((g) => g.siteId).join("、")}。修改本区授权并保存时将移除。
+          <Btn size="sm" onClick={() => onChange(grants.filter((g) => siteIds.has(g.siteId)))}>移除下线站点授权</Btn>
         </div>
       ) : null}
     </div>
@@ -305,8 +324,7 @@ function CreateUserDialog({ open, onClose, onCreated, apps, etlOn, rbOn }) {
   const [srvGrants, setSrvGrants] = React.useState([]);
   const [etlGrants, setEtlGrants] = React.useState([]);
   const [rbGrants, setRbGrants] = React.useState([]);
-  const [rbSites, setRbSites] = React.useState([]);
-  const [rbLoadState, setRbLoadState] = React.useState("idle");
+  const { rbSites, rbLoadState } = useRemoteGrantSites(open, rbOn);
   const [etlDefs, setEtlDefs] = React.useState([]);
   const [resources, setResources] = React.useState([]);
   const [servers, setServers] = React.useState([]);
@@ -317,15 +335,6 @@ function CreateUserDialog({ open, onClose, onCreated, apps, etlOn, rbOn }) {
       listDataResources().then(setResources).catch(() => setResources([]));
       listServerResources().then((d) => setServers(d.resources || [])).catch(() => setServers([]));
       if (etlOn) etlApi.definitions().then(setEtlDefs).catch(() => setEtlDefs([]));
-      if (rbOn) {
-        setRbLoadState("loading");
-        listRemoteBrowserSites()
-          .then((d) => { setRbSites(d.sites || []); setRbLoadState("ok"); })
-          .catch(() => { setRbSites([]); setRbLoadState("error"); });
-      } else {
-        setRbSites([]);
-        setRbLoadState("idle");
-      }
     }
   }, [open, etlOn, rbOn]);
 
@@ -391,8 +400,7 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn, rbOn }) {
   const [srvGrants, setSrvGrants] = React.useState([]);
   const [etlGrants, setEtlGrants] = React.useState([]);
   const [rbGrants, setRbGrants] = React.useState([]);
-  const [rbSites, setRbSites] = React.useState([]);
-  const [rbLoadState, setRbLoadState] = React.useState("idle");
+  const { rbSites, rbLoadState } = useRemoteGrantSites(open, rbOn, user);
   const [rbDirty, setRbDirty] = React.useState(false);
   const [etlDefs, setEtlDefs] = React.useState([]);
   const [resources, setResources] = React.useState([]);
@@ -419,15 +427,6 @@ function EditUserDialog({ user, open, onClose, onSaved, apps, etlOn, rbOn }) {
       listDataResources().then(setResources).catch(() => setResources([]));
       listServerResources().then((d) => setServers(d.resources || [])).catch(() => setServers([]));
       if (etlOn) etlApi.definitions().then(setEtlDefs).catch(() => setEtlDefs([]));
-      if (rbOn) {
-        setRbLoadState("loading");
-        listRemoteBrowserSites()
-          .then((d) => { setRbSites(d.sites || []); setRbLoadState("ok"); })
-          .catch(() => { setRbSites([]); setRbLoadState("error"); });
-      } else {
-        setRbSites([]);
-        setRbLoadState("idle");
-      }
     }
   }, [open, user, etlOn, rbOn]);
 

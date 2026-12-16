@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"mooncell/console/internal/browserproto"
@@ -219,19 +218,8 @@ func clipboardIPCErrorCode(err error) string {
 	if errors.Is(err, errClipboardCapabilityDisabled) {
 		return browserproto.CodeCapabilityDisabled
 	}
-	msg := err.Error()
-	if containsAnyFold(msg, "代次", "epoch", "stale") {
+	if errors.Is(err, errStaleEpoch) {
 		return browserproto.CodeStaleEpoch
 	}
 	return browserproto.CodeClipboardDenied
-}
-
-func containsAnyFold(s string, needles ...string) bool {
-	lower := strings.ToLower(s)
-	for _, needle := range needles {
-		if strings.Contains(lower, strings.ToLower(needle)) {
-			return true
-		}
-	}
-	return false
 }

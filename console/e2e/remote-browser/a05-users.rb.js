@@ -124,3 +124,37 @@ test('A05: 多用户/多登录/同名重建/授权事务与旧客户端编辑不
     for (const username of usernames) await deleteUserIfExists(page, username);
   }
 });
+
+
+test('A05: 站点清单降级时保留授权，下线站点允许显式移除', async ({ page }) => {
+  const user = 'rb_grants_' + Date.now().toString(36);
+  await login(page);
+  try {
+    await createUserWithOAGrant(page, user, 'Test-' + Math.random().toString(36).slice(2));
+    let broken = true;
+    await page.route('**/api/remote-browser/sites', (route) => route.fulfill({
+      json: broken ? { sites: [], error: 'test configuration error' } : { sites: [] },
+    }));
+    await page.getByRole('navigation').getByRole('button', { name: '用户管理' }).click();
+    const edit = page.getByRole('row').filter({ hasText: user }).getByTitle('编辑授权');
+    const dialog = page.getByRole('dialog');
+    const save = async () => {
+      const response = page.waitForResponse((r) => r.url().endsWith('/api/users/' + user) && r.request().method() === 'PUT');
+      await dialog.getByRole('button', { name: '保存', exact: true }).click();
+      const res = await response;
+      expect(res.ok()).toBeTruthy();
+      await expect(dialog).toHaveCount(0);
+      return res.request().postDataJSON();
+    };
+    await edit.click();
+    await expect(dialog).toContainText('站点列表加载失败');
+    expect(await save()).not.toHaveProperty('remoteBrowserGrants');
+    broken = false;
+    await edit.click();
+    await expect(dialog).toContainText('已下线站点');
+    await dialog.getByRole('button', { name: '移除下线站点授权' }).click();
+    expect((await save()).remoteBrowserGrants).toEqual([]);
+  } finally {
+    await deleteUserIfExists(page, user);
+  }
+});

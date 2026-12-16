@@ -642,6 +642,7 @@ function App() {
         <div data-screen-label="远程浏览器工作台" style={{ height: "100%" }}>
           <React.Suspense fallback={<div className="card-pad" role="status">正在加载远程浏览器工作台…</div>}>
             <BrowserWorkspacePage
+              key={remoteBrowserSiteId}
               siteId={remoteBrowserSiteId}
               user={user}
               theme={t.dark ? "dark" : "light"}

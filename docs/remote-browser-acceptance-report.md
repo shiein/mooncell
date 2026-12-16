@@ -2,7 +2,10 @@
 
 > 上位规范：[`docs/remote-browser-technical-design.md`](./remote-browser-technical-design.md)（v1.1）  
 > 任务基线：[`docs/remote-browser-todo.md`](./remote-browser-todo.md)  
-> 报告日期：2026-12-15  
+> 报告日期：2026-12-15
+>
+> 2026-12-16 更新。下文的 20 MiB 单文件和 64 MiB 会话限额仅适用于历史基线。当前版本取消了这两项限制，升级与回退见[技术方案第 8 节](./remote-browser-technical-design.md)。
+>
 > 状态说明：本报告严格区分**真实浏览器通过**、**模拟+单测通过**、**本机演练通过（目标机未验证）**与**未验证**，不伪造未实测环境数据。
 
 ---
@@ -31,11 +34,24 @@
 | **A05** | 多用户、同用户多登录、同名重建、授权事务、旧客户端编辑 | **真实浏览器通过 + 单测通过** | 按不可变 `user_id` 持久化授权，同名删除重建无授权继承；旧客户端未提交 `remoteBrowserGrants` 字段时保留原授权，提交 `[]` 显式清空；单事务原子提交，失败整笔回滚；单会话配额拒绝并发第二会话。证据：`a05-users.rb.js`、`consoleapp/remote_browser_integration_test.go`、`remotebrowser/remotebrowser_test.go`。 | 无。 |
 | **A06** | 原生下拉/日期、右键、HTTP 401 Basic Auth、打印、中文输入、Tab/提交 | **真实浏览器通过（人工输入法未验证）** | 普通文本框/`textarea`/`contenteditable` 中文提交值正确且无重复输入；悬浮 IME 输入条与最近点击定位工作正常；HTTP 401 Basic Auth 挑战由 `Fetch.authRequired` 主动取消并向工作台提示且限频，不挂起、不传 Mooncell 凭据；`window.print()` 返回不受支持提示不阻塞；网页自绘右键菜单正常。证据：`a03-a07.rb.js`、`browserworker/session_controller_live_test.go`、`browserworker/input_commands_live_test.go`。 | 真实操作系统拼音输入法候选框位置/组合键体验需人工实测（**未验证**）；无头 Chromium 下原生 `<select>` 与 `<input type="date">` 系统弹层不可见（与设计 §7.1 一致，须以键盘/输入替代并按目标机浏览器复测）。 |
 | **A07** | 1366×768、1920×1080、125% 缩放、视口调整、三标签切换 | **真实浏览器通过** | Canvas 按真实帧尺寸等比绘制并换算 CSS 坐标，边角/表格点击准确，双击选词不受聚焦切换污染；切标签/调窗递增 `epoch` 防止旧帧覆盖；失焦/移出自动释放按键与鼠标状态。证据：`a03-a07.rb.js`、`browserworker/session_controller_live_test.go`。 | 真实 125% 系统 DPI 物理显示器人工观感未测。 |
-| **A08** | 首次进入/204/F5/重挂载/结束后刷新、短线与超时、并发控制端、慢端 | **真实浏览器通过 + 单测通过** | 进入/刷新仅查 `GET /sessions/current`，`204` 时仅显「启动新会话」；同 `requestId` 幂等；F5 与重挂载恢复当前会话；结束后刷新不复活；第二控制端收到冲突提示不抢占；短线重连恢复，超过 `reconnect_seconds` 自动回收；慢控制端按有界队列覆盖旧帧、控制消息优先、过慢断开不阻塞站点多路复用。证据：`a08-session.rb.js`、`remotebrowser/stream_test.go`、`remotebrowser/worker_client_test.go`。 | 真实跨机房高丢包弱网未实测。 |
+| **A08** | 首次进入/204/F5/重挂载/结束后刷新、短线与超时、并发控制端、慢端 | **真实浏览器通过 + 单测通过** | 进入/刷新仅查 `GET /sessions/current`，`204` 时仅显「启动会话」；同 `requestId` 幂等；F5 与重挂载恢复当前会话；结束后刷新不复活；第二控制端收到冲突提示不抢占；短线重连恢复，超过 `reconnect_seconds` 自动回收；慢控制端按有界队列覆盖旧帧、控制消息优先、过慢断开不阻塞站点多路复用。证据：`a08-session.rb.js`、`remotebrowser/stream_test.go`、`remotebrowser/worker_client_test.go`。 | 真实跨机房高丢包弱网未实测。 |
 | **A09** | 空闲预警/误触阻断/其他页续期/主动继续/退出/到期/撤权/改密/删用户竞态 | **真实浏览器通过 + 并发 `-race` 单测通过** | 工作台挂载期间停用全局 `touchSession` 与 5 秒轮询；纯鼠标移动不续期；预警遮罩期拦截普通键鼠输入，仅合法 `continue`（校验登录/授权/控制端/截止时间）可解除；其他标签延长登录态不自动延长远程浏览器会话；到期、撤权、改密、删用户及创建竞态均在 1 秒内存巡检/撤权围栏下及时清屏停传并回收。证据：`a09-idle.rb.js`、`remotebrowser/remotebrowser_test.go`、`remotebrowser/stream_test.go`。 | 无。 |
-| **A10** | 受控剪贴板、单文件上传与下载（开关、中文名、取消、超限、跨登录、密码框/iframe） | **真实浏览器通过 + `-race` 单测通过** | 三项能力默认关闭且各自独立校验；开启剪贴板时仅在 CDP 隔离世界运行编译期常量 `ReadOnlySelectionProbeJS`，拒绝密码框/隐藏域/无选区/跨域 iframe/超 16 KiB，不后台同步；开启上传时拦截文件选择器并签发一次性 `(session, tab, epoch, backendNodeId)` `chooserId`，Console 零落盘流式透传 Worker，校验 `max_file_mib` 与 64 MiB 会话暂存上限，导航/取消立即作废清理；开启下载时仅对已完成文件签发 `transferId`，附件头含 RFC 5987 中文文件名与 `nosniff`/`no-store`，流中复核登录与会话归属，双端 SHA-256 哈希一致；审计仅记方向、字节数、结果与 `traceId`。证据：`a10-clipboard.rb.js`、`a10-transfers.rb.js`、`browserworker/session_clipboard_live_test.go`、`browserworker/session_transfers_test.go`、`remotebrowser/transfers_test.go`。 | 大文件（接近 20 MiB 上限）在真实内网反代缓冲配置下（如 nginx `proxy_request_buffering off`）的端到端传输未实测。 |
+| **A10** | 受控剪贴板、单文件上传与下载（开关、中文名、取消、大文件、跨登录、密码框/iframe） | **真实浏览器通过 + `-race` 单测通过** | 三项能力默认关闭且各自独立校验；开启剪贴板时仅在 CDP 隔离世界运行编译期常量 `ReadOnlySelectionProbeJS`，拒绝密码框/隐藏域/无选区/跨域 iframe/超 16 KiB，不后台同步；开启上传时拦截文件选择器并签发一次性 `(session, tab, epoch, backendNodeId)` `chooserId`，Console 零落盘流式透传 Worker，校验单文件请求完整性，文档替换或取消时清理；开启下载时仅对已完成文件签发 `transferId`，附件头含 RFC 5987 中文文件名与 `nosniff`/`no-store`，流中复核登录与会话归属，双端 SHA-256 哈希一致；审计仅记方向、字节数、结果与 `traceId`。证据：`a10-clipboard.rb.js`、`a10-transfers.rb.js`、`browserworker/session_clipboard_live_test.go`、`browserworker/session_transfers_test.go`、`remotebrowser/transfers_test.go`。 | 大文件在真实内网反代缓冲配置下（如 nginx `proxy_request_buffering off`）的端到端传输未实测。 |
 | **A11** | 自更新与创建竞争、更新失败回退、Worker 异常退出及重启 | **真实浏览器通过 + `-race` 单测通过** | 活动会话期间自更新返回 `409`，排空态拒绝新建；更新失败调用 `EndDrain` 恢复准入；Worker 异常退出后 Console 事件面立即收尾会话，无僵尸进程残留，Worker 重启后无法认领旧会话。证据：`a11-lifecycle.rb.js`、`consoleapp/remote_browser_integration_test.go`、`remotebrowser/stream_test.go`、`browserworker/server_integration_test.go`。 | Linux `systemd` `KillMode=control-group` 真机强杀回收未实测。 |
 | **A12** | 离线安装、兼容升级、关闭功能并回退 | **本机演练通过（目标机未验证）** | `deploy/build-release.sh` 与 `deploy/install.sh` 保持零变更、基础包零浏览器依赖；`deploy/build-remote-browser.sh` 离线产出 Linux `amd64`/`arm64` 可选包及 `SHA256SUMS`；本机演练启用并授予用户站点权限后，将 `enabled` 改回 `false` 重启同库 Console，确认 `/api/remote-browser/sites` 恢复纯文本 404、`features.remoteBrowser=false` 且既有用户登录与数据完好。证据：本报告第 3、4 节实测与全量既有 `pnpm test:e2e` 回归。 | 目标内网离线主机（UOS/麒麟）实际执行 `install-remote-browser.sh` 与 systemd 启动**未验证**。 |
+
+### 2026-12-16 文件传输与会话回归
+
+| 复核范围 | 本机结果 |
+|---|---|
+| 上传提交 | 多文件、附加字段和截断请求在交付前被拒绝，已绑定的传输取消。空文件、整分片边界及超过旧配置的文件均可提交。见 [Console 回归用例](../console/internal/remotebrowser/transfers_test.go#L219) |
+| 回收确认 | 模拟 Worker 关闭失败及真实文件系统清理错误。未确认时保留名额并阻止排空，清理成功后释放。首次回归发现连接离线站点会误占用名额，已将未发送 `IPCOpen` 的失败与发出后的超时分开处理。见 [Console 名额测试](../console/internal/remotebrowser/remotebrowser_test.go#L817)和 [Worker 清理测试](../console/internal/browserworker/server_integration_test.go#L284) |
+| 弹窗与列表 | 刷新后原弹窗仍可响应。恢复下载链接、已交付文件及已取消记录，取消记录不能下载，新会话列表为空。见 [弹窗测试](../console/e2e/remote-browser/a03-a07.rb.js#L132)和 [传输测试](../console/e2e/remote-browser/a10-transfers.rb.js#L122) |
+| 暂存生命周期 | 真实 Chromium 验证文档切换清理，同一会话内直接触发同文档失效处理，检查文件保留。用推进清理时间的方式检查过期文件、在读下载、停滞上传及子框架清理。见 [生命周期测试](../console/internal/browserworker/session_transfers_test.go#L461) |
+| 大文件 | 真实 Worker 与 Chromium 双向传输 65 MiB + 17 字节并核对 SHA-256。HTTPS/WSS 端到端上传 21 MiB + 7 字节并核对 SHA-256，下载未声明总长的 21 MiB + 13 字节并逐字节核对 |
+| 工程检查 | macOS 上 Console 和 Agent 的 `go test -race -count=1 ./...` 与 `go vet ./...` 通过。Console 含子测试 463 项通过，Linux 专用自更新架构和摘要检查 2 项跳过。远程浏览器 HTTPS/WSS 11 项和原有前端 49 项通过。Console 和 Worker 交叉编译通过 Linux amd64、arm64 |
+
+本次未在目标 Linux 主机部署，也未验证实际内网代理、业务站点、GB 级长时传输或真实磁盘写满。暂存盘不足使用 `ENOSPC` 和 `EDQUOT` 错误映射测试。下文历史制品与性能数据不代表本次工作区构建。
 
 ### M1 专项安全与审计回归证据（§10.1 补充要求）
 - **Origin / 代理 / WSS 校验**：`TestOriginGuardStrictHTTPSAndTrustedProxies`、`TestOriginGuardRejectsAmbiguousHeadersAndBadOrigins`、`TestOriginAndSiteHardeningEdgeCases`、`TestSessionStreamRejectsMissingRequiredSubprotocol` 覆盖直连 TLS、可信/非可信代理、伪造/多值转发头、缺失/`null`/错误 Origin、多入口拒绝及生产/Vite WSS 双向收发。

@@ -12,12 +12,14 @@ import (
 	"mooncell/console/internal/browserproto"
 )
 
+var errStaleEpoch = errors.New("输入代次已过期")
+
 func (c *sessionController) requireCurrentEpoch(epoch uint64) error {
 	if epoch == 0 {
 		return errors.New("缺少输入代次")
 	}
 	if epoch != c.frameGate.Epoch() {
-		return errors.New("输入代次已过期")
+		return errStaleEpoch
 	}
 	return nil
 }
@@ -340,6 +342,8 @@ func (c *sessionController) handleTab(p browserproto.TabControlPayload) error {
 }
 
 func (c *sessionController) setStreamPaused(paused bool) {
+	c.activationMu.Lock()
+	defer c.activationMu.Unlock()
 	c.mu.Lock()
 	if c.closing || (paused && c.streamPaused) {
 		c.mu.Unlock()
@@ -350,10 +354,18 @@ func (c *sessionController) setStreamPaused(paused bool) {
 	// while no Console controller was subscribed may otherwise leave FrameGate waiting
 	// for an acknowledgement that can never arrive on a static page.
 	c.streamPaused = paused
+	c.advanceEpochLocked()
 	active := c.tabs[c.activeTabID]
+	// Page.captureScreenshot can block while JS is waiting on a modal.
+	// Finish the handshake first so the user can dismiss it.
+	if active != nil && active.dialog != nil {
+		active.resumeAfterDialog = !paused
+		c.mu.Unlock()
+		c.emitTabs()
+		return
+	}
 	c.mu.Unlock()
 	c.screencastMu.Lock()
-	c.advanceEpoch()
 	if paused {
 		if active != nil {
 			c.stopScreencastLocked(active)
@@ -363,16 +375,35 @@ func (c *sessionController) setStreamPaused(paused bool) {
 		return
 	}
 	if active != nil {
-		c.stopScreencastLocked(active)
-		if err := c.captureStaticKeyframe(active); err != nil {
-			c.emitError(browserproto.CodeRuntimeUnavailable, "恢复静态首帧失败")
-		}
-		if err := c.startScreencastLocked(active); err != nil {
-			c.emitError(browserproto.CodeRuntimeUnavailable, "恢复画面推流失败")
-		}
+		c.restartStreamLocked(active)
 	}
 	c.screencastMu.Unlock()
 	c.emitTabs()
+}
+
+func (c *sessionController) resumeDialogStream(tab *sessionTab) {
+	c.screencastMu.Lock()
+	defer c.screencastMu.Unlock()
+	c.mu.Lock()
+	ok := !c.closing && !c.streamPaused && c.tabs[c.activeTabID] == tab
+	if ok && tab.dialog != nil {
+		tab.resumeAfterDialog = true
+		ok = false
+	}
+	c.mu.Unlock()
+	if ok {
+		c.restartStreamLocked(tab)
+	}
+}
+
+func (c *sessionController) restartStreamLocked(active *sessionTab) {
+	c.stopScreencastLocked(active)
+	if err := c.captureStaticKeyframe(active); err != nil {
+		c.emitError(browserproto.CodeRuntimeUnavailable, "恢复静态首帧失败")
+	}
+	if err := c.startScreencastLocked(active); err != nil {
+		c.emitError(browserproto.CodeRuntimeUnavailable, "恢复画面推流失败")
+	}
 }
 
 // applyViewportAndZoom applies the fixed viewport emulation commands to one tab. Zoom is
@@ -414,6 +445,8 @@ func (c *sessionController) applyViewportAndZoom(ctx context.Context, tab *sessi
 }
 
 func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
+	c.activationMu.Lock()
+	defer c.activationMu.Unlock()
 	if err := c.requireCurrentEpoch(p.Epoch); err != nil {
 		return err
 	}
@@ -439,17 +472,18 @@ func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
 	if err != nil {
 		return err
 	}
+	c.screencastMu.Lock()
 	c.mu.Lock()
+	if c.closing || c.tabs[c.activeTabID] != tab {
+		c.mu.Unlock()
+		c.screencastMu.Unlock()
+		return errors.New("活动标签不存在")
+	}
 	c.viewport = p.Viewport
 	c.zoom = nextZoom
-	c.mu.Unlock()
-	c.screencastMu.Lock()
-	// Pause/resume sets streamPaused before taking screencastMu. Re-reading after
-	// winning this mutex makes the resize-versus-pause ordering deterministic.
-	c.mu.Lock()
+	c.advanceEpochLocked()
 	streamPaused := c.streamPaused
 	c.mu.Unlock()
-	c.advanceEpoch()
 	if !streamPaused {
 		c.stopScreencastLocked(tab)
 		err = c.startScreencastLocked(tab)
@@ -464,9 +498,10 @@ func (c *sessionController) handleResize(p browserproto.ResizePayload) error {
 
 func (c *sessionController) handleDialogResponse(p browserproto.DialogResponsePayload) error {
 	c.mu.Lock()
-	tab := c.dialogs[p.DialogID]
+	tab := c.tabs[p.TabID]
+	valid := tab != nil && tab.dialog != nil && tab.dialog.DialogID == p.DialogID
 	c.mu.Unlock()
-	if tab == nil || tab.id != p.TabID {
+	if !valid {
 		return errors.New("远端对话框不存在或已过期")
 	}
 	params := map[string]any{"accept": p.Accept}
@@ -482,23 +517,13 @@ func (c *sessionController) handleDialogResponse(p browserproto.DialogResponsePa
 	if err != nil {
 		return err
 	}
-	c.mu.Lock()
-	if c.dialogs[p.DialogID] == tab {
-		delete(c.dialogs, p.DialogID)
-	}
-	c.mu.Unlock()
+	c.clearDialog(tab.cdpSessionID, p.DialogID)
 	return nil
 }
 
 func (c *sessionController) handleFrameAck(p browserproto.FrameAckPayload) {
-	next, ok := c.frameGate.Ack(p.TabID, p.Epoch, p.Seq)
-	if !ok || next == nil {
-		return
-	}
-	encoded, err := browserproto.EncodeBinaryFrame(next.Header, next.Payload)
-	if err == nil && c.sink != nil {
-		c.sink.SendSessionFrame(c.id, encoded)
-	}
+	next, _ := c.frameGate.Ack(p.TabID, p.Epoch, p.Seq)
+	c.sendFrame(next)
 }
 
 func (c *sessionController) renewLeaseDefault() {

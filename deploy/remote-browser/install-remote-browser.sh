@@ -14,6 +14,7 @@
 set -euo pipefail
 umask 027
 
+UNIT_DIR="/etc/systemd/system"
 PREFIX="${MC_BROWSER_PREFIX:-/opt/mooncell/browser}"
 ETC_DIR="${MC_BROWSER_ETC:-/etc/mooncell-browser}"
 RUN_ROOT="/run/mooncell-browser"
@@ -31,6 +32,33 @@ require_root() { [ "$(id -u)" = "0" ] || die "请以 root 运行本脚本（用�
 validate_site_id() {
   local sid="${1:-}"
   [[ "$sid" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || die "非法 siteId: '$sid'（需匹配 ^[a-z0-9][a-z0-9_-]{0,63}$）"
+}
+
+# Keep the historical name wherever it fits. Longer IDs remain intact in
+# unit names, directory paths and site policies, only the Unix identity is short.
+site_account() {
+  local sid="$1" digest
+  if (( ${#sid} <= 15 )); then
+    printf 'mooncell-browser-%s' "$sid"
+  else
+    digest="$(printf '%s' "$sid" | sha256sum)" || return 1
+    printf 'mcbr-%.26s' "$digest"
+  fi
+}
+
+validate_settings() {
+  local dir
+  for dir in "$PREFIX" "$ETC_DIR"; do
+    [[ "$dir" =~ ^/[a-zA-Z0-9._/-]+$ && "$dir/" != *"/../"* && "$dir/" != *"/./"* && "$dir" != *//* && "$dir" != "/" ]] || die "安装路径必须是无特殊字符的绝对路径"
+  done
+  [[ "$GROUP_NAME" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$GROUP_NAME" != root ]] || die "访问组名无效"
+  [[ "$CONSOLE_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || die "Console 账号名无效"
+}
+
+ensure_runtime() {
+  local sid="$1" svc_user="$2"
+  install -d -m 0750 -o root -g "$GROUP_NAME" "$RUN_ROOT"
+  install -d -m 0750 -o "$svc_user" -g "$svc_user" "$RUN_ROOT/$sid"
 }
 
 do_install() {
@@ -54,7 +82,12 @@ do_install() {
   chmod 0750 "$ETC_DIR" "$VAR_ROOT"
 
   install -m 0755 "$SRC_DIR/mooncell-browser" "$PREFIX/mooncell-browser"
-  install -m 0644 "$SRC_DIR/mooncell-browser@.service" /etc/systemd/system/mooncell-browser@.service
+  local template
+  template="$(mktemp "$UNIT_DIR/.mooncell-browser.XXXXXX")"
+  sed -e "s|/opt/mooncell/browser|$PREFIX|g" -e "s|/etc/mooncell-browser|$ETC_DIR|g" \
+      -e "s|^Group=mooncell-browser$|Group=$GROUP_NAME|" "$SRC_DIR/mooncell-browser@.service" > "$template"
+  chmod 0644 "$template"
+  mv -f "$template" "$UNIT_DIR/mooncell-browser@.service"
 
   if [ ! -f "$ETC_DIR/sites.toml" ] && [ -f "$SRC_DIR/sites.toml.example" ]; then
     install -m 0640 -o root -g "$GROUP_NAME" "$SRC_DIR/sites.toml.example" "$ETC_DIR/sites.toml"
@@ -80,27 +113,40 @@ do_setup_site() {
   require_root
   local sid="${1:-}"
   validate_site_id "$sid"
-  local svc_user="mooncell-browser-${sid}"
+  local svc_user
+  svc_user="$(site_account "$sid")"
+  [[ "$svc_user" != "$GROUP_NAME" && "$svc_user" != "$CONSOLE_USER" ]] || die "站点身份必须独立"
 
   if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
     groupadd --system "$GROUP_NAME"
   fi
+  id "$CONSOLE_USER" >/dev/null 2>&1 || die "Console 用户不存在: $CONSOLE_USER"
+  if ! getent group "$svc_user" >/dev/null 2>&1; then
+    groupadd --system "$svc_user"
+  fi
   if ! id "$svc_user" >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin -g "$GROUP_NAME" "$svc_user"
-    log "已创建低权限站点服务账号 $svc_user"
+    useradd --system --no-create-home --shell /usr/sbin/nologin -g "$svc_user" -G "$GROUP_NAME" "$svc_user"
+  else
+    [[ "$(id -u "$svc_user")" != 0 ]] || die "不能使用 root 身份"
+    usermod -aG "$GROUP_NAME,$svc_user" "$svc_user"
   fi
-  if [ "$CONSOLE_USER" != "root" ] && id "$CONSOLE_USER" >/dev/null 2>&1; then
-    usermod -aG "$GROUP_NAME" "$CONSOLE_USER" || true
+  if [ "$CONSOLE_USER" != root ]; then
+    usermod -aG "$GROUP_NAME,$svc_user" "$CONSOLE_USER"
   fi
+  ensure_runtime "$sid" "$svc_user"
+  install -d -m 0700 -o "$svc_user" -g "$svc_user" "$VAR_ROOT/$sid"
+  local dropin="$UNIT_DIR/mooncell-browser@$sid.service.d"
+  install -d -m 0755 "$dropin"
+  printf '[Service]\nUser=%s\nGroup=%s\n' "$svc_user" "$svc_user" > "$dropin/20-mooncell-identity.conf"
+  if [[ "$sid" == sites ]]; then
+    printf 'ExecStart=\nExecStart=%s/mooncell-browser --config %s/sites.worker.toml\n' "$PREFIX" "$ETC_DIR" >> "$dropin/20-mooncell-identity.conf"
+  fi
+  chmod 0644 "$dropin/20-mooncell-identity.conf"
+  if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload; fi
+  log "请在 sites.toml 为站点 $sid 设置 worker_user = \"$svc_user\""
 
-  mkdir -p "$RUN_ROOT" "$VAR_ROOT/$sid" "$RUN_ROOT/$sid"
-  chown root:"$GROUP_NAME" "$RUN_ROOT"
-  chmod 0750 "$RUN_ROOT"
-  chown "$svc_user":"$GROUP_NAME" "$VAR_ROOT/$sid" "$RUN_ROOT/$sid"
-  chmod 0700 "$VAR_ROOT/$sid"
-  chmod 0750 "$RUN_ROOT/$sid"
-
-  local cfg="$ETC_DIR/${sid}.toml"
+  local cfg="$ETC_DIR/$sid.toml"
+  if [[ "$sid" == sites ]]; then cfg="$ETC_DIR/sites.worker.toml"; fi
   if [ ! -f "$cfg" ]; then
     cat > "$cfg" <<EOF
 # 自动生成的站点 Worker 配置，请核对 browser_bin 与 console_user
@@ -110,23 +156,27 @@ sites_file = "${ETC_DIR}/sites.toml"
 browser_bin = "/usr/bin/chromium"
 work_dir = "${VAR_ROOT}/${sid}"
 EOF
-    chown root:"$GROUP_NAME" "$cfg"
-    chmod 0640 "$cfg"
-    log "已生成 $cfg（权限 0640 root:${GROUP_NAME}）"
+    log "已生成 $cfg"
   else
     log "保留已有配置 $cfg"
   fi
+  chown root:"$svc_user" "$cfg"
+  chmod 0640 "$cfg"
 }
 
 do_check() {
   require_root
   local sid="${1:-}"
   validate_site_id "$sid"
-  local svc_user="mooncell-browser-${sid}"
-  local cfg="$ETC_DIR/${sid}.toml"
+  local svc_user
+  svc_user="$(site_account "$sid")"
+  [[ "$svc_user" != "$GROUP_NAME" && "$svc_user" != "$CONSOLE_USER" ]] || die "站点身份必须独立"
+  local cfg="$ETC_DIR/$sid.toml"
+  if [[ "$sid" == sites ]]; then cfg="$ETC_DIR/sites.worker.toml"; fi
   [ -f "$cfg" ] || die "配置文件不存在: $cfg"
-  id "$svc_user" >/dev/null 2>&1 || die "服务账号不存在: $svc_user（请先运行 $0 setup-site $sid）"
+  id "$svc_user" >/dev/null 2>&1 || die "服务账号不存在: ${svc_user}（请先运行 $0 setup-site ${sid}）"
 
+  ensure_runtime "$sid" "$svc_user"
   log "以非 root 服务账号 $svc_user 执行离线自检（--check）"
   if command -v runuser >/dev/null 2>&1; then
     runuser -u "$svc_user" -- "$PREFIX/mooncell-browser" --config "$cfg" --check
@@ -140,7 +190,7 @@ do_disable() {
   local sid="${1:-}"
   validate_site_id "$sid"
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now "mooncell-browser@${sid}" 2>/dev/null || true
+    systemctl disable --now "mooncell-browser@$sid"
   fi
   rm -f "$RUN_ROOT/$sid/control.sock" 2>/dev/null || true
   log "已停用站点 Worker mooncell-browser@${sid}（未删除配置、数据库授权表或系统 Chromium）"
@@ -149,16 +199,22 @@ do_disable() {
 do_uninstall() {
   require_root
   if command -v systemctl >/dev/null 2>&1; then
-    for unit in $(systemctl list-units --type=service --all --no-legend 'mooncell-browser@*' 2>/dev/null | awk '{print $1}'); do
-      systemctl disable --now "$unit" 2>/dev/null || true
-    done
-    rm -f /etc/systemd/system/mooncell-browser@.service
+    local units files unit
+    units="$(systemctl list-units --type=service --all --plain --no-legend --no-pager 'mooncell-browser@*.service')"
+    files="$(systemctl list-unit-files --type=service --no-legend --no-pager 'mooncell-browser@*.service')"
+    while read -r unit; do
+      [[ "$unit" =~ ^mooncell-browser@[a-z0-9][a-z0-9_-]{0,63}\.service$ ]] || continue
+      systemctl disable --now "$unit"
+    done < <(printf '%s\n' "$units" "$files" | awk '{print $1}' | sort -u)
+    rm -f "$UNIT_DIR"/mooncell-browser@*.service.d/20-mooncell-identity.conf
+    rm -f "$UNIT_DIR/mooncell-browser@.service"
     systemctl daemon-reload
   fi
   rm -f "$PREFIX/mooncell-browser"
-  log "已卸载 mooncell-browser 二进制与 systemd 模板（保留 $ETC_DIR、Console 数据库与系统 Chromium）"
+  log "已卸载 mooncell-browser 二进制与 systemd 模板（保留 ${ETC_DIR}、Console 数据库与系统 Chromium）"
 }
 
+validate_settings
 case "${1:-install}" in
   install)    do_install ;;
   setup-site) do_setup_site "${2:-}" ;;

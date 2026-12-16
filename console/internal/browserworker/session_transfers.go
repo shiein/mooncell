@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"mooncell/console/internal/browserproto"
@@ -18,6 +20,7 @@ import (
 
 const (
 	chooserTTL            = 2 * time.Minute
+	uploadIdleTTL         = 10 * time.Minute
 	downloadReadyTTL      = 10 * time.Minute
 	maxTransferChunkBytes = 512 << 10 // 512 KiB per IPC chunk
 	defaultReadChunkBytes = 256 << 10 // 256 KiB per download read
@@ -28,7 +31,6 @@ var (
 	errTransferCapabilityDisabled = errors.New("该站点未开启受控文件传输能力")
 	errTransferChooserInvalid     = errors.New("文件选择动作不存在、已过期或文档已变化")
 	errTransferInvalid            = errors.New("文件传输记录不存在、未完成或已过期")
-	errTransferTooLarge           = errors.New("文件大小超过站点单文件或会话暂存上限")
 	errTransferBusy               = errors.New("当前会话已有进行中的文件传输，请等待完成或先取消")
 	errTransferCancelled          = errors.New("文件传输已取消")
 )
@@ -46,6 +48,7 @@ type pendingFileChooser struct {
 }
 
 type workerTransfer struct {
+	documentGone  bool
 	id            string
 	direction     string // "upload" | "download"
 	stage         string // uploading|delivered|downloading|ready|cancelled|failed
@@ -53,6 +56,7 @@ type workerTransfer struct {
 	diskPath      string
 	stagingDir    string // upload subdir (<uploadDir>/<transferID>)
 	guid          string // Chromium download guid
+	frameID       string
 	tabID         string
 	cdpSessionID  string
 	documentEpoch uint64
@@ -62,9 +66,10 @@ type workerTransfer struct {
 	nextSeq       uint64
 	file          *os.File
 	expiresAt     time.Time
+	createdAt     time.Time
 	lastEmitAt    time.Time
-	lastEmitBytes int64
-	message       string
+
+	message string
 }
 
 func randomTransferHex(n int) string {
@@ -73,18 +78,6 @@ func randomTransferHex(n int) string {
 		panic("crypto/rand failed: " + err.Error())
 	}
 	return hex.EncodeToString(b)
-}
-
-func (c *sessionController) maxFileBytes() int64 {
-	mib := c.site.Capabilities.MaxFileMiB
-	if mib <= 0 {
-		mib = browserproto.DefaultMaxFileMiB
-	}
-	return int64(mib) << 20
-}
-
-func (c *sessionController) maxSessionScratchBytes() int64 {
-	return int64(browserproto.DefaultSessionScratchMiB) << 20
 }
 
 func (c *sessionController) initTransferDirs() error {
@@ -99,7 +92,6 @@ func (c *sessionController) initTransferDirs() error {
 			return fmt.Errorf("创建会话文件暂存目录失败: %w", err)
 		}
 	}
-	c.transferRootDir = base
 	c.uploadDir = uploadDir
 	c.downloadDir = downloadDir
 	return nil
@@ -116,7 +108,7 @@ func sanitizeUploadFilename(raw string) (string, error) {
 	if strings.ContainsAny(name, "/\\\x00") {
 		return "", errors.New("上传文件名不允许包含路径分隔符或空字节")
 	}
-	if name == "." || name == ".." || strings.Contains(name, "..") {
+	if name == "." || name == ".." {
 		return "", errors.New("上传文件名包含非法路径片段")
 	}
 	for _, r := range name {
@@ -158,37 +150,6 @@ func sanitizeDownloadFilename(raw string) string {
 	return s
 }
 
-func (c *sessionController) computeScratchBytes() (int64, error) {
-	if c.transferRootDir == "" {
-		return 0, nil
-	}
-	var total int64
-	err := filepath.WalkDir(c.transferRootDir, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, os.ErrNotExist) {
-				return nil
-			}
-			return walkErr
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return errors.New("暂存目录检测到非法符号链接")
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		total += info.Size()
-		return nil
-	})
-	return total, err
-}
-
 func verifyStagedRegularFile(path, expectedRoot string) (os.FileInfo, error) {
 	cleanRoot := filepath.Clean(expectedRoot)
 	cleanPath := filepath.Clean(path)
@@ -218,19 +179,49 @@ func verifyStagedRegularFile(path, expectedRoot string) (os.FileInfo, error) {
 	return st, nil
 }
 
-func (c *sessionController) emitTransferEvent(tr *workerTransfer) {
-	if tr == nil {
-		return
+func (tr *workerTransfer) info() browserproto.TransferInfo {
+	stage := tr.stage
+	if stage == "released" {
+		stage = "delivered"
 	}
-	info := browserproto.TransferInfo{
+	return browserproto.TransferInfo{
 		TransferID: tr.id,
 		Direction:  tr.direction,
-		Stage:      tr.stage,
+		Stage:      stage,
 		Filename:   tr.filename,
 		BytesDone:  tr.bytesDone,
 		BytesTotal: tr.bytesTotal,
 		Message:    tr.message,
 	}
+}
+
+// Once the artifact is gone only retain display metadata. Bound the history
+// independently of active transfers and still-downloadable files.
+func (c *sessionController) archiveTransferLocked(tr *workerTransfer) {
+	const historyLimit = 100
+	delete(c.transfers, tr.id)
+	delete(c.downloadsByGUID, tr.guid)
+	if len(c.transferHistory) == historyLimit {
+		c.transferHistory = c.transferHistory[1:]
+	}
+	c.transferHistory = append(c.transferHistory, tr.info())
+}
+
+func (c *sessionController) transferSnapshot() []browserproto.TransferInfo {
+	c.transferMu.Lock()
+	defer c.transferMu.Unlock()
+	var out []browserproto.TransferInfo
+	for _, tr := range c.transfers {
+		out = append(out, tr.info())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return c.transfers[out[i].TransferID].createdAt.Before(c.transfers[out[j].TransferID].createdAt)
+	})
+	return append(append([]browserproto.TransferInfo(nil), c.transferHistory...), out...)
+}
+
+func (c *sessionController) emitTransferEvent(tr *workerTransfer) {
+	info := tr.info()
 	c.emitEvent(browserproto.ServerEvent{
 		Type:     browserproto.EvtTransfer,
 		Transfer: &info,
@@ -301,35 +292,45 @@ func (c *sessionController) handleFileChooserOpened(ev CDPEvent) {
 			ChooserID: chooser.chooserID,
 			TabID:     tabID,
 			Epoch:     frameEpoch,
-			MaxBytes:  c.maxFileBytes(),
 		},
 	})
 }
 
-// invalidateTabTransfers expires any pending file chooser and cancels any in-flight upload
-// bound to tabID when that tab navigates, reloads, or closes (§8).
-func (c *sessionController) invalidateTabTransfers(tabID string) {
+// Same-document navigation invalidates a pending selection, but JS may still
+// hold a File. Only a committed new document or tab close releases that file.
+func (c *sessionController) invalidateTabTransfers(tabID string, documentGone bool) {
+	c.invalidateFrameTransfers(tabID, "", documentGone)
+}
+
+func (c *sessionController) invalidateFrameTransfers(tabID, frameID string, documentGone bool) {
 	if tabID == "" {
 		return
 	}
 	var cancelled *workerTransfer
 	c.transferMu.Lock()
-	if c.pendingChooser != nil && c.pendingChooser.tabID == tabID {
+	matches := func(tab, frame string) bool { return tabID == tab && (frameID == "" || frameID == frame) }
+	if c.pendingChooser != nil && matches(c.pendingChooser.tabID, c.pendingChooser.frameID) {
 		c.pendingChooser = nil
 	}
+	if documentGone {
+		for _, tr := range c.transfers {
+			if !matches(tr.tabID, tr.frameID) {
+				continue
+			}
+			if tr.stage == "delivering" {
+				tr.documentGone = true
+			}
+			if tr.stage == "delivered" {
+				tr.stage = "released"
+				if removeStaging(tr) {
+					c.archiveTransferLocked(tr)
+				}
+			}
+		}
+	}
 	if c.activeTransferID != "" {
-		if tr := c.transfers[c.activeTransferID]; tr != nil && tr.direction == "upload" && tr.stage == "uploading" && tr.tabID == tabID {
-			if tr.file != nil {
-				_ = tr.file.Close()
-				tr.file = nil
-			}
-			if tr.stagingDir != "" {
-				_ = os.RemoveAll(tr.stagingDir)
-			}
-			tr.stage = "cancelled"
-			tr.message = "页面已导航或标签已关闭，上传已自动取消"
-			c.activeTransferID = ""
-			cp := *tr
+		if tr := c.transfers[c.activeTransferID]; tr != nil && tr.direction == "upload" && tr.stage == "uploading" && matches(tr.tabID, tr.frameID) {
+			cp := c.finishTransferLocked(tr, "cancelled", "页面已导航或标签已关闭，上传已自动取消")
 			cancelled = &cp
 		}
 	}
@@ -349,6 +350,7 @@ func (c *sessionController) closeAllTransfers() {
 			tr.file = nil
 		}
 	}
+	c.transferHistory = nil
 	c.transfers = nil
 	c.downloadsByGUID = nil
 	c.transferMu.Unlock()
@@ -365,9 +367,8 @@ func (c *sessionController) handleUploadBind(p browserproto.UploadBindPayload) (
 	if err != nil {
 		return browserproto.UploadBindResultPayload{}, err
 	}
-	maxFile := c.maxFileBytes()
-	if p.Size < 0 || p.Size > maxFile {
-		return browserproto.UploadBindResultPayload{}, errTransferTooLarge
+	if p.Size < 0 {
+		return browserproto.UploadBindResultPayload{}, errTransferInvalid
 	}
 
 	c.transferMu.Lock()
@@ -387,7 +388,7 @@ func (c *sessionController) handleUploadBind(p browserproto.UploadBindPayload) (
 		return browserproto.UploadBindResultPayload{}, errTransferChooserInvalid
 	}
 	if p.Epoch != 0 && p.Epoch != c.frameGate.Epoch() {
-		return browserproto.UploadBindResultPayload{}, errors.New("输入代次已过期")
+		return browserproto.UploadBindResultPayload{}, errStaleEpoch
 	}
 
 	// Verify tab still exists, is active, and documentEpoch has not changed since fileChooserOpened.
@@ -400,13 +401,6 @@ func (c *sessionController) handleUploadBind(p browserproto.UploadBindPayload) (
 		return browserproto.UploadBindResultPayload{}, errTransferChooserInvalid
 	}
 
-	scratchUsed, err := c.computeScratchBytes()
-	if err != nil {
-		return browserproto.UploadBindResultPayload{}, err
-	}
-	if scratchUsed+p.Size > c.maxSessionScratchBytes() {
-		return browserproto.UploadBindResultPayload{}, errTransferTooLarge
-	}
 	if c.uploadDir == "" {
 		return browserproto.UploadBindResultPayload{}, errTransferCapabilityDisabled
 	}
@@ -419,20 +413,22 @@ func (c *sessionController) handleUploadBind(p browserproto.UploadBindPayload) (
 	diskPath := filepath.Join(stageDir, safeName)
 	f, err := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		_ = os.RemoveAll(stageDir)
-		return browserproto.UploadBindResultPayload{}, fmt.Errorf("创建上传暂存文件失败: %w", err)
+		return browserproto.UploadBindResultPayload{}, fmt.Errorf("创建上传暂存文件失败: %w", errors.Join(err, os.RemoveAll(stageDir)))
 	}
 
 	ch.bound = true
 	c.pendingChooser = nil
 	tr := &workerTransfer{
+		createdAt:     time.Now(),
 		id:            transferID,
 		direction:     "upload",
 		stage:         "uploading",
+		expiresAt:     time.Now().Add(uploadIdleTTL),
 		filename:      safeName,
 		diskPath:      diskPath,
 		stagingDir:    stageDir,
 		tabID:         ch.tabID,
+		frameID:       ch.frameID,
 		cdpSessionID:  ch.cdpSessionID,
 		documentEpoch: ch.documentEpoch,
 		backendNodeID: ch.backendNodeID,
@@ -447,12 +443,11 @@ func (c *sessionController) handleUploadBind(p browserproto.UploadBindPayload) (
 	c.transfers[transferID] = tr
 	c.activeTransferID = transferID
 	cp := *tr
-	go c.emitTransferEvent(&cp)
+	c.emitTransferEvent(&cp)
 
 	return browserproto.UploadBindResultPayload{
 		TransferID: transferID,
 		Filename:   safeName,
-		MaxBytes:   maxFile,
 	}, nil
 }
 
@@ -466,7 +461,6 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 
 	var (
 		emitSnap      *workerTransfer
-		finalize      bool
 		cdpSessionID  string
 		backendNodeID int
 		diskPath      string
@@ -495,34 +489,9 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 	}
 
 	nextBytes := tr.bytesDone + int64(len(p.Data))
-	maxFile := c.maxFileBytes()
-	scratchUsed, scratchErr := c.computeScratchBytes()
-	if scratchErr != nil || nextBytes > maxFile || scratchUsed+int64(len(p.Data)) > c.maxSessionScratchBytes() {
-		_ = tr.file.Close()
-		tr.file = nil
-		_ = os.RemoveAll(tr.stagingDir)
-		tr.stage = "failed"
-		tr.message = "上传文件超过站点单文件或暂存配额上限"
-		if c.activeTransferID == tr.id {
-			c.activeTransferID = ""
-		}
-		cp := *tr
-		c.transferMu.Unlock()
-		c.emitTransferEvent(&cp)
-		return errTransferTooLarge
-	}
-
 	if len(p.Data) > 0 {
 		if _, err := tr.file.Write(p.Data); err != nil {
-			_ = tr.file.Close()
-			tr.file = nil
-			_ = os.RemoveAll(tr.stagingDir)
-			tr.stage = "failed"
-			tr.message = "写入远端暂存文件失败"
-			if c.activeTransferID == tr.id {
-				c.activeTransferID = ""
-			}
-			cp := *tr
+			cp := c.finishTransferLocked(tr, "failed", "写入远端暂存文件失败")
 			c.transferMu.Unlock()
 			c.emitTransferEvent(&cp)
 			return err
@@ -530,12 +499,12 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 		tr.bytesDone = nextBytes
 	}
 	tr.nextSeq++
+	tr.expiresAt = time.Now().Add(uploadIdleTTL)
 
 	if !p.Final {
 		now := time.Now()
-		if now.Sub(tr.lastEmitAt) >= 200*time.Millisecond || tr.bytesDone-tr.lastEmitBytes >= 256<<10 {
+		if now.Sub(tr.lastEmitAt) >= 200*time.Millisecond {
 			tr.lastEmitAt = now
-			tr.lastEmitBytes = tr.bytesDone
 			cp := *tr
 			emitSnap = &cp
 		}
@@ -550,47 +519,34 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 	closeErr := tr.file.Close()
 	tr.file = nil
 	if closeErr != nil {
-		_ = os.RemoveAll(tr.stagingDir)
-		tr.stage = "failed"
-		tr.message = "完成上传暂存文件失败"
-		if c.activeTransferID == tr.id {
-			c.activeTransferID = ""
-		}
-		cp := *tr
+		cp := c.finishTransferLocked(tr, "failed", "完成上传暂存文件失败")
 		c.transferMu.Unlock()
 		c.emitTransferEvent(&cp)
 		return closeErr
 	}
 	st, statErr := verifyStagedRegularFile(tr.diskPath, c.uploadDir)
-	if statErr != nil || st.Size() > maxFile {
-		_ = os.RemoveAll(tr.stagingDir)
-		tr.stage = "failed"
-		tr.message = "暂存文件校验失败或超过大小上限"
-		if c.activeTransferID == tr.id {
-			c.activeTransferID = ""
-		}
-		cp := *tr
+	if statErr != nil || st.Size() != tr.bytesDone || (tr.bytesTotal > 0 && st.Size() != tr.bytesTotal) {
+		cp := c.finishTransferLocked(tr, "failed", "暂存文件完整性校验失败")
 		c.transferMu.Unlock()
 		c.emitTransferEvent(&cp)
 		if statErr != nil {
 			return statErr
 		}
-		return errTransferTooLarge
+		return errTransferInvalid
 	}
 	tr.bytesDone = st.Size()
 	tr.bytesTotal = st.Size()
 
-	finalize = true
 	cdpSessionID = tr.cdpSessionID
 	backendNodeID = tr.backendNodeID
 	diskPath = tr.diskPath
 	tabID = tr.tabID
 	docEpoch = tr.documentEpoch
+	// From this point a local cancel cannot retract a file already handed to Chromium.
+	tr.stage, tr.message = "delivering", "正在交给网页"
+	delivering := *tr
 	c.transferMu.Unlock()
-
-	if !finalize {
-		return nil
-	}
+	c.emitTransferEvent(&delivering)
 
 	// Re-verify document epoch & session liveness right before DOM.setFileInputFiles (§8).
 	c.mu.Lock()
@@ -615,12 +571,18 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 
 	c.transferMu.Lock()
 	tr = c.transfers[transferID]
-	if tr == nil || tr.stage != "uploading" {
+	if tr == nil || tr.stage != "delivering" {
 		c.transferMu.Unlock()
 		return errTransferCancelled
 	}
 	tr.stage = "delivered"
 	tr.message = "已交给网页（业务系统是否保存以页面响应为准）"
+	if tr.documentGone {
+		tr.stage = "released"
+		if removeStaging(tr) {
+			c.archiveTransferLocked(tr)
+		}
+	}
 	if c.activeTransferID == tr.id {
 		c.activeTransferID = ""
 	}
@@ -630,22 +592,28 @@ func (c *sessionController) handleUploadChunk(p browserproto.TransferChunkPayloa
 	return nil
 }
 
-func (c *sessionController) failOrCancelUploadAfterClose(transferID, stage, msg string) {
-	c.transferMu.Lock()
-	tr := c.transfers[transferID]
-	if tr == nil {
-		c.transferMu.Unlock()
-		return
+// Call only while holding transferMu, after validating the source stage.
+func (c *sessionController) finishTransferLocked(tr *workerTransfer, stage, msg string) workerTransfer {
+	if tr.file != nil {
+		_ = tr.file.Close()
+		tr.file = nil
 	}
-	if tr.stagingDir != "" {
-		_ = os.RemoveAll(tr.stagingDir)
-	}
-	tr.stage = stage
-	tr.message = msg
+	removeStaging(tr)
+	tr.stage, tr.message = stage, msg
 	if c.activeTransferID == tr.id {
 		c.activeTransferID = ""
 	}
-	cp := *tr
+	return *tr
+}
+
+func (c *sessionController) failOrCancelUploadAfterClose(transferID, stage, msg string) {
+	c.transferMu.Lock()
+	tr := c.transfers[transferID]
+	if tr == nil || tr.stage != "delivering" {
+		c.transferMu.Unlock()
+		return
+	}
+	cp := c.finishTransferLocked(tr, stage, msg)
 	c.transferMu.Unlock()
 	c.emitTransferEvent(&cp)
 }
@@ -664,12 +632,70 @@ func (c *sessionController) cancelChromiumDownloadAsync(guid string) {
 	}()
 }
 
-func removeDownloadArtifacts(diskPath string) {
+func removeDownloadArtifacts(diskPath string) bool {
 	if diskPath == "" {
-		return
+		return true
 	}
-	_ = os.Remove(diskPath)
-	_ = os.Remove(diskPath + ".crdownload")
+	ok := true
+	for _, path := range []string{diskPath, diskPath + ".crdownload"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[mooncell-browser] 下载暂存清理失败: %v", errors.Unwrap(err))
+			ok = false
+		}
+	}
+	return ok
+}
+
+func removeStaging(tr *workerTransfer) bool {
+	if tr.direction == "download" {
+		return removeDownloadArtifacts(tr.diskPath)
+	}
+	if tr.stagingDir != "" {
+		if err := os.RemoveAll(tr.stagingDir); err != nil {
+			log.Printf("[mooncell-browser] 上传暂存清理失败 transfer=%s: %v", tr.id, errors.Unwrap(err))
+			return false
+		}
+	}
+	return true
+}
+
+func (c *sessionController) expireTransfers(now time.Time) {
+	c.transferMu.Lock()
+	if c.pendingChooser != nil && !now.Before(c.pendingChooser.expiresAt) {
+		c.pendingChooser = nil
+	}
+	var expired []workerTransfer
+	for id, tr := range c.transfers {
+		switch tr.stage {
+		case "uploading":
+			if tr.file == nil || now.Before(tr.expiresAt) {
+				continue
+			}
+			_ = tr.file.Close()
+			tr.file = nil
+			if c.activeTransferID == id {
+				c.activeTransferID = ""
+			}
+			tr.stage, tr.message = "expired", "上传连接长时间无数据，暂存已过期"
+			expired = append(expired, *tr)
+		case "ready":
+			if now.Before(tr.expiresAt) {
+				continue
+			}
+			tr.stage, tr.message = "expired", "下载链接已过期"
+			expired = append(expired, *tr)
+		case "cancelled", "failed", "expired", "released", "removed":
+		default:
+			continue
+		}
+		if removeStaging(tr) {
+			c.archiveTransferLocked(tr)
+		}
+	}
+	c.transferMu.Unlock()
+	for i := range expired {
+		c.emitTransferEvent(&expired[i])
+	}
 }
 
 func (c *sessionController) handleDownloadWillBegin(ev CDPEvent) {
@@ -704,16 +730,9 @@ func (c *sessionController) handleDownloadWillBegin(ev CDPEvent) {
 		c.emitNotice("当前已有进行中的文件传输，已取消并发下载")
 		return
 	}
-	scratchUsed, scratchErr := c.computeScratchBytes()
-	if scratchErr != nil || scratchUsed >= c.maxSessionScratchBytes() {
-		c.transferMu.Unlock()
-		c.cancelChromiumDownloadAsync(params.GUID)
-		c.emitNotice("会话文件暂存空间已满（上限 64 MiB），已取消下载")
-		return
-	}
-
 	transferID := "trf_" + randomTransferHex(8)
 	tr := &workerTransfer{
+		createdAt:  time.Now(),
 		id:         transferID,
 		direction:  "download",
 		stage:      "downloading",
@@ -747,23 +766,22 @@ func (c *sessionController) handleDownloadProgress(ev CDPEvent) {
 	if err := json.Unmarshal(ev.Params, &params); err != nil || params.GUID == "" {
 		return
 	}
-	maxFile := c.maxFileBytes()
-	maxScratch := c.maxSessionScratchBytes()
-
 	c.transferMu.Lock()
 	tr := c.downloadsByGUID[params.GUID]
-	if tr == nil {
+	if tr == nil || tr.stage != "downloading" {
+		// A rejected or cancelled GUID can finish writing after the cancellation request.
+		// Never remove a ready artifact on a duplicate completion event.
+		stale := tr == nil || tr.stage == "cancelled" || tr.stage == "removed" || tr.stage == "failed" || tr.stage == "expired"
+		if stale && (params.State == "completed" || params.State == "canceled") && c.downloadDir != "" &&
+			!strings.ContainsAny(params.GUID, "/\\\x00") && params.GUID != "." && params.GUID != ".." {
+			removeDownloadArtifacts(filepath.Join(c.downloadDir, params.GUID))
+		}
 		c.transferMu.Unlock()
-		if params.State == "inProgress" {
+		if stale && params.State == "inProgress" {
 			c.cancelChromiumDownloadAsync(params.GUID)
 		}
 		return
 	}
-	if tr.stage != "downloading" {
-		c.transferMu.Unlock()
-		return
-	}
-
 	received := int64(params.ReceivedBytes)
 	if received < 0 {
 		received = 0
@@ -772,46 +790,11 @@ func (c *sessionController) handleDownloadProgress(ev CDPEvent) {
 	if total < 0 {
 		total = 0
 	}
-	// Check actual disk bytes too so unknown-length or chunked streams can never bypass limits.
-	diskBytes := int64(0)
-	if st, err := os.Lstat(tr.diskPath); err == nil && st.Mode().IsRegular() {
-		diskBytes = st.Size()
-	} else if st, err := os.Lstat(tr.diskPath + ".crdownload"); err == nil && st.Mode().IsRegular() {
-		diskBytes = st.Size()
-	}
-	observed := received
-	if diskBytes > observed {
-		observed = diskBytes
-	}
-	scratchUsed, scratchErr := c.computeScratchBytes()
-	effectiveScratch := scratchUsed
-	if observed > diskBytes {
-		effectiveScratch += observed - diskBytes
-	}
-
-	if scratchErr != nil || observed > maxFile || (total > 0 && total > maxFile) || effectiveScratch > maxScratch {
-		guid := tr.guid
-		diskPath := tr.diskPath
-		tr.stage = "failed"
-		tr.bytesDone = observed
-		tr.bytesTotal = total
-		tr.message = fmt.Sprintf("下载文件超过上限（单文件 ≤ %d MiB，会话暂存 ≤ %d MiB）", c.site.Capabilities.MaxFileMiB, browserproto.DefaultSessionScratchMiB)
-		if c.activeTransferID == tr.id {
-			c.activeTransferID = ""
-		}
-		cp := *tr
-		c.transferMu.Unlock()
-		c.cancelChromiumDownloadAsync(guid)
-		removeDownloadArtifacts(diskPath)
-		c.emitTransferEvent(&cp)
-		return
-	}
-
 	switch params.State {
 	case "canceled":
 		diskPath := tr.diskPath
-		tr.stage = "cancelled"
-		tr.message = "远端下载已取消"
+		tr.stage = "failed"
+		tr.message = "远端下载中断，请检查网络和暂存磁盘空间"
 		if c.activeTransferID == tr.id {
 			c.activeTransferID = ""
 		}
@@ -823,10 +806,10 @@ func (c *sessionController) handleDownloadProgress(ev CDPEvent) {
 
 	case "completed":
 		st, statErr := verifyStagedRegularFile(tr.diskPath, c.downloadDir)
-		if statErr != nil || st.Size() > maxFile || scratchUsed > maxScratch {
+		if statErr != nil || (received > 0 && st.Size() != received) {
 			diskPath := tr.diskPath
 			tr.stage = "failed"
-			tr.message = "已完成下载校验失败或超过大小上限"
+			tr.message = "下载文件完整性校验失败"
 			if c.activeTransferID == tr.id {
 				c.activeTransferID = ""
 			}
@@ -850,13 +833,12 @@ func (c *sessionController) handleDownloadProgress(ev CDPEvent) {
 		return
 
 	default: // inProgress
-		tr.bytesDone = observed
+		tr.bytesDone = received
 		tr.bytesTotal = total
 		now := time.Now()
 		var emitSnap *workerTransfer
-		if now.Sub(tr.lastEmitAt) >= 200*time.Millisecond || tr.bytesDone-tr.lastEmitBytes >= 256<<10 {
+		if now.Sub(tr.lastEmitAt) >= 200*time.Millisecond {
 			tr.lastEmitAt = now
-			tr.lastEmitBytes = tr.bytesDone
 			cp := *tr
 			emitSnap = &cp
 		}
@@ -889,15 +871,15 @@ func (c *sessionController) handleDownloadRead(p browserproto.DownloadReadPayloa
 		c.transferMu.Unlock()
 		return browserproto.TransferChunkPayload{}, errTransferInvalid
 	}
-	if time.Now().After(tr.expiresAt) {
-		diskPath := tr.diskPath
-		tr.stage = "cancelled"
-		tr.message = "下载链接已过期"
+	if !time.Now().Before(tr.expiresAt) {
 		c.transferMu.Unlock()
-		removeDownloadArtifacts(diskPath)
+		c.expireTransfers(time.Now())
 		return browserproto.TransferChunkPayload{}, errTransferInvalid
 	}
+	// Keep slow, active reads alive. An abandoned download expires after inactivity.
+	tr.expiresAt = time.Now().Add(downloadReadyTTL)
 	diskPath := tr.diskPath
+	expectedBytes := tr.bytesTotal
 	filename := tr.filename
 	c.transferMu.Unlock()
 
@@ -906,7 +888,7 @@ func (c *sessionController) handleDownloadRead(p browserproto.DownloadReadPayloa
 		return browserproto.TransferChunkPayload{}, errTransferInvalid
 	}
 	totalSize := st.Size()
-	if p.Offset > totalSize {
+	if totalSize != expectedBytes || p.Offset > totalSize {
 		return browserproto.TransferChunkPayload{}, errTransferInvalid
 	}
 	f, err := os.Open(diskPath)
@@ -933,7 +915,7 @@ func (c *sessionController) handleDownloadRead(p browserproto.DownloadReadPayloa
 	}
 	buf := make([]byte, toRead)
 	n, rerr := f.ReadAt(buf, p.Offset)
-	if rerr != nil && !errors.Is(rerr, io.EOF) {
+	if rerr != nil {
 		return browserproto.TransferChunkPayload{}, rerr
 	}
 	nextOff := p.Offset + int64(n)
@@ -968,19 +950,7 @@ func (c *sessionController) handleCancelTransfer(p browserproto.CancelTransferPa
 	switch tr.direction {
 	case "upload":
 		if tr.stage == "uploading" {
-			if tr.file != nil {
-				_ = tr.file.Close()
-				tr.file = nil
-			}
-			if tr.stagingDir != "" {
-				_ = os.RemoveAll(tr.stagingDir)
-			}
-			tr.stage = "cancelled"
-			tr.message = "上传已取消"
-			if c.activeTransferID == tr.id {
-				c.activeTransferID = ""
-			}
-			cp := *tr
+			cp := c.finishTransferLocked(tr, "cancelled", "上传已取消")
 			emitSnap = &cp
 		}
 	case "download":
@@ -988,13 +958,11 @@ func (c *sessionController) handleCancelTransfer(p browserproto.CancelTransferPa
 			if tr.stage == "downloading" {
 				cancelGUID = tr.guid
 			}
-			removeDownloadArtifacts(tr.diskPath)
-			tr.stage = "cancelled"
-			tr.message = "下载已取消并清理暂存文件"
-			if c.activeTransferID == tr.id {
-				c.activeTransferID = ""
+			stage, msg := "cancelled", "下载已取消"
+			if tr.stage == "ready" {
+				stage, msg = "removed", ""
 			}
-			cp := *tr
+			cp := c.finishTransferLocked(tr, stage, msg)
 			emitSnap = &cp
 		}
 	}
@@ -1015,14 +983,14 @@ func transferIPCErrorCode(err error) string {
 		return browserproto.CodeCapabilityDisabled
 	case errors.Is(err, errTransferChooserInvalid):
 		return browserproto.CodeChooserInvalid
-	case errors.Is(err, errTransferTooLarge):
-		return browserproto.CodeFileTooLarge
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return browserproto.CodeStorageFull
 	case errors.Is(err, errTransferCancelled):
 		return browserproto.CodeTransferCancelled
 	case errors.Is(err, errTransferInvalid), errors.Is(err, errTransferBusy):
 		return browserproto.CodeTransferInvalid
 	default:
-		if err != nil && containsAnyFold(err.Error(), "代次", "epoch", "stale") {
+		if errors.Is(err, errStaleEpoch) {
 			return browserproto.CodeStaleEpoch
 		}
 		return browserproto.CodeInvalidRequest

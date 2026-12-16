@@ -26,4 +26,4 @@ worker_user = "mooncell-browser-oa"
 allow_upload = false
 allow_download = false
 allow_clipboard = false
-max_file_mib = 20
+# Mooncell 不设文件大小或会话累计字节上限。启用前请确认暂存盘容量和反向代理配置。

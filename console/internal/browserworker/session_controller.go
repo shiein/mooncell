@@ -52,19 +52,21 @@ type SessionEventSink interface {
 }
 
 type sessionTab struct {
-	id            string
-	targetID      string
-	cdpSessionID  string
-	openerID      string
-	mainFrameID   string
-	childFrames   map[string]struct{}
-	title         string
-	displayURL    string
-	plainHTTP     bool
-	canBack       bool
-	canForward    bool
-	loading       bool
-	documentEpoch uint64
+	id                string
+	targetID          string
+	cdpSessionID      string
+	openerID          string
+	mainFrameID       string
+	childFrames       map[string]struct{}
+	title             string
+	displayURL        string
+	plainHTTP         bool
+	canBack           bool
+	canForward        bool
+	loading           bool
+	documentEpoch     uint64
+	dialog            *browserproto.DialogInfo
+	resumeAfterDialog bool
 }
 
 type pendingScreencastFrame struct {
@@ -85,6 +87,7 @@ type sessionController struct {
 	cdp       *PipeCDPClient
 	sink      SessionEventSink
 	events    chan CDPEvent
+	controls  chan func()
 	closeCh   chan struct{}
 	frameGate *FrameGate
 
@@ -92,33 +95,32 @@ type sessionController struct {
 	viewport         browserproto.Viewport
 	browserContextID string
 
-	mu               sync.Mutex
-	closing          bool
-	intentionalClose bool
-	closeReason      string
-	tabs             map[string]*sessionTab
-	byTargetID       map[string]*sessionTab
-	byCDPSession     map[string]*sessionTab
-	activeTabID      string
-	zoom             float64
-	nextTabSeq       int
-	nextDialogSeq    int
-	dialogs          map[string]*sessionTab
-	streamPaused     bool
-	activationMu     sync.Mutex
-	screencastMu     sync.Mutex
-	lastFrameEnqueue time.Time
-	pendingFrame     *pendingScreencastFrame
-	frameTimer       *time.Timer
+	mu                 sync.Mutex
+	closing            bool
+	intentionalClose   bool
+	closeReason        string
+	tabs               map[string]*sessionTab
+	byTargetID         map[string]*sessionTab
+	byCDPSession       map[string]*sessionTab
+	activeTabID        string
+	zoom               float64
+	nextTabSeq         int
+	nextDialogSeq      int
+	streamPaused       bool
+	activationMu       sync.Mutex
+	screencastMu       sync.Mutex
+	lastFrameEnqueue   time.Time
+	pendingFrame       *pendingScreencastFrame
+	frameTimer         *time.Timer
 	lastAuthNotice     map[string]time.Time
 	lastPrintNotice    time.Time
 	denyNoticeTokens   int
 	denyNoticeRefillAt time.Time
-	leaseTTL         time.Duration
-	leaseExpiresAt   time.Time
-	closeOnce        sync.Once
+	leaseTTL           time.Duration
+	leaseExpiresAt     time.Time
+	closeOnce          sync.Once
+	closeErr           error
 
-	transferRootDir  string
 	uploadDir        string
 	downloadDir      string
 	transferMu       sync.Mutex
@@ -126,6 +128,7 @@ type sessionController struct {
 	activeTransferID string
 	transfers        map[string]*workerTransfer
 	downloadsByGUID  map[string]*workerTransfer
+	transferHistory  []browserproto.TransferInfo
 }
 
 // newSessionController launches one isolated Chromium process tree, attaches its
@@ -198,25 +201,15 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 		tabs:           make(map[string]*sessionTab),
 		byTargetID:     make(map[string]*sessionTab),
 		byCDPSession:   make(map[string]*sessionTab),
-		dialogs:        make(map[string]*sessionTab),
 		lastAuthNotice: make(map[string]time.Time),
 		leaseTTL:       leaseTTL,
 		leaseExpiresAt: time.Now().Add(leaseTTL + 10*time.Second),
 	}
 
 	cleanup := func(err error) (*sessionController, browserproto.OpenSessionResultPayload, error) {
-		// Startup failures are intentional reclamation, not unexpected browser crashes;
-		// suppress crash events for a session that was never published.
-		c.mu.Lock()
-		c.closing = true
-		c.intentionalClose = true
-		c.closeReason = "会话启动失败"
-		c.mu.Unlock()
-		close(c.closeCh)
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = inst.Close(closeCtx)
-		cancel()
-		egress.close()
+		if closeErr := c.Close("会话启动失败"); closeErr != nil {
+			return nil, browserproto.OpenSessionResultPayload{}, &pendingLaunchCleanup{errors.Join(err, closeErr), inst.verifyCleanup}
+		}
 		return nil, browserproto.OpenSessionResultPayload{}, err
 	}
 
@@ -317,6 +310,20 @@ func newSessionController(ctx context.Context, loaded *LoadedConfig, req browser
 	// Fetch pauses the initial navigation until handleFetchRequestPaused continues it.
 	// Therefore the event loop must already be running before Page.navigate is invoked,
 	// otherwise the navigation response can never arrive (a startup deadlock).
+	c.controls = make(chan func(), 16)
+	go func() {
+		for {
+			select {
+			case <-c.closeCh:
+				return
+			case fn := <-c.controls:
+				if c.isClosing() {
+					return
+				}
+				fn()
+			}
+		}
+	}()
 	go c.eventLoop()
 	go c.watchBrowserExit()
 	if _, err := c.cdp.Call(ctx, tab.cdpSessionID, "Page.navigate", map[string]any{"url": c.site.HomeURL.String()}); err != nil {
@@ -519,7 +526,18 @@ func (c *sessionController) eventLoop() {
 }
 
 func (c *sessionController) watchBrowserExit() {
-	<-c.browser.Done()
+	select {
+	case <-c.browser.Done():
+	case <-c.cdp.Done():
+		if c.isIntentionalClose() {
+			return
+		}
+		c.emitClosed("浏览器控制通道已关闭")
+		if c.sink != nil {
+			c.sink.SessionEnded(c.id, "浏览器控制通道已关闭")
+		}
+		return
+	}
 	if c.egress != nil {
 		c.egress.close()
 	}
@@ -551,7 +569,6 @@ func (c *sessionController) isIntentionalClose() bool {
 
 // Close terminates the browser process tree exactly once and removes its isolated directory.
 func (c *sessionController) Close(reason string) error {
-	var err error
 	c.closeOnce.Do(func() {
 		close(c.closeCh)
 		c.mu.Lock()
@@ -565,13 +582,13 @@ func (c *sessionController) Close(reason string) error {
 		c.mu.Unlock()
 		c.closeAllTransfers()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		err = c.browser.Close(ctx)
+		c.closeErr = c.browser.Close(ctx)
 		cancel()
 		if c.egress != nil {
 			c.egress.close()
 		}
 	})
-	return err
+	return c.closeErr
 }
 
 func (c *sessionController) renewLease(ttl time.Duration) {
@@ -590,12 +607,22 @@ func (c *sessionController) leaseExpired(now time.Time) bool {
 }
 
 func (c *sessionController) syncResult() browserproto.OpenSessionResultPayload {
+	transfers := c.transferSnapshot()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var dialogs []browserproto.DialogInfo
+	tabs := c.tabsLocked()
+	for _, t := range tabs {
+		if d := c.tabs[t.TabID].dialog; d != nil {
+			dialogs = append(dialogs, *d)
+		}
+	}
 	return browserproto.OpenSessionResultPayload{
+		Dialogs:        dialogs,
+		Transfers:      transfers,
 		Epoch:          c.frameGate.Epoch(),
 		ActiveTabID:    c.activeTabID,
-		Tabs:           c.tabsLocked(),
+		Tabs:           tabs,
 		Zoom:           c.zoom,
 		BrowserVersion: c.browser.Version,
 	}
@@ -623,7 +650,14 @@ func (c *sessionController) tabsLocked() []browserproto.TabState {
 
 func (c *sessionController) emitTabs() {
 	c.mu.Lock()
+	// Detach selects its replacement asynchronously. Wait for that activation.
+	if len(c.tabs) > 0 && c.tabs[c.activeTabID] == nil {
+		c.mu.Unlock()
+		return
+	}
+	vp := c.viewport
 	ev := browserproto.ServerEvent{
+		Viewport: &vp, Zoom: c.zoom,
 		Type:        browserproto.EvtTabs,
 		Epoch:       c.frameGate.Epoch(),
 		ActiveTabID: c.activeTabID,
@@ -666,7 +700,10 @@ func (c *sessionController) activateTab(tab *sessionTab, captureStatic bool) err
 	}
 	previous := c.tabs[c.activeTabID]
 	already := c.activeTabID == tab.id
-	c.activeTabID = tab.id
+	if c.tabs[tab.id] != tab {
+		c.mu.Unlock()
+		return errors.New("目标标签不存在")
+	}
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_, err := c.cdp.Call(ctx, "", "Target.activateTarget", map[string]any{"targetId": tab.targetID})
@@ -690,12 +727,18 @@ func (c *sessionController) activateTab(tab *sessionTab, captureStatic bool) err
 	// winning the same mutex; that makes the activation-versus-pause ordering deterministic.
 	c.screencastMu.Lock()
 	c.mu.Lock()
+	if c.closing || c.tabs[tab.id] != tab {
+		c.mu.Unlock()
+		c.screencastMu.Unlock()
+		return errors.New("目标标签不存在")
+	}
+	c.activeTabID = tab.id
+	c.advanceEpochLocked()
 	paused := c.streamPaused
 	c.mu.Unlock()
 	if !already && previous != nil && previous != tab {
 		c.stopScreencastLocked(previous)
 	}
-	c.advanceEpoch()
 	if !paused {
 		if captureStatic {
 			// A pre-existing static background tab may produce no damage when screencast

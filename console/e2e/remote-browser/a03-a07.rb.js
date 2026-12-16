@@ -95,9 +95,25 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   await clickRemote(page, 18, 16);
   const focusedImeHost = await page.evaluate(() => !!(document.activeElement && document.activeElement.classList.contains('rb-ime-float')));
   expect(focusedImeHost, 'clicking canvas must keep focus in .rb-ime-float for floating Chinese IME').toBe(true);
-  await sendImeText(page, '张三');
+  const ime = page.locator('.rb-ime-float');
+  await expect(ime).toHaveAttribute('tabindex', '-1');
+  const blocked = await ime.evaluate((el) => {
+    const data = new DataTransfer();
+    data.setData('text/plain', '禁止粘贴');
+    const paste = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+    el.dispatchEvent(paste);
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    el.value = '张三';
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true }));
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '张三' }));
+    el.value = '，';
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '，' }));
+    return paste.defaultPrevented;
+  });
+  expect(blocked).toBe(true);
+  await waitTelemetry(page, 'name-input', (ev) => ev.value === '张三，');
+  await page.keyboard.press('Backspace');
   await waitTelemetry(page, 'name-input', (ev) => ev.value === '张三');
-  await clickRemote(page, 18, 16);
   await page.keyboard.press('Backspace');
   await waitTelemetry(page, 'name-input', (ev) => ev.value === '张');
 
@@ -132,7 +148,15 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   // alert 由 Console 侧固定对话框接管，确认后远端页面脚本继续执行。
   await clickRemote(page, 10, 86);
   await expect(page.getByText(/远端页面对话框/)).toBeVisible({ timeout: 8000 });
+  await expect(ime).toBeDisabled();
+  await expect(page.getByRole('button', { name: '确定' })).toBeFocused();
+  const modalText = await page.locator('.rb-modal-body').innerText();
+  await page.reload();
+  await expect(page.getByRole('dialog', { name: '远端网页提示' })).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('.rb-modal-body')).toHaveText(modalText);
   await page.getByRole('button', { name: '确定' }).click();
+  await expect(page.getByRole('dialog', { name: '远端网页提示' })).toHaveCount(0);
+  await waitCanvasReady(page);
   await waitTelemetry(page, 'alert-returned');
 
   // window.print() 被替换为明确提示，不打开宿主打印能力。
@@ -140,16 +164,24 @@ test('A06/A07: 中文/键盘/滚轮/原生控件/右键/弹窗/打印/多标签/
   await expect(page.getByText(/window\.print\(\)/)).toBeVisible({ timeout: 8000 });
 
   // target=_blank/window.open 被接管为受控第二标签，地址栏与标题均不得泄露 query 敏感串，关闭后回到原标签。
+  const parentUrl = await page.locator('input[aria-label="站点内地址栏"]').inputValue();
   await clickRemote(page, 33, 86);
   await expect(page.locator('[role="tab"]')).toHaveCount(2, { timeout: 8000 });
   await waitTelemetry(page, 'detail-hit');
+  // detail-hit 只说明 OA 已收到请求。等待 Worker 确认激活，避免点中仍处于前台的原标签。
+  const detailTab = page.getByRole('tab').nth(1);
+  await expect(detailTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('input[aria-label="站点内地址栏"]')).toHaveValue(/\/detail$/);
   const detailUrlValue = await page.locator('input[aria-label="站点内地址栏"]').inputValue();
   expect(detailUrlValue).not.toContain('secret-hidden');
   expect(detailUrlValue).not.toContain('ticket=');
   const tabTexts = await page.locator('[role="tab"]').allInnerTexts();
   expect(tabTexts.join(' ')).not.toContain('secret-hidden');
-  await page.locator('.rb-tab[data-active="true"] .rb-tab-close').click();
+  await detailTab.getByRole('button', { name: '关闭标签' }).click();
   await expect(page.locator('[role="tab"]')).toHaveCount(1, { timeout: 8000 });
+
+  await expect(page.getByRole('tab')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('input[aria-label="站点内地址栏"]')).toHaveValue(parentUrl);
 
   // 提交保留中文、textarea、原生 select 与 date 的真实控件值。
   await clickRemote(page, 85, 31);

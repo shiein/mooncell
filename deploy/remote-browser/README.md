@@ -45,12 +45,16 @@ ARCH=all ./deploy/build-remote-browser.sh
 5. **配置只读站点策略 `/etc/mooncell-browser/sites.toml`**：
    - 仅登记需放行的内网业务站点（精确 `navigation_origins` 与 `resource_origins`，无通配符、无凭据）。
    - 试点期将 `allow_upload`、`allow_download`、`allow_clipboard` 全部设为 `false`。
-   - 确认 `sites.toml` 权限为 `0640 root:mooncell-browser`。
+   - 所有站点均应同步更新 Console 与 Worker，避免新旧版本混用时无法解析新增的启动参数或事件字段。已启用文件传输的站点从旧版升级时，旧 `max_file_mib` 可保留但不再生效，策略摘要会改变，需由管理员重新核准普通用户的站点授权。回退时使用原有的成套程序与配置，复核旧策略下的授权。
+   - Mooncell 对上传、下载和会话累计字节均不设固定上限。上线前核对暂存盘可用空间、反向代理请求大小与读写超时、业务站点接收限制。使用独立暂存卷并监测可用空间，避免大文件占满系统盘。
+   - 确认 `sites.toml` 权限为 `0640 root:mooncell-browser`。如指定了 `MC_BROWSER_GROUP`，属组使用对应值。
 6. **初始化单站点非 root 服务账号与配置**：
    ```bash
    sudo MC_CONSOLE_USER=root ./install-remote-browser.sh setup-site oa
    # 编辑 /etc/mooncell-browser/oa.toml 核对 browser_bin 与 console_user
    ```
+   每个站点使用独立的系统账号、套接字组与实例配置。15 字符以内沿用 `mooncell-browser-<siteId>`，更长标识使用 `mcbr-` 加站点标识 SHA-256 的前 26 位。请把脚本输出的账号写入 `sites.toml` 的 `worker_user`。站点名为 `sites` 时配置文件为 `sites.worker.toml`，避免与清单同名。
+   升级共享组部署时应先停用实例，再逐站点重新执行 `setup-site`，检查已有配置中的 `console_user`。默认 Console 账号是 `root`，如已切换为普通账号，指定 `MC_CONSOLE_USER` 并重启 Console 使新组生效。Worker 始终以非 root 账号运行。使用自定义 `MC_BROWSER_PREFIX`、`MC_BROWSER_ETC` 和 `MC_BROWSER_GROUP` 时各步骤保持相同设置。
 7. **以目标非 root 账号执行离线自检（必须通过才可上线）**：
    ```bash
    sudo ./install-remote-browser.sh check oa
@@ -65,7 +69,7 @@ ARCH=all ./deploy/build-remote-browser.sh
    除 Worker 内置每会话受控出口外，建议在生产 Linux 宿主机叠加基于 `meta skuid` 的出站白名单，限制 `mooncell-browser-oa` 仅可访问本机回环（受控出口）及该站点允许的业务目标 IP/端口与内网 DNS，阻断到其他内网网段与宿主管理端口的直连。
 9. **开启 Console HTTPS 入口与模块开关**：
    - 将 `console-remote-browser.toml.example` 片段合并至 `/opt/mooncell/console/config.toml`，配置单个正式 HTTPS `public_origin`（直连 TLS 或精确 `trusted_proxies`），将 `enabled = true` 后重启 `mooncell-console`。
-   - 管理员登录 Console，在「远程浏览器」核对各站点 `Worker 在线` 与内核版本，在「用户管理」按需授予站点权限。
+   - 管理员登录 Console，在「远程浏览器」核对各站点的可用状态，展开「诊断」查看浏览器版本与上次自检时间，在「用户管理」按需授予站点权限。
 
 ---
 

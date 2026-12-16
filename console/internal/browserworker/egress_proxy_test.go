@@ -485,15 +485,15 @@ func TestEgressCheckResolvedIPBlocksRebindingAndMetadata(t *testing.T) {
 		port          string
 		allowLoopback bool
 	}{
-		{"127.0.0.1", "8080", false},            // DNS rebinding to loopback
-		{"::1", "8080", false},                  // IPv6 loopback rebinding
-		{"127.0.0.1", "18080", true},            // self-dialing egress proxy port
-		{"169.254.169.254", "80", true},         // AWS/cloud metadata link-local
-		{"fe80::1", "443", true},                // IPv6 link-local
-		{"fd00:ec2::254", "80", true},           // IPv6 cloud metadata
-		{"0.0.0.0", "80", true},                 // unspecified IPv4
-		{"::", "80", true},                      // unspecified IPv6
-		{"224.0.0.1", "80", true},               // multicast
+		{"127.0.0.1", "8080", false},    // DNS rebinding to loopback
+		{"::1", "8080", false},          // IPv6 loopback rebinding
+		{"127.0.0.1", "18080", true},    // self-dialing egress proxy port
+		{"169.254.169.254", "80", true}, // AWS/cloud metadata link-local
+		{"fe80::1", "443", true},        // IPv6 link-local
+		{"fd00:ec2::254", "80", true},   // IPv6 cloud metadata
+		{"0.0.0.0", "80", true},         // unspecified IPv4
+		{"::", "80", true},              // unspecified IPv6
+		{"224.0.0.1", "80", true},       // multicast
 	} {
 		addr := netip.MustParseAddr(blocked.ip)
 		if err := p.checkResolvedIP(addr, blocked.port, blocked.allowLoopback); err == nil {
@@ -507,5 +507,15 @@ func TestEgressCheckResolvedIPBlocksRebindingAndMetadata(t *testing.T) {
 	// Private intranet RFC1918 address is allowed.
 	if err := p.checkResolvedIP(netip.MustParseAddr("10.20.30.40"), "443", false); err != nil {
 		t.Fatalf("intranet RFC1918 target rejected: %v", err)
+	}
+}
+
+func TestBoundedLargeUpgradeHeaders(t *testing.T) {
+	for _, n := range []int{8192, maxProxyHeaderBytes} {
+		raw := "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: " + strings.Repeat("x", n) + "\r\n\r\n"
+		got, err := readWebSocketUpgradeHeader(bufio.NewReaderSize(strings.NewReader(raw), 128))
+		if n == 8192 && (err != nil || string(got) != raw) || n == maxProxyHeaderBytes && err == nil {
+			t.Fatalf("size %d: %v", n, err)
+		}
 	}
 }

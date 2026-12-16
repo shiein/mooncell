@@ -55,7 +55,7 @@ function Sidebar({ page, onNav, user, role, onLogout, agent, features }) {
     <aside className="sidebar">
       <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "4px 8px 14px" }}>
         <MoonLogo />
-        <div>
+        <div className="sidebar-brand-label">
           <div style={{ fontWeight: 650, fontSize: 15, letterSpacing: "-0.01em" }}>Mooncell</div>
           <div style={{ fontSize: 10.5, color: "var(--muted-fg)", letterSpacing: ".04em" }}>内网部署平台</div>
         </div>
@@ -63,7 +63,7 @@ function Sidebar({ page, onNav, user, role, onLogout, agent, features }) {
 
       <nav style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {navItems.map((n) => (
-          <button key={n.id} className="nav-item" data-active={String(
+          <button key={n.id} className="nav-item" title={page === "remote-browser" ? n.label : undefined} data-active={String(
             page === n.id
             || (n.id === "apps" && page === "app-detail")
             || (n.id === "data-resources" && page === "data-workspace")
@@ -99,12 +99,12 @@ function Sidebar({ page, onNav, user, role, onLogout, agent, features }) {
         </div>
       </div> : null}
 
-      <div style={{ display: "flex", alignItems: "center", gap: 9, padding: "6px 8px" }}>
+      <div className="sidebar-account" style={{ display: "flex", alignItems: "center", gap: 9, padding: "6px 8px" }}>
         <div style={{
           width: 28, height: 28, borderRadius: "50%", background: "var(--primary-soft)", color: "var(--primary)",
           display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, fontWeight: 650, flex: "none",
-        }}>{(user || "A")[0].toUpperCase()}</div>
-        <div style={{ flex: 1, minWidth: 0 }}>
+        }} title={user}>{(user || "A")[0].toUpperCase()}</div>
+        <div className="sidebar-account-label" style={{ flex: 1, minWidth: 0 }}>
           <div style={{ fontSize: 12.5, fontWeight: 600 }}>{user}</div>
           <div style={{ fontSize: 10.5, color: "var(--muted-fg)" }}>{role || "viewer"} · {ROLE_LABEL[role] || "只读"}</div>
         </div>
@@ -149,7 +149,7 @@ function Shell({ page, onNav, crumbs, theme, onTheme, user, role, onLogout, chil
   const agent = useAgent(role === "admin");
   const tablePage = page === "apps" || page === "audit";
   return (
-    <div className="shell">
+    <div className="shell" data-page={page}>
       <Sidebar page={page} onNav={onNav} user={user} role={role} onLogout={onLogout} agent={agent} features={features} />
       <div className="main">
         <Topbar crumbs={crumbs} theme={theme} onTheme={onTheme} right={topRight} agent={agent} role={role} />
